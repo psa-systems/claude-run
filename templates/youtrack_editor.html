@@ -150,7 +150,11 @@
       <input type="checkbox" name="deps_block_cross_project"{% if form.is_deps_block_cross_project() %} checked{% endif %}>
       <span>Block on cross-project links</span>
     </label>
-    <p class="hint dim">Before the clone, a queued issue with an unresolved link whose verb is listed above leaves it Queued instead of starting a run. Recheck timeout (humantime, e.g. <code>5m</code>) is the backoff before a blocked issue is re-evaluated. Unchecking "Block on cross-project links" ignores links to issues in other projects, so an audit action's own findings (filed as subtasks in another project) never block it.</p>
+    <label class="fld-inline">
+      <input type="checkbox" name="deps_settle_parked"{% if form.is_deps_settle_parked() %} checked{% endif %}>
+      <span>Treat parked blockers as settled</span>
+    </label>
+    <p class="hint dim">Before the clone, a queued issue with an unresolved link whose verb is listed above leaves it Queued instead of starting a run. Recheck timeout (humantime, e.g. <code>5m</code>) is the backoff before a blocked issue is re-evaluated. Unchecking "Block on cross-project links" ignores links to issues in other projects, so an audit action's own findings (filed as subtasks in another project) never block it. Checking "Treat parked blockers as settled" lets an issue proceed when an unresolved blocker's AI Agent is at this action's Needs Review or Failed label; the run is told which blockers were parked so it can report them (the audit action's daily parent run uses this).</p>
   </div>
 
   <div class="card">

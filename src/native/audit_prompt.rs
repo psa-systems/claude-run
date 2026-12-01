@@ -42,7 +42,7 @@ pub(crate) fn default_audit_prompt() -> String {
         "",
         "DAILY PARENT RUN steps:",
         "D1. Clone no target repository, run no audit phase, and create, tag, link, or queue no issue.",
-        "D2. Read the per-target results: each per-target issue that is a subtask of {{key}} (`yt issue inspect` each for its `## Result`), the per-target reports those issues name on the default branch, and both ledger files for each target.",
+        "D2. Read the per-target results: each per-target issue that is a subtask of {{key}} (`yt issue inspect` each for its `## Result`), the per-target reports those issues name on the default branch, and both ledger files for each target. A per-target issue named under `Parked blockers` at the end of this prompt is parked, not finished: read no report for it, and list it as parked, by key, in every table and summary D3 and D5 write.",
         "D3. Write `runs/<TYPE>-<YYYY-MM-DD>.md` with its `## Result`, `## Run summary` (including the unfiled-backlog table from `prompts/_filing.md` step 7), and `## Anchor table` sections. Add no `_coverage.md` or `_deferred.md` row; those belong to the per-target runs. Create nothing else.",
         "D4. Immediately before the write-back below, re-run `yt issue inspect {{key}}` and compare its description and links against what S1 showed. If nothing changed, continue to D5. If it changed, reconcile `runs/<TYPE>-<YYYY-MM-DD>.md` against the new text before writing back; if the change makes the run unsafe, contradictory, or ambiguous, take the blocker path below instead of writing back.",
         "D5. Tracker write-back for the day: rewrite the description of {{key}} so it leads with the run-wide `## Result` block (run-wide totals and a link to each per-target issue), keeping the original instructions below it under `## Run instructions (completed <YYYY-MM-DD>)`; then update the standing table in the description of the anchor issue named in the description of {{key}}. Anchor description only.",
@@ -276,5 +276,17 @@ mod tests {
             p.contains("- REVIEW FOLLOW-UP RUN: the same `yt issue create` scope and cap"),
             "the follow-up shape needs its own tracker-write permission line"
         );
+    }
+
+    /// CLAUDE-698: the daily parent run reports a per-target issue the gate
+    /// settled as parked instead of reading a report for it.
+    #[test]
+    fn daily_parent_reports_parked_per_target_issues_as_parked() {
+        let p = default_audit_prompt();
+        let d2 = p.find("D2.").expect("D2 step present");
+        let d3 = p.find("D3.").expect("D3 step present");
+        let step = &p[d2..d3];
+        assert!(step.contains("named under `Parked blockers`"), "{step}");
+        assert!(step.contains("list it as parked, by key"), "{step}");
     }
 }

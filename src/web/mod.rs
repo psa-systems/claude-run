@@ -4066,6 +4066,10 @@ struct YoutrackEditForm {
     /// Whether a link to another project blocks pickup
     /// (`dependencies.block_cross_project`). Present ("on") when checked.
     deps_block_cross_project: Option<String>,
+    /// Whether a parked blocker (AI Agent at the needs-review or failed
+    /// label) counts as settled (`dependencies.settle_parked`, SPEC-3.3.2).
+    /// Present ("on") when checked.
+    deps_settle_parked: Option<String>,
     /// AI Agent label for a deliberate zero-commit run
     /// (`states.no_code`). Blank inherits the `done` label.
     state_no_code: String,
@@ -4102,6 +4106,11 @@ impl YoutrackEditForm {
     /// [`Self::is_enabled`], absence means the box was unchecked.
     fn is_deps_block_cross_project(&self) -> bool {
         self.deps_block_cross_project.is_some()
+    }
+
+    /// Whether the settle-parked checkbox was ticked; absence means unchecked.
+    fn is_deps_settle_parked(&self) -> bool {
+        self.deps_settle_parked.is_some()
     }
 
     /// Whether the install-hooks checkbox was ticked. Like
@@ -4143,6 +4152,7 @@ fn youtrack_form_defaults() -> YoutrackEditForm {
         deps_recheck_timeout: deps.recheck_timeout,
         deps_block_on: deps.block_on.join(", "),
         deps_block_cross_project: deps.block_cross_project.then(|| "on".to_string()),
+        deps_settle_parked: deps.settle_parked.then(|| "on".to_string()),
         tags_needs_info: c.youtrack.tags.needs_info,
         yt_install_hooks: c.youtrack.install_hooks.then(|| "on".to_string()),
         ..Default::default()
@@ -4237,6 +4247,11 @@ fn action_to_youtrack_form(a: &Action) -> Option<YoutrackEditForm> {
             .youtrack
             .dependencies
             .block_cross_project
+            .then(|| "on".to_string()),
+        deps_settle_parked: yt
+            .youtrack
+            .dependencies
+            .settle_parked
             .then(|| "on".to_string()),
         state_no_code: s(&yt.youtrack.states.no_code),
         tags_needs_info: yt.youtrack.tags.needs_info.clone(),
@@ -4439,6 +4454,7 @@ fn youtrack_form_to_yaml(
         recheck_timeout,
         block_on,
         block_cross_project: form.is_deps_block_cross_project(),
+        settle_parked: form.is_deps_settle_parked(),
     };
     // AI Agent label for a deliberate zero-commit run. Blank -> no
     // `no_code` key (resolves to the `done` label).
@@ -11703,6 +11719,7 @@ mod tests {
             f.deps_recheck_timeout = "10m".to_string();
             f.deps_block_on = "depends on".to_string();
             f.deps_block_cross_project = None;
+            f.deps_settle_parked = Some("on".to_string());
             let yaml = youtrack_form_to_yaml(empty_base(), &f).unwrap();
             let loaded = crate::action::validate_str(&yaml, "<test>").unwrap();
             let crate::action::NativeConfig::Youtrack(yt) = loaded.action.native.unwrap() else {
@@ -11716,6 +11733,7 @@ mod tests {
                 !deps.block_cross_project,
                 "unchecked block_cross_project must save false"
             );
+            assert!(deps.settle_parked, "checked settle_parked must save true");
         }
 
         #[test]

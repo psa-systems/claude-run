@@ -94,6 +94,9 @@ native:
     # Left unset, findings file into the triggering issue's own project (the audit project).
     dependencies:
       block_cross_project: false
+      # SPEC-3.3.2 (CLAUDE-698): a per-target subtask parked at Needs Review or Failed no longer holds the daily
+      # parent Queued forever; the parent runs and reports that target as parked.
+      settle_parked: true
     # Merge the audit pull request once its CI is green, so the Epic resolves and the gated daily parent can run.
     automerge:
       enabled: true
