@@ -321,7 +321,11 @@ sits under and `<n>` counts the requirements in that section from 1. Code cites 
 - **SPEC-3.3.2**: Eligibility, checked at gather time and again after winning the concurrency gate: the custom field (default `AI Agent`)
   must still equal the queued value, and the dependency gate must pass. The dependency gate blocks on open issues linked
   by the configured verbs (defaults: `depends on`, `parent for`), leaves the issue queued, comments the blockers once,
-  and re-evaluates after `recheck_timeout`.
+  and re-evaluates after `recheck_timeout`. An action that sets `dependencies.settle_parked: true` (default `false`)
+  treats an open blocker whose custom field holds that action's needs-review or failed value as settled: it does not
+  block, and the run receives the keys of the parked blockers so its result can report them as parked. The shipped
+  `audit-run` action sets it, so a daily parent run proceeds when a per-target subtask is parked instead of waiting
+  for a person to un-park it.
 
 - **SPEC-3.3.3**: CI in-flight cap: after the dependency gate, a pickup is deferred while
   `concurrency.max_ci_in_flight_per_repo` of the repo's other open agent PRs have CI `pending`: the issue stays queued,
