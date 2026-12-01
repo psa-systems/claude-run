@@ -8032,7 +8032,7 @@ fn review_findings_comment(
 /// The summary prefix the runner writes on an audit review
 /// follow-up issue and reads back as the loop guard: a follow-up's own review
 /// failure must not file another follow-up.
-const AUDIT_FOLLOWUP_SUMMARY_PREFIX: &str = "Audit review follow-up: ";
+pub(crate) const AUDIT_FOLLOWUP_SUMMARY_PREFIX: &str = "Audit review follow-up: ";
 
 /// What filing an audit review follow-up came to.
 #[derive(Debug, Clone, PartialEq, Eq)]
