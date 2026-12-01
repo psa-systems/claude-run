@@ -1428,7 +1428,7 @@ async fn evaluate_eligibility(
     }
     // ---- dependency gate ----
     match dependency_gate(pool, backend, src, action, key, bypass_backoff, None).await {
-        Ok(GateDecision::Proceed) => Eligibility::Eligible,
+        Ok(GateDecision::Proceed { .. }) => Eligibility::Eligible,
         Ok(GateDecision::Blocked { blockers }) => {
             info!(
                 action = %action,
@@ -1605,6 +1605,7 @@ async fn process_job(
     // leave it Queued (auto-resumes when the dependency clears), consume no
     // attempt, and never clone or invoke claude. A disabled gate (or a met/absent
     // dependency set) returns `Proceed`.
+    let mut parked_blockers: Vec<String> = Vec::new();
     match dependency_gate(
         pool,
         backend,
@@ -1616,7 +1617,7 @@ async fn process_job(
     )
     .await
     {
-        Ok(GateDecision::Proceed) => {}
+        Ok(GateDecision::Proceed { parked }) => parked_blockers = parked,
         Ok(GateDecision::Blocked { blockers }) => {
             info!(
                 action = %action.name,
@@ -2023,7 +2024,7 @@ async fn process_job(
             )
         }
         Ok(()) => {
-            let prompt = match split_only {
+            let mut prompt = match split_only {
                 Some(minutes) => build_split_prompt(
                     src,
                     job,
@@ -2041,6 +2042,9 @@ async fn process_job(
                     resume.as_ref(),
                 ),
             };
+            if !parked_blockers.is_empty() {
+                prompt.push_str(&parked_blockers_note(&parked_blockers, &src.custom_field));
+            }
             let stream_log =
                 ClaudeInvoker::stream_log_path(&paths.logs_dir(), &action.name, key, attempts + 1);
             // SPEC-3.10.10: the run's start log line names the
@@ -3531,8 +3535,10 @@ impl Blocker {
 
 /// The pre-clone dependency gate's verdict.
 enum GateDecision {
-    /// No unmet dependency: pickup proceeds exactly as before.
-    Proceed,
+    /// No unmet dependency: pickup proceeds. `parked` names the open blockers
+    /// a `settle_parked` gate treated as settled (SPEC-3.3.2), rendered like
+    /// [`Blocker::display`]; empty otherwise.
+    Proceed { parked: Vec<String> },
     /// Blocked by unmet dependencies; the issue stays Queued.
     Blocked { blockers: Vec<String> },
 }
@@ -3635,7 +3641,7 @@ async fn dependency_gate(
     let deps = &src.dependencies;
     // Disabled: a no-op. No `yt` read, no DB touch; pickup proceeds as before.
     if !deps.enabled {
-        return Ok(GateDecision::Proceed);
+        return Ok(GateDecision::Proceed { parked: Vec::new() });
     }
     let prev = state::dependency_gate_get(pool, action, key).await?;
     let now_ms = state::now_epoch_ms();
@@ -3659,12 +3665,22 @@ async fn dependency_gate(
     let links = backend.issue_links(key)?;
     let own_project = (!deps.block_cross_project).then(|| project_key(key));
     let blockers = unmet_blockers(&links, &deps.block_on, own_project.as_deref());
+    let (blockers, parked) = if deps.settle_parked {
+        settle_parked_blockers(backend, src, action, key, blockers)
+    } else {
+        (blockers, Vec::new())
+    };
     if blockers.is_empty() {
         // Cleared (or never blocked): drop any persisted gate state, proceed.
         if prev.is_some() {
             state::dependency_gate_clear(pool, action, key).await?;
         }
-        return Ok(GateDecision::Proceed);
+        if !parked.is_empty() {
+            info!(action = %action, key = %key, parked = %blocker_signature(&parked), "dependency gate: only parked blockers remain; settled (settle_parked)");
+        }
+        return Ok(GateDecision::Proceed {
+            parked: parked.iter().map(Blocker::display).collect(),
+        });
     }
 
     let signature = blocker_signature(&blockers);
@@ -3704,6 +3720,48 @@ async fn dependency_gate(
     Ok(GateDecision::Blocked {
         blockers: blockers.iter().map(Blocker::display).collect(),
     })
+}
+
+/// SPEC-3.3.2: split `blockers` into those that still block and those a
+/// `settle_parked` gate treats as settled, because the blocker's custom field
+/// holds this action's needs-review or failed value. A blocker whose field
+/// cannot be read keeps blocking (logged at `warn`): an unknown state is never
+/// read as parked.
+fn settle_parked_blockers(
+    backend: &dyn IssueTracker,
+    src: &YoutrackSource,
+    action: &str,
+    key: &str,
+    blockers: Vec<Blocker>,
+) -> (Vec<Blocker>, Vec<Blocker>) {
+    let mut blocking = Vec::new();
+    let mut parked = Vec::new();
+    for b in blockers {
+        match backend.get_field(&b.id, &src.custom_field) {
+            Ok(value) if value == src.states.needs_review || value == src.states.failed => {
+                parked.push(b);
+            }
+            Ok(_) => blocking.push(b),
+            Err(e) => {
+                warn!(action = %action, key = %key, blocker = %b.id, error = %e, "dependency gate: reading a blocker's field failed; it keeps blocking");
+                blocking.push(b);
+            }
+        }
+    }
+    (blocking, parked)
+}
+
+/// The note appended to the agent's prompt when the gate let the run proceed
+/// past parked blockers (SPEC-3.3.2: "the run receives the keys of the parked
+/// blockers so its result can report them as parked").
+fn parked_blockers_note(parked: &[String], field: &str) -> String {
+    let mut s = format!(
+        "\n\nParked blockers: the dependency gate let this run proceed although these linked issues are still open, because their {field} field is at a needs-review or failed value (`dependencies.settle_parked`). Do not wait for them or treat their work as finished; report each one as parked, by key, in your result:\n"
+    );
+    for p in parked {
+        s.push_str(&format!("- {p}\n"));
+    }
+    s
 }
 
 /// Log how long the gate has held this issue, escalating to `warn`
@@ -19747,7 +19805,179 @@ mod tests {
         let d = dependency_gate(&pool, &backend, &s, "act", "AMBER-7", false, None)
             .await
             .unwrap();
-        assert!(matches!(d, GateDecision::Proceed), "scoped gate proceeds");
+        assert!(
+            matches!(d, GateDecision::Proceed { .. }),
+            "scoped gate proceeds"
+        );
+    }
+
+    /// CLAUDE-698 fixture: MX-16 is `parent for` TASK-40 and TASK-41, both
+    /// unresolved, with each child's `AI Agent` answering as given (`None`
+    /// makes the field read fail). Every comment is accepted.
+    fn parked_gate_backend(
+        task40: Option<&str>,
+        task41: Option<&str>,
+    ) -> (Arc<StubRunner>, CliBackend) {
+        let inspect = r#"{"links":[{"direction":"OUTWARD","verb":"parent for","issues":[{"idReadable":"TASK-40","summary":"x"},{"idReadable":"TASK-41","summary":"y"}]}]}"#;
+        let mut runner = StubRunner::new()
+            .ok("yt", &["issue", "inspect", "MX-16", "--json"], inspect)
+            .ok_prefix("yt issue comment MX-16 ", "");
+        for (key, value) in [("TASK-40", task40), ("TASK-41", task41)] {
+            let args = ["issue", "get-field", key, "AI Agent"];
+            runner = match value {
+                Some(v) => runner.ok("yt", &args, v),
+                None => runner.fail("yt", &args, 1, "field read failed"),
+            };
+        }
+        let runner = Arc::new(runner);
+        let backend = CliBackend::new(runner.clone()).with_git_retry_waits([Duration::ZERO; 3]);
+        (runner, backend)
+    }
+
+    fn settle_parked_src() -> YoutrackSource {
+        let mut s = src();
+        s.dependencies.settle_parked = true;
+        s
+    }
+
+    /// CLAUDE-698 / SPEC-3.3.2: with `settle_parked`, blockers parked at the
+    /// needs-review or failed label are settled, the gate proceeds, and the
+    /// parked keys come back for the prompt note.
+    #[tokio::test]
+    async fn settle_parked_proceeds_when_every_blocker_is_parked() {
+        let (_runner, backend) = parked_gate_backend(Some("Needs Review"), Some("Failed"));
+        let pool = mem_pool().await;
+        let d = dependency_gate(
+            &pool,
+            &backend,
+            &settle_parked_src(),
+            "act",
+            "MX-16",
+            false,
+            None,
+        )
+        .await
+        .unwrap();
+        match d {
+            GateDecision::Proceed { parked } => assert_eq!(
+                parked,
+                vec![
+                    "TASK-40 (parent for)".to_string(),
+                    "TASK-41 (parent for)".to_string()
+                ]
+            ),
+            GateDecision::Blocked { blockers } => {
+                panic!("expected Proceed, got Blocked {blockers:?}")
+            }
+        }
+        assert!(
+            state::dependency_gate_get(&pool, "act", "MX-16")
+                .await
+                .unwrap()
+                .is_none(),
+            "a settled gate persists no blocked state"
+        );
+    }
+
+    /// CLAUDE-698: a blocker that is still being worked keeps blocking, and
+    /// the blocker comment names only it, not the parked one.
+    #[tokio::test]
+    async fn settle_parked_still_blocks_on_a_blocker_that_is_not_parked() {
+        let (runner, backend) = parked_gate_backend(Some("Needs Review"), Some("Working"));
+        let pool = mem_pool().await;
+        let d = dependency_gate(
+            &pool,
+            &backend,
+            &settle_parked_src(),
+            "act",
+            "MX-16",
+            false,
+            None,
+        )
+        .await
+        .unwrap();
+        match d {
+            GateDecision::Blocked { blockers } => {
+                assert_eq!(blockers, vec!["TASK-41 (parent for)".to_string()])
+            }
+            GateDecision::Proceed { .. } => panic!("a working blocker must still block"),
+        }
+        let comments: Vec<String> = runner
+            .calls
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|c| c.starts_with("yt issue comment MX-16"))
+            .cloned()
+            .collect();
+        assert_eq!(comments.len(), 1, "{comments:?}");
+        assert!(comments[0].contains("TASK-41"), "{comments:?}");
+        assert!(!comments[0].contains("TASK-40"), "{comments:?}");
+    }
+
+    /// CLAUDE-698: a blocker whose field cannot be read is never read as
+    /// parked; it keeps blocking.
+    #[tokio::test]
+    async fn settle_parked_keeps_an_unreadable_blocker_blocking() {
+        let (_runner, backend) = parked_gate_backend(Some("Failed"), None);
+        let pool = mem_pool().await;
+        let d = dependency_gate(
+            &pool,
+            &backend,
+            &settle_parked_src(),
+            "act",
+            "MX-16",
+            false,
+            None,
+        )
+        .await
+        .unwrap();
+        match d {
+            GateDecision::Blocked { blockers } => {
+                assert_eq!(blockers, vec!["TASK-41 (parent for)".to_string()])
+            }
+            GateDecision::Proceed { .. } => panic!("an unreadable blocker must still block"),
+        }
+    }
+
+    /// CLAUDE-698: the default (`settle_parked: false`) keeps the strict gate
+    /// and does not even read the blockers' fields.
+    #[tokio::test]
+    async fn default_gate_blocks_on_parked_blockers_without_reading_their_fields() {
+        let (runner, backend) = parked_gate_backend(Some("Needs Review"), Some("Failed"));
+        let pool = mem_pool().await;
+        let d = dependency_gate(&pool, &backend, &src(), "act", "MX-16", false, None)
+            .await
+            .unwrap();
+        assert!(
+            matches!(d, GateDecision::Blocked { .. }),
+            "strict gate blocks"
+        );
+        assert!(
+            !runner
+                .calls
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|c| c.contains("get-field")),
+            "the strict gate reads no blocker field"
+        );
+    }
+
+    /// CLAUDE-698: the prompt note names every parked blocker and the field.
+    #[test]
+    fn parked_blockers_note_names_each_parked_blocker() {
+        let note = parked_blockers_note(
+            &[
+                "TASK-40 (parent for)".to_string(),
+                "TASK-41 (parent for)".to_string(),
+            ],
+            "AI Agent",
+        );
+        assert!(note.contains("Parked blockers:"), "{note}");
+        assert!(note.contains("AI Agent field"), "{note}");
+        assert!(note.contains("- TASK-40 (parent for)\n"), "{note}");
+        assert!(note.contains("- TASK-41 (parent for)\n"), "{note}");
     }
 
     /// A blocked issue is left Queued, a blocker comment is posted
@@ -19904,7 +20134,7 @@ mod tests {
         let d = dependency_gate(&pool, &backend, &s, "act", "MX-16", false, None)
             .await
             .unwrap();
-        assert!(matches!(d, GateDecision::Proceed));
+        assert!(matches!(d, GateDecision::Proceed { .. }));
         assert!(
             runner.calls.lock().unwrap().is_empty(),
             "disabled gate must not touch yt"
@@ -19934,7 +20164,7 @@ mod tests {
         let d = dependency_gate(&pool, &backend, &s, "act", "MX-16", false, None)
             .await
             .unwrap();
-        assert!(matches!(d, GateDecision::Proceed));
+        assert!(matches!(d, GateDecision::Proceed { .. }));
         assert!(
             state::dependency_gate_get(&pool, "act", "MX-16")
                 .await
@@ -19974,7 +20204,7 @@ mod tests {
             .await
             .unwrap();
         assert!(
-            matches!(d, GateDecision::Proceed),
+            matches!(d, GateDecision::Proceed { .. }),
             "manual trigger re-reads live and proceeds on the resolved blocker"
         );
         assert!(

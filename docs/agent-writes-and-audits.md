@@ -115,6 +115,9 @@ parent plus one Epic per target and queues all of them, and `parent for` keeps t
 resolves, so the run summary has something to summarize. Each finding is filed as a subtask of its Epic, which makes the
 Epic `parent for` open issues in other projects. `dependencies.block_cross_project: false` makes the gate ignore
 those, or an Epic retried after a transient failure would wait until every one of its findings was worked.
+`dependencies.settle_parked: true` (SPEC-3.3.2, CLAUDE-698) lets the daily parent run when a per-target Epic is parked
+at Needs Review or Failed instead of resolved: the gate treats it as settled, names it in a `Parked blockers` note
+appended to the prompt, and the daily run reports that target as parked rather than waiting on it indefinitely.
 `concurrency.max_parallel: 1` keeps one audit in flight at a time; per-target caps and the coverage ledger, not
 serialization, are what keep a rotation affordable. `automerge.enabled: true` merges an audit pull request once its CI
 is green, which is what resolves its Epic and so releases the gated daily parent; the merge is normally event-driven,
