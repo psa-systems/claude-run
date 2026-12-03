@@ -2325,6 +2325,13 @@ implementation.
   the staleness drop above; this is the manual counterpart to the automatic drop, triggered from the Settings Auth
   card.
 
+- **SPEC-7.5.4**: How long the broker waits for the child to exit or answer after a code is submitted (`SPEC-7.5.2`) is
+  `45s` by default and is set with the environment variable `CLAUDE_RUN_LOGIN_CODE_TIMEOUT_SECONDS`, a whole number of
+  seconds from `1` to `900`. The variable is read once, when the daemon starts. A value that is not a whole number in
+  that range makes startup fail with an error naming the variable and the offending value; it is never replaced by the
+  default. The timeout error shown to the operator states the number of seconds that was in force. The `30s` wait for
+  the authorize URL (`SPEC-7.5.1`) is not configurable.
+
 ### 7.6 TCP surface authentication
 
 - **SPEC-7.6.1**: TCP surface authentication is required for any non-loopback bind, or for a loopback bind with `require_auth_on_loopback`
