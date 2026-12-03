@@ -652,6 +652,20 @@ sits under and `<n>` counts the requirements in that section from 1. Code cites 
   is required, scheduling stops, webhook deliveries are acknowledged and dropped with a `run_events` row, and runs
   stop picking up jobs (exit code 8). The Settings page can run an interactive Claude sign-in through the daemon.
 
+- **SPEC-3.7.4**: A stored Anthropic API key, or else `ANTHROPIC_API_KEY` from the daemon's own environment, is exported as
+  `ANTHROPIC_API_KEY` to every `claude` child and to the status probe (`SPEC-7.4.1`). While one is present, the key is
+  the credential the child is given, whether or not a `.credentials.json` login also exists, and readiness, the
+  banner and the logs treat it as the credential in use.
+
+- **SPEC-3.7.5**: Every `login_required` trip records its source: `api_key` when the failing invocation or probe was given an API key
+  (`SPEC-3.7.4`), `login` otherwise. The source is logged at `error` with the trip, appears in the banner and in
+  `not_ready_reason` on `/api/status`, and is named in the `run_events` row of a dropped delivery. For `api_key` the
+  banner names the key as the failing credential and tells the operator to replace or remove it (`SPEC-4.3.62`,
+  `SPEC-4.3.63`); it does not tell them to sign in again. A trip with source `api_key` is cleared only by a key save
+  that passed its check, by removing the key, or by a daemon restart with a changed environment; a probe reporting
+  `loggedIn: true` never clears it, because the probe does not validate an externally supplied key. A trip with source
+  `login` clears as before, on a verified sign-in (`SPEC-7.5.5`) or a probe reporting `loggedIn: true`.
+
 ### 3.8 Garbage collection and retention
 
 - **SPEC-3.8.1**: All sweeps are DB-backed settings, enabled by default flags in each section, and run at serve start and hourly.
@@ -1496,8 +1510,10 @@ sits under and `<n>` counts the requirements in that section from 1. Code cites 
   value, and a save takes effect without a daemon restart.
 
 - **SPEC-4.3.27**: The Claude, YouTrack, Forgejo, GitHub and git auth cards each validate and materialize their own credential
-  (`SPEC-7.3.1` through `SPEC-7.3.4`) on save; a card left blank clears that credential's configured secret reference rather than leaving a
-  stale reference pointed at a deleted secret.
+  (`SPEC-7.3.1` through `SPEC-7.3.4`) on save; a YouTrack, Forgejo, GitHub or git card left blank clears that credential's
+  configured secret reference rather than leaving a stale reference pointed at a deleted secret. The Claude card's API
+  key field is the exception: a blank submission is rejected with an error naming the field, and the stored key is
+  removed only by the explicit action in `SPEC-4.3.62`.
 
 - **SPEC-4.3.28**: The email test action (`auth_test_email`) sends a real test message through the configured SMTP settings and
   reports delivery failure inline, without persisting anything.
@@ -1510,6 +1526,21 @@ sits under and `<n>` counts the requirements in that section from 1. Code cites 
   `/settings/auth/github`, `/settings/auth/git`, `/settings/auth/email/test`); each also answers `GET` with a `303`
   redirect to `/settings` rather than `405`, since a rejected submission re-renders the full page at that same URL.
   `/settings/auth/claude/cancel` stays POST-only: it always redirects and never renders a page.
+  `/settings/auth/claude/remove-key` (`SPEC-4.3.62`) is POST-only on the same terms as the other Claude card routes.
+
+- **SPEC-4.3.62**: While a stored Anthropic API key exists, the Claude auth card shows a remove action for it, and shows none
+  otherwise. Posting it deletes the stored secret, clears `anthropic_key_ref`, clears the key held in memory for
+  `claude` children and the status probe, and clears a login-required trip whose source is that key (`SPEC-3.7.5`), all
+  in the one request and with no restart. It logs one `info` line naming the secret. A step that fails fails the request
+  with a message naming the step, and the card never shows the key as removed unless the secret is gone. Posting it with
+  no stored key is an error, not a silent no-op.
+
+- **SPEC-4.3.63**: Saving an Anthropic API key first runs a bounded live authentication check with that key (`30s`, with no
+  model run), and has three outcomes that are never collapsed: accepted, and the key is stored; rejected as invalid,
+  and nothing is stored, the card re-renders with a `4xx` status and the rejection reason from the check; the check
+  could not complete (spawn failure, timeout, network), and nothing is stored, the card says the check could not
+  complete and why, as a different message from a rejection. A key is never stored unchecked. A save that stores a key
+  clears a login-required trip whose source is the key (`SPEC-3.7.5`).
 
 #### About and activity pages
 
@@ -2307,6 +2338,15 @@ implementation.
   never be collapsed into either decided answer, so a transient probe failure never flips readiness in either
   direction.
 
+- **SPEC-7.4.2**: Each probe outcome (`loggedIn` true, `loggedIn` false, indeterminate) is logged at `info` when it differs from the
+  previous one, naming the outcome and the credential source in use (`SPEC-3.7.5`). Whenever a probe reports
+  `loggedIn: false`, and whenever the gate trips `login_required` (`SPEC-3.2.8`), one `warn` line records the state of
+  `.credentials.json` in the agent config dir: whether it exists, its modification time, `claudeAiOauth.expiresAt` and
+  `refreshTokenExpiresAt` as UTC times, whether `expiresAt` is zero, and each `.credentials.json.tmp.*` sibling newer
+  than it (path, modification time, size). A file that cannot be read or parsed is an `error` naming the path and the
+  cause. A `.credentials.json.tmp.*` sibling newer than `.credentials.json` is also a `warn` on every probe, once for
+  each distinct set of such files. No log line carries a token or any credential field other than the two expiry times.
+
 ### 7.5 Interactive Claude sign-in broker
 
 - **SPEC-7.5.1**: Starting a broker-driven `claude auth login` replaces any session already in flight (an operator pressing the button
@@ -2331,6 +2371,15 @@ implementation.
   that range makes startup fail with an error naming the variable and the offending value; it is never replaced by the
   default. The timeout error shown to the operator states the number of seconds that was in force. The `30s` wait for
   the authorize URL (`SPEC-7.5.1`) is not configurable.
+
+- **SPEC-7.5.5**: A child exiting `0` is `LoggedIn` only after the broker has read `.credentials.json` in the agent config dir and
+  found a `claudeAiOauth` entry whose `expiresAt` is a time in the future. A missing file, a file that does not parse,
+  an `expiresAt` of zero or in the past, or a `.credentials.json.tmp.*` sibling in the same directory that is newer than
+  `.credentials.json` ends the session as `Failed`, not `LoggedIn`: the login-required gate is not cleared, the card
+  tells the operator what was observed, and an `error` line names the path, the observed values and each such sibling
+  (path, modification time, size). A verified sign-in logs one `info` line with the `expiresAt` time. The broker never
+  renames, copies or deletes a credential file to repair it. No log line, page or error carries a token or any
+  credential field other than the two expiry times.
 
 ### 7.6 TCP surface authentication
 
