@@ -215,7 +215,7 @@ mod tests {
         );
     }
 
-    /// CLAUDE-680: the runner files an `Audit review follow-up: <KEY> ...`
+    /// The runner files an `Audit review follow-up: <KEY> ...`
     /// Task and queues it for `audit-run`; S1 must accept it as a third run
     /// shape instead of sending it down the blocker path, and the summary
     /// pattern must match the one `file_audit_followup` writes.
@@ -249,7 +249,7 @@ mod tests {
         );
     }
 
-    /// CLAUDE-680: a follow-up run writes its report before filing, files
+    /// A follow-up run writes its report before filing, files
     /// from that report under the same filing log and resume rule as a
     /// per-target run, links findings under the per-target issue, and never
     /// writes on that issue itself.
@@ -278,7 +278,7 @@ mod tests {
         );
     }
 
-    /// CLAUDE-698: the daily parent run reports a per-target issue the gate
+    /// The daily parent run reports a per-target issue the gate
     /// settled as parked instead of reading a report for it.
     #[test]
     fn daily_parent_reports_parked_per_target_issues_as_parked() {

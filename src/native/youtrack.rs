@@ -19811,7 +19811,7 @@ mod tests {
         );
     }
 
-    /// CLAUDE-698 fixture: MX-16 is `parent for` TASK-40 and TASK-41, both
+    /// Fixture: MX-16 is `parent for` TASK-40 and TASK-41, both
     /// unresolved, with each child's `AI Agent` answering as given (`None`
     /// makes the field read fail). Every comment is accepted.
     fn parked_gate_backend(
@@ -19840,7 +19840,7 @@ mod tests {
         s
     }
 
-    /// CLAUDE-698 / SPEC-3.3.2: with `settle_parked`, blockers parked at the
+    /// SPEC-3.3.2: with `settle_parked`, blockers parked at the
     /// needs-review or failed label are settled, the gate proceeds, and the
     /// parked keys come back for the prompt note.
     #[tokio::test]
@@ -19879,7 +19879,7 @@ mod tests {
         );
     }
 
-    /// CLAUDE-698: a blocker that is still being worked keeps blocking, and
+    /// A blocker that is still being worked keeps blocking, and
     /// the blocker comment names only it, not the parked one.
     #[tokio::test]
     async fn settle_parked_still_blocks_on_a_blocker_that_is_not_parked() {
@@ -19915,7 +19915,7 @@ mod tests {
         assert!(!comments[0].contains("TASK-40"), "{comments:?}");
     }
 
-    /// CLAUDE-698: a blocker whose field cannot be read is never read as
+    /// A blocker whose field cannot be read is never read as
     /// parked; it keeps blocking.
     #[tokio::test]
     async fn settle_parked_keeps_an_unreadable_blocker_blocking() {
@@ -19940,7 +19940,7 @@ mod tests {
         }
     }
 
-    /// CLAUDE-698: the default (`settle_parked: false`) keeps the strict gate
+    /// The default (`settle_parked: false`) keeps the strict gate
     /// and does not even read the blockers' fields.
     #[tokio::test]
     async fn default_gate_blocks_on_parked_blockers_without_reading_their_fields() {
@@ -19964,7 +19964,7 @@ mod tests {
         );
     }
 
-    /// CLAUDE-698: the prompt note names every parked blocker and the field.
+    /// The prompt note names every parked blocker and the field.
     #[test]
     fn parked_blockers_note_names_each_parked_blocker() {
         let note = parked_blockers_note(
