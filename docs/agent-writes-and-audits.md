@@ -85,7 +85,7 @@ resolves after the rename, but it appears in no project listing and must not be 
 upgrade updates the audit prompt. `claude-run action show audit-run` prints `"prompt_source": "builtin:audit"`. The
 preset handles three run shapes (a per-target Epic, the daily parent, and an `Audit review follow-up: <KEY> ...` Task
 the runner files after a failed post-success review, which verifies and files the hits that run's report missed under
-the same per-target issue and extends its report; CLAUDE-680) and permits the tracker writes the default
+the same per-target issue and extends its report) and permits the tracker writes the default
 prompt forbids: one summary comment per target on the parent issue, a `## Result` block on the run's own issue
 description, the standing table on the anchor issue (daily parent run only), and filing the run's findings.
 Findings are
@@ -115,7 +115,7 @@ parent plus one Epic per target and queues all of them, and `parent for` keeps t
 resolves, so the run summary has something to summarize. Each finding is filed as a subtask of its Epic, which makes the
 Epic `parent for` open issues in other projects. `dependencies.block_cross_project: false` makes the gate ignore
 those, or an Epic retried after a transient failure would wait until every one of its findings was worked.
-`dependencies.settle_parked: true` (SPEC-3.3.2, CLAUDE-698) lets the daily parent run when a per-target Epic is parked
+`dependencies.settle_parked: true` (SPEC-3.3.2) lets the daily parent run when a per-target Epic is parked
 at Needs Review or Failed instead of resolved: the gate treats it as settled, names it in a `Parked blockers` note
 appended to the prompt, and the daily run reports that target as parked rather than waiting on it indefinitely.
 `concurrency.max_parallel: 1` keeps one audit in flight at a time; per-target caps and the coverage ledger, not

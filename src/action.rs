@@ -435,7 +435,7 @@ pub struct Dependencies {
     /// no longer holds the issue Queued; the run is told which blockers were
     /// parked so it can report them. `false` (the default) keeps the strict
     /// gate. The shipped `audit-run` action sets it, so a daily parent run is
-    /// not held forever by a parked per-target subtask (CLAUDE-698).
+    /// not held forever by a parked per-target subtask.
     pub settle_parked: bool,
 }
 
@@ -1826,7 +1826,7 @@ native:
         // The parent gate is what makes the daily summary run last, so it must
         // not be disabled here.
         assert!(cfg.youtrack.dependencies.enabled);
-        // CLAUDE-698: a parked per-target subtask must not hold the daily
+        // A parked per-target subtask must not hold the daily
         // parent Queued forever.
         assert!(cfg.youtrack.dependencies.settle_parked);
         // One audit at a time: the cost-control property.
