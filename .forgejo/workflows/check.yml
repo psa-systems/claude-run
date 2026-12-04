@@ -405,6 +405,8 @@ jobs:
         uses: https://code.forgejo.org/actions/checkout@v7
         with:
           fetch-depth: 1
+          # The justfile imports common/common.just and dprint.json extends common/dprint-base.json.
+          submodules: true
 
       - name: Check dprint
         run: just check-dprint
