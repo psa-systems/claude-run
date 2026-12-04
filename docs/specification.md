@@ -19,7 +19,7 @@ sits under and `<n>` counts the requirements in that section from 1. Code cites 
     pull-request branch or turns a plain-issue comment into a queued tracker issue.
 
 - **SPEC-1.1.2**: Users are operators of a runner instance. The web UI, the HTTP API and the CLI control a single daemon with a single
-  state store. Several instances may be peered to share liveness, webhook claims and run summaries (`SPEC-3.17.1` through `SPEC-3.17.12`); each
+  state store. Several instances may be peered to share liveness, webhook claims, work ownership, lifecycle notices and run summaries (`SPEC-3.17.1` through `SPEC-3.17.22`); each
   still keeps its own state store.
 
 ### 1.2 Exclusions
@@ -89,11 +89,11 @@ sits under and `<n>` counts the requirements in that section from 1. Code cites 
 
 ### 2.3 Data flow
 
-  ```
-  tracker issue (queued) -> youtrack action -> clone -> claude session -> draft PR -> verification gate -> review session -> ready PR
-  forge CI failure -> webhook -> verify/replay/rate-limit -> log fetch + redact -> triage -> tracker issue
-  PR comment "/claude ..." -> webhook -> authorize -> claude session -> push within caps -> reply
-  ```
+```
+tracker issue (queued) -> youtrack action -> clone -> claude session -> draft PR -> verification gate -> review session -> ready PR
+forge CI failure -> webhook -> verify/replay/rate-limit -> log fetch + redact -> triage -> tracker issue
+PR comment "/claude ..." -> webhook -> authorize -> claude session -> push within caps -> reply
+```
 
 - **SPEC-2.3.1**: Every external effect goes through external CLIs resolved from `PATH`: `yt` (YouTrack), `fj` (Forgejo), `gh` and a
   GitHub MCP endpoint (GitHub), `git`, `claude`, `nu` (default interpreter for scripted actions), `timeout` and `docker`.
@@ -107,27 +107,27 @@ sits under and `<n>` counts the requirements in that section from 1. Code cites 
 
 - **SPEC-2.4.1**: The source tree is laid out as follows:
 
-  | Path | Role |
-  |---|---|
-  | `src/bin/claude-run.rs` | CLI definition and subcommand handlers |
-  | `src/daemon.rs` | serve loop, scheduler, listeners, background loops |
-  | `src/action.rs` | action YAML schema and validation |
-  | `src/native/` | native action handlers (`youtrack`, `closed-issue-summary`, audit prompt) |
-  | `src/job.rs`, `src/claude.rs` | per-job pipeline, `claude` invocation, usage and budget accounting |
-  | `src/provider/` | tracker and forge backends (`yt`, `fj`, `gh` command wrappers) |
-  | `src/web/` | web UI handlers and the two webhook listeners |
-  | `src/auth.rs`, `src/web_admin.rs` | TCP-surface authentication, accounts, TOTP, invites |
-  | `src/api.rs` | JSON API |
-  | `src/mcp.rs`, `src/mcp_http.rs` | read-only troubleshooting MCP server (stdio and HTTP) |
-  | `src/triage.rs`, `src/autofix.rs`, `src/mint.rs`, `src/ci_failure/` | CI-failure triage, issue mint, failure store |
-  | `src/secrets.rs`, `src/service_auth.rs` | encrypted secrets store, service credential materialization |
-  | `src/settings.rs`, `src/config.rs` | `config.toml` and DB-backed settings |
-  | `src/state.rs`, `src/db.rs` | state store queries, pool and migrations |
-  | `src/gc.rs`, `src/retention.rs` | file and row retention |
-  | `migrations/sqlite`, `migrations/postgres` | schema |
-  | `templates/`, `assets/` | web UI |
-  | `oci-build/`, `compose.yml`, `deploy/` | container image and deployment |
-  | `actions/` | shipped example action files |
+  | Path                                                                | Role                                                                      |
+  | ------------------------------------------------------------------- | ------------------------------------------------------------------------- |
+  | `src/bin/claude-run.rs`                                             | CLI definition and subcommand handlers                                    |
+  | `src/daemon.rs`                                                     | serve loop, scheduler, listeners, background loops                        |
+  | `src/action.rs`                                                     | action YAML schema and validation                                         |
+  | `src/native/`                                                       | native action handlers (`youtrack`, `closed-issue-summary`, audit prompt) |
+  | `src/job.rs`, `src/claude.rs`                                       | per-job pipeline, `claude` invocation, usage and budget accounting        |
+  | `src/provider/`                                                     | tracker and forge backends (`yt`, `fj`, `gh` command wrappers)            |
+  | `src/web/`                                                          | web UI handlers and the two webhook listeners                             |
+  | `src/auth.rs`, `src/web_admin.rs`                                   | TCP-surface authentication, accounts, TOTP, invites                       |
+  | `src/api.rs`                                                        | JSON API                                                                  |
+  | `src/mcp.rs`, `src/mcp_http.rs`                                     | read-only troubleshooting MCP server (stdio and HTTP)                     |
+  | `src/triage.rs`, `src/autofix.rs`, `src/mint.rs`, `src/ci_failure/` | CI-failure triage, issue mint, failure store                              |
+  | `src/secrets.rs`, `src/service_auth.rs`                             | encrypted secrets store, service credential materialization               |
+  | `src/settings.rs`, `src/config.rs`                                  | `config.toml` and DB-backed settings                                      |
+  | `src/state.rs`, `src/db.rs`                                         | state store queries, pool and migrations                                  |
+  | `src/gc.rs`, `src/retention.rs`                                     | file and row retention                                                    |
+  | `migrations/sqlite`, `migrations/postgres`                          | schema                                                                    |
+  | `templates/`, `assets/`                                             | web UI                                                                    |
+  | `oci-build/`, `compose.yml`, `deploy/`                              | container image and deployment                                            |
+  | `actions/`                                                          | shipped example action files                                              |
 
 ## 3. Functional requirements
 
@@ -157,8 +157,8 @@ sits under and `<n>` counts the requirements in that section from 1. Code cites 
   `daily_budget_usd` (5.00), `run_budget_usd`, `budget_warn_fraction`, `max_issues_per_run`, `review_timeout_seconds`
   (1800). `concurrency` has `max_parallel` and a `key` list; two jobs sharing a concurrency key never overlap, across
   scheduled runs and manual triggers. `concurrency.max_ci_in_flight_per_repo` (default 3, `0` disables) caps the runner
-  PRs on one repo with CI pending (`SPEC-3.3.1` through `SPEC-3.3.25`). The key is the literal joined value of those fields, not prefixed by the
-  action name, and is held in one process-wide gate: two jobs from *different* actions that resolve to the same key
+  PRs on one repo with CI pending (`SPEC-3.3.1` through `SPEC-3.3.26`). The key is the literal joined value of those fields, not prefixed by the
+  action name, and is held in one process-wide gate: two jobs from _different_ actions that resolve to the same key
   value also never overlap, not only two jobs of the same action.
 
 - **SPEC-3.1.7**: `claude` block: `cwd`, `allowed_tools`, `permission_mode`, `model`, `effort`, `autocompact`. Precedence for model,
@@ -321,7 +321,11 @@ sits under and `<n>` counts the requirements in that section from 1. Code cites 
 - **SPEC-3.3.2**: Eligibility, checked at gather time and again after winning the concurrency gate: the custom field (default `AI Agent`)
   must still equal the queued value, and the dependency gate must pass. The dependency gate blocks on open issues linked
   by the configured verbs (defaults: `depends on`, `parent for`), leaves the issue queued, comments the blockers once,
-  and re-evaluates after `recheck_timeout`.
+  and re-evaluates after `recheck_timeout`. An action that sets `dependencies.settle_parked: true` (default `false`)
+  treats an open blocker whose custom field holds that action's needs-review or failed value as settled: it does not
+  block, and the run receives the keys of the parked blockers so its result can report them as parked. The shipped
+  `audit-run` action sets it, so a daily parent run proceeds when a per-target subtask is parked instead of waiting
+  for a person to un-park it.
 
 - **SPEC-3.3.3**: CI in-flight cap: after the dependency gate, a pickup is deferred while
   `concurrency.max_ci_in_flight_per_repo` of the repo's other open agent PRs have CI `pending`: the issue stays queued,
@@ -479,9 +483,11 @@ sits under and `<n>` counts the requirements in that section from 1. Code cites 
 - **SPEC-3.3.24**: A file change a failing check requires is allowed in the diff and is justified in the PR body; the gate checks the
   state of the clone after the agent's own commits, not whether the agent's diff was minimal.
 
-- **SPEC-3.3.25**: The clone's own commit hooks (`SPEC-3.3.1` through `SPEC-3.3.25`'s `just install-hooks` step) already run locally on every commit; the
+- **SPEC-3.3.25**: The clone's own commit hooks (`SPEC-3.3.1` through `SPEC-3.3.26`'s `just install-hooks` step) already run locally on every commit; the
   `pre-push` hook never runs on a runner push (`SPEC-3.3.8` through `SPEC-3.3.19`). This gate is independent of both and runs even when the
   clone has no hooks installed, or the host has no `just install-hooks` recipe to run.
+
+- **SPEC-3.3.26**: Superseded by `SPEC-3.17.16`.
 
 ### 3.4 Closed-issue summary action (`kind: closed-issue-summary`)
 
@@ -646,6 +652,20 @@ sits under and `<n>` counts the requirements in that section from 1. Code cites 
   is required, scheduling stops, webhook deliveries are acknowledged and dropped with a `run_events` row, and runs
   stop picking up jobs (exit code 8). The Settings page can run an interactive Claude sign-in through the daemon.
 
+- **SPEC-3.7.4**: A stored Anthropic API key, or else `ANTHROPIC_API_KEY` from the daemon's own environment, is exported as
+  `ANTHROPIC_API_KEY` to every `claude` child and to the status probe (`SPEC-7.4.1`). While one is present, the key is
+  the credential the child is given, whether or not a `.credentials.json` login also exists, and readiness, the
+  banner and the logs treat it as the credential in use.
+
+- **SPEC-3.7.5**: Every `login_required` trip records its source: `api_key` when the failing invocation or probe was given an API key
+  (`SPEC-3.7.4`), `login` otherwise. The source is logged at `error` with the trip, appears in the banner and in
+  `not_ready_reason` on `/api/status`, and is named in the `run_events` row of a dropped delivery. For `api_key` the
+  banner names the key as the failing credential and tells the operator to replace or remove it (`SPEC-4.3.62`,
+  `SPEC-4.3.63`); it does not tell them to sign in again. A trip with source `api_key` is cleared only by a key save
+  that passed its check, by removing the key, or by a daemon restart with a changed environment; a probe reporting
+  `loggedIn: true` never clears it, because the probe does not validate an externally supplied key. A trip with source
+  `login` clears as before, on a verified sign-in (`SPEC-7.5.5`) or a probe reporting `loggedIn: true`.
+
 ### 3.8 Garbage collection and retention
 
 - **SPEC-3.8.1**: All sweeps are DB-backed settings, enabled by default flags in each section, and run at serve start and hourly.
@@ -710,8 +730,8 @@ sits under and `<n>` counts the requirements in that section from 1. Code cites 
 - **SPEC-3.8.14**: Rows older than `retention_days` (180), by their stored `ts`, are deleted from `job_outcomes`, `run_events`,
   `ci_failure_runs` and `claude_invocations`. Each pruned table has a single-column index on `ts` so the cutoff
   predicate seeks rather than scans. `run_summaries` rows are pruned the same way by `ended_at`, except that each
-  origin's newest row is kept so the next `seq` never restarts, and `peer_claims` rows after 24 hours by `claimed_at`
-  (`SPEC-3.17.1` through `SPEC-3.17.12`).
+  origin's newest row is kept so the next `seq` never restarts, and `peer_claims` rows after 24 hours by `claimed_at`, and `peer_work_events` rows after 24 hours by `received_at`
+  (`SPEC-3.17.1` through `SPEC-3.17.22`).
 
 - **SPEC-3.8.15**: `ci_failures`, `ci_failure_tests` and `agent_pull_requests` are never pruned by this sweep: a resolved failure or a
   merged PR must still be matchable against a regression months later, so only the per-sighting/per-invocation
@@ -850,7 +870,7 @@ sits under and `<n>` counts the requirements in that section from 1. Code cites 
    the issue in a daemon that is running, OR the field was set to `Working` recently enough that a run started by a
    DIFFERENT runner instance polling the same tracker query may still legitimately own it (item 2). The runner never
    leaves `Working` behind on any exit path, including a crash, a restart, a kill, a timeout and a cancel. With
-   peered instances (`SPEC-3.17.1` through `SPEC-3.17.12`) the row may also be in a peer's daemon (`SPEC-3.17.7`).
+   peered instances (`SPEC-3.17.1` through `SPEC-3.17.22`) the row may also be in a peer's daemon (`SPEC-3.17.7`).
 
 2. **SPEC-3.12.3**: **Reconcile sweep.** On daemon start and every 300 seconds (the automerge reconciler interval), the runner lists
    issues whose field reads `Working` and which have no in-flight row. `run_inflight_jobs` only knows runs of the
@@ -862,7 +882,7 @@ sits under and `<n>` counts the requirements in that section from 1. Code cites 
    (`SPEC-3.14.1` through `SPEC-3.14.9`). Each correction is logged at `warn` naming the issue key. A sweep that cannot read the tracker, or
    whose history read fails, is logged at `error` and retried, never treated as "nothing stuck". The startup-only
    path (`run_inflight_jobs` rows left behind by a dead process of THIS daemon) is unaffected by the window: it
-   releases its own issues immediately. With peered instances (`SPEC-3.17.1` through `SPEC-3.17.12`), the sweep also leaves an issue alone
+   releases its own issues immediately. With peered instances (`SPEC-3.17.1` through `SPEC-3.17.22`), the sweep also leaves an issue alone
    when a reachable peer's snapshot lists it in flight, per `SPEC-3.17.7`. The sweep is NOT unconditional:
    `concurrency.stuck_working_sweep` (default `true`, DB-backed, live-applied with no restart) can turn
    it off entirely for a multi-instance, non-clustered deployment, where the safeguards above are best-effort and do
@@ -875,24 +895,24 @@ sits under and `<n>` counts the requirements in that section from 1. Code cites 
 3. **SPEC-3.12.4**: **Every finalize path ends in a closed outcome.** The table is exhaustive; a path not in it is a defect, and the
    code matches it with no wildcard arm.
 
-   | Path | Resulting field | Required comment content |
-   |---|---|---|
-   | success, verification gate and review pass | `Code Review` | PR link, step list |
-   | success, gate failed | `Failed` | gate command, link to the stored output file (not posted), the base-branch statement (`SPEC-3.3.20` through `SPEC-3.3.25`) |
-   | review fail marker | `Queued` below the attempt cap, else `Needs Review` | findings |
-   | review fail marker, audit action, follow-up issue filed | `Code Review`, PR promoted | findings, follow-up key |
-   | review fail marker, audit action, follow-up not filed | `Needs Review` | findings, the filing failure |
-   | review gave no verdict (the review session modified the workdir, timed out, or printed no marker) | one fresh review session is run; if it also gives no verdict, `Needs Review` | both causes |
-   | push rejected, remote diverged | one conflict-resolution pass (item 4); on failure `Needs Review` | conflicting files, both SHAs |
-   | push or PR create failed, other cause | `Queued` below the attempt cap, else `Failed` | redacted git error |
-   | timeout or cancel with commits | `Needs Review` | limit, last step, PR link |
-   | timeout or cancel without commits | `Queued` below the attempt cap, else `Failed` | limit, last step |
-   | CI remediation ceiling reached | `Needs Review` with `Needs-Info` | run links, failure categories |
-   | marker `.claude-run-needs-review` | `Needs Review` with `Needs-Info` | the decision needed |
-   | marker `.claude-run-no-code-change` | done label | marker text |
-   | split-only attempt (item 7), two or more fitting pieces | done label; each piece `Queued` | the piece keys |
-   | split-only attempt (item 7), under two pieces or a piece over the timeout | `Needs Review` with `Needs-Info` | the cause |
-   | hard failure | `Failed` | cause |
+   | Path                                                                                              | Resulting field                                                              | Required comment content                                                                                                   |
+   | ------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------- |
+   | success, verification gate and review pass                                                        | `Code Review`                                                                | PR link, step list                                                                                                         |
+   | success, gate failed                                                                              | `Failed`                                                                     | gate command, link to the stored output file (not posted), the base-branch statement (`SPEC-3.3.20` through `SPEC-3.3.25`) |
+   | review fail marker                                                                                | `Queued` below the attempt cap, else `Needs Review`                          | findings                                                                                                                   |
+   | review fail marker, audit action, follow-up issue filed                                           | `Code Review`, PR promoted                                                   | findings, follow-up key                                                                                                    |
+   | review fail marker, audit action, follow-up not filed                                             | `Needs Review`                                                               | findings, the filing failure                                                                                               |
+   | review gave no verdict (the review session modified the workdir, timed out, or printed no marker) | one fresh review session is run; if it also gives no verdict, `Needs Review` | both causes                                                                                                                |
+   | push rejected, remote diverged                                                                    | one conflict-resolution pass (item 4); on failure `Needs Review`             | conflicting files, both SHAs                                                                                               |
+   | push or PR create failed, other cause                                                             | `Queued` below the attempt cap, else `Failed`                                | redacted git error                                                                                                         |
+   | timeout or cancel with commits                                                                    | `Needs Review`                                                               | limit, last step, PR link                                                                                                  |
+   | timeout or cancel without commits                                                                 | `Queued` below the attempt cap, else `Failed`                                | limit, last step                                                                                                           |
+   | CI remediation ceiling reached                                                                    | `Needs Review` with `Needs-Info`                                             | run links, failure categories                                                                                              |
+   | marker `.claude-run-needs-review`                                                                 | `Needs Review` with `Needs-Info`                                             | the decision needed                                                                                                        |
+   | marker `.claude-run-no-code-change`                                                               | done label                                                                   | marker text                                                                                                                |
+   | split-only attempt (item 7), two or more fitting pieces                                           | done label; each piece `Queued`                                              | the piece keys                                                                                                             |
+   | split-only attempt (item 7), under two pieces or a piece over the timeout                         | `Needs Review` with `Needs-Info`                                             | the cause                                                                                                                  |
+   | hard failure                                                                                      | `Failed`                                                                     | cause                                                                                                                      |
 
    Every `Failed` row whose issue has a recorded PR sets that PR row's `failed` flag, which blocks automerge
    (`SPEC-3.3.8` through `SPEC-3.3.19`). The review session of an attempt runs only after the verification gate passed (`SPEC-3.3.20` through `SPEC-3.3.25`); the
@@ -904,7 +924,7 @@ sits under and `<n>` counts the requirements in that section from 1. Code cites 
    without a force flag. The pass records a `conflict_resolution` step (`SPEC-3.14.1` through `SPEC-3.14.9`). A second divergence, or a failed
    pass, ends in `Needs Review` per the table. The abort-only behavior is a defect.
 
-5. **SPEC-3.12.6**: **A draft PR is never a state.** A draft PR opened at a checkpoint or a timeout salvage (`SPEC-3.3.1` through `SPEC-3.3.25`) always has an
+5. **SPEC-3.12.6**: **A draft PR is never a state.** A draft PR opened at a checkpoint or a timeout salvage (`SPEC-3.3.1` through `SPEC-3.3.26`) always has an
    issue in a state from the table. A salvaged PR whose later run finishes the work is promoted by the same rules as
    any other PR; the automerge block on a salvaged PR lasts only until a run finishes the work.
 
@@ -1108,11 +1128,12 @@ sits under and `<n>` counts the requirements in that section from 1. Code cites 
 - **SPEC-3.17.1**: Two or more claude-run instances, typically at different sites joined by an overlay network and each possibly offline,
   may be peered. Peering is optional and best-effort. Each instance keeps its own state store and keeps working alone; a
   peer is never a dependency of a run. Duplicate work while peers cannot reach each other is accepted, exactly as it is
-  without peering. The peer layer only narrows that window and merges what the instances report.
+  without peering. The peer layer only narrows that window and merges what the instances report. Duplicate work while a
+  peer is `reachable` and reports owning the work is a defect (`SPEC-3.17.19`).
 
 1. **SPEC-3.17.2**: **Autonomy.** No run, finalize, push, sweep or webhook response waits on a peer beyond the bounded timeouts below.
    With `peers.enabled` false (the default) or no peer configured, behavior is exactly as without this section: no
-   route mounted, no outbound call, no row written to `peer_claims` or `peer_cursors`. This instance's own
+   route mounted, no outbound call, no row written to `peer_claims`, `peer_cursors` or `peer_work_events`. This instance's own
    `run_summaries` rows are always written, so history is complete when peering is first enabled. No state store is shared between instances.
 
 2. **SPEC-3.17.3**: **Identity.** Each instance generates a UUID `instance_id` on first start and stores it under the `settings` key
@@ -1131,11 +1152,14 @@ sits under and `<n>` counts the requirements in that section from 1. Code cites 
 
 4. **SPEC-3.17.5**: **Peer API.** Served only on the TCP listener under `/api/peer`, never on the unix socket (7.14), mounted only when
    enabled, and requiring the bearer credential of 7.6 (the legacy `auth_token_ref` token or a generated API key, SPEC-4.3.20 through SPEC-4.3.24)
-   even on a loopback bind. It is read-only except the claim call,
-   and never starts, cancels or pauses a run or writes a setting. No response carries a secret, a prompt, log text or a
+   even on a loopback bind. It is read-only except the claim and notify calls,
+   which change only the receiver's own peer view, and never starts, cancels or pauses a run or writes a setting. No response carries a secret, a prompt, log text or a
    comment body.
    - `GET /api/peer/state`: `instance_id`, `instance_name`, version, the server's current time, `load` (the count of
-     in-flight jobs) and `in_flight` (action, job key and run start for each `run_inflight_jobs` row).
+     in-flight jobs) and `in_flight` (action, job key and run start for each `run_inflight_jobs` row, and the fields of
+     `SPEC-3.17.20`).
+   - `GET /api/peer/work?key=<issue key>`: the work query of `SPEC-3.17.14`.
+   - `POST /api/peer/notify`: a lifecycle notice (`SPEC-3.17.21`).
    - `POST /api/peer/claim`: body `event_key`, `claimant_id`, `claimant_load`; response `granted` plus the holder's id
      and load (item 7).
    - `GET /api/peer/summaries?after=<seq>&limit=<n>`: this instance's own `run_summaries` rows with `seq` above `after`,
@@ -1196,7 +1220,8 @@ sits under and `<n>` counts the requirements in that section from 1. Code cites 
    `run_summaries` backfills one row per existing `job_outcomes` row, with a fresh `run_uuid` and `seq` in time order,
    so a new peer receives history through the same pull.
    - Not replicated: stream logs, `run_events`, `attempt_steps`, comments, secrets, settings, pause state, attempt
-     counters, `daily_ledger`, the CI-failure store and `agent_pull_requests`.
+     counters, `daily_ledger`, the CI-failure store and `agent_pull_requests`, which a peer reads by query
+     (`SPEC-3.17.14`) and never receives as rows.
    - Spend ceilings (`SPEC-3.2.3`) and `daily_ledger` caps stay per instance. Replicated cost is for reporting only.
 
 10. **SPEC-3.17.11**: **Reports.** With peering enabled, `/reports` and the `GET /report/{summary,daily,weekly,by-weekday,by-hour}`
@@ -1210,7 +1235,68 @@ sits under and `<n>` counts the requirements in that section from 1. Code cites 
 
 11. **SPEC-3.17.12**: **Status page.** With peering enabled the Status page (`SPEC-4.3.31`) lists each peer: name, state, last successful
     pull, last error, summary sync state (caught up or behind), the peer's in-flight count when `reachable`, and the
-    number of claims bypassed in the last 24 hours.
+    number of claims bypassed in the last 24 hours. It also lists each peer's in-flight keys with `stage`, `branch` and
+    `pr_number`, flags a key in flight on two instances, and shows the number of duplicates logged under
+    `SPEC-3.17.19` in the last 24 hours.
+
+12. **SPEC-3.17.13**: **Bounds.** Every call in `SPEC-3.17.14` through `SPEC-3.17.21` goes only to `reachable` peers and is
+    bounded by `claim_timeout_secs`. A peer that times out, errors or returns an undecodable reply is bypassed: the
+    caller proceeds, logs at `warn` naming the peer, the key and the error, and counts the bypass for the Status page.
+    It is never retried.
+
+13. **SPEC-3.17.14**: **Work query.** `GET /api/peer/work` is read-only and requires the credential of `SPEC-3.17.5`. It
+    takes either `key=<issue key>`, or `host=<host>&repo=<repo>` with exactly one of `pr=<number>` or `branch=<name>`
+    (the PR form); any other combination is `400`. The PR form answers for the issue the answering instance has
+    recorded for that PR in `agent_pull_requests`. It returns `instance_id`, `key` (the issue key, null when the PR form
+    finds no record), `run` (null, or `run_id`, `stage` and `started_at`), `pr` (null, or `host`, `repo`, `number`,
+    `branch`, `state`, `ready`, `salvaged`, `failed` and `fix_attempts`) and `last_outcome` (null, or `outcome` and
+    `ended_at`). A key or PR the answering instance has no record of returns `run`, `pr` and `last_outcome` null.
+    `run_id` is the answering instance's local id and `stage` is the `SPEC-3.14.2` stage of the attempt. The response
+    carries no secret, prompt, log text or comment body.
+
+14. **SPEC-3.17.15**: **Owner.** An instance owns a key while it has a live `run_inflight_jobs` row for it, or else an
+    `open` `agent_pull_requests` row for it. It owns a PR (`host`, `repo` and number) while it has an `open`
+    `agent_pull_requests` row for that PR. A key reported with a live run by two instances is a duplicate
+    (`SPEC-3.17.19`).
+
+15. **SPEC-3.17.16**: **Pickup consults peers.** After the dependency gate and the CI in-flight cap (`SPEC-3.3.3`) and
+    before the pickup writes `Working`, the instance sends the work query (`SPEC-3.17.14`) for the key to every
+    `reachable` peer. A peer reporting a live run defers the pickup: the issue is left as it is, no attempt is consumed,
+    nothing is cloned, and the deferral is logged at `info` naming the peer and its `run_id`. A peer reporting an open
+    PR and no live run lets the pickup proceed on that PR's branch with no second PR, and the instance records the PR
+    in its own `agent_pull_requests` with the peer's `fix_attempts`.
+
+16. **SPEC-3.17.17**: **Pickup claim.** The pickup then takes a claim by the mechanics of `SPEC-3.17.8`, with `event_key`
+    `youtrack:<key>:pickup:<time the Queued value was written>`. A refusal defers the pickup as in `SPEC-3.17.16`, and an
+    instance that has already written `Working` for the key refuses.
+
+17. **SPEC-3.17.18**: **Ownership of incoming events.** Before the claim of `SPEC-3.17.8`, an instance that received an
+    event naming a PR, and does not own that PR (`SPEC-3.17.15`), sends the work query in its PR form to every
+    `reachable` peer. A pull-request delivery names its PR by number, and a comment delivery on a PR by its issue
+    number. An Action-run delivery names no PR: the instance matches its `commit_sha` against the `head_sha` of the
+    repository's open PRs (`Forge::list_open_prs`). When that read fails or nothing matches, the instance skips this
+    step and goes on to the claim, logging a failed read at `warn` naming the repository and the run index. An event
+    naming no PR, such as a comment on a plain issue, skips this step. If a peer owns the PR, the instance drops the
+    delivery with `200` and an `info` log naming the owner, and takes no claim. The owner handles the event through its
+    own hook target. A delivery the owner never received is not handled until the next event.
+
+18. **SPEC-3.17.19**: **A reachable duplicate is a defect.** A run that learns from a snapshot or a work query that a
+    peer has a live run for its key logs at `error` naming the key, both runs (each by `instance_id` and `run_id`) and
+    the peer, and comments once on the issue. It cancels neither run.
+
+19. **SPEC-3.17.20**: **Live snapshot.** Each `in_flight` entry of `GET /api/peer/state` also carries `run_id` (this
+    instance's local id), `stage` (the `SPEC-3.14.2` stage of the attempt), `branch` and `pr_number` (null before a PR
+    exists).
+
+20. **SPEC-3.17.21**: **Lifecycle notices.** After an event is durable locally, the instance sends
+    `POST /api/peer/notify` to every `reachable` peer: `event` (`pickup_started`, `pr_opened`, `outcome`, `requeued`,
+    `ceiling_reached` or `cancelled`), `key`, `instance_id`, `run_id`, `at` and `pr_number` when one exists. The receiver
+    stores it in `peer_work_events`, idempotent per `(instance_id, run_id, event)`, and shows it on the Status page. A
+    notice starts, cancels or pauses no run and writes no tracker field or setting. The snapshot of `SPEC-3.17.6` stays
+    authoritative, so a missed notice is corrected at the next poll.
+
+21. **SPEC-3.17.22**: **Cancel stays local.** `cancel` stops only a run of this instance. A peer's run is shown but not
+    cancellable from here, and the Status page names the instance on which it is cancelled.
 
 ## 4. Interfaces
 
@@ -1225,24 +1311,24 @@ sits under and `<n>` counts the requirements in that section from 1. Code cites 
   color codes back out always yields byte-identical output to the plain `serde_json::to_string_pretty` form, so a
   scripted consumer piping the output (`claude-run status | from json`) is unaffected by color being on or off.
 
-  | Command | Behavior |
-  |---|---|
-  | `run <action>` | Run one action once, holding the per-action lock |
-  | `serve [--detach] [--no-socket]` | Start the daemon |
-  | `stop` | SIGTERM the daemon; no-op when not running; never force-kills |
-  | `restart [--no-socket] [--detach]` | Stop then serve |
-  | `trigger <action>` | Ask the daemon to run an action now |
-  | `cancel <run_id>` | Cancel an in-flight run (needs a daemon) |
-  | `pause [action] [--reason]`, `resume [action]` | Global or per-action pause |
-  | `status` | Print daemon status JSON |
-  | `action list`, `action show <name>`, `action delete <name>`, `action reset-attempts <name> <key>` | Action management |
-  | `access check [--repo owner/name] [--host] [--project] [--secret]` | Read-only credential and access probes; non-zero exit when any probe fails |
-  | `access reset-2fa <username>` | Clear TOTP enrollment and recovery codes, rotate the session key (DB-direct) |
-  | `secret set <name>`, `secret list`, `secret delete <name>` | Encrypted secrets; `set` reads the value from a hidden prompt or stdin |
-  | `test-postgres [--image] [--init-sql ...] -- <command>` | Run a command against a throwaway Postgres container |
-  | `mcp stdio` | Read-only troubleshooting MCP server over stdio |
-  | `migrate [--from]` | Import legacy JSON state files into SQLite |
-  | `import [--from] [--allow-nonempty]` | Copy a SQLite store into the configured database |
+  | Command                                                                                           | Behavior                                                                     |
+  | ------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------- |
+  | `run <action>`                                                                                    | Run one action once, holding the per-action lock                             |
+  | `serve [--detach] [--no-socket]`                                                                  | Start the daemon                                                             |
+  | `stop`                                                                                            | SIGTERM the daemon; no-op when not running; never force-kills                |
+  | `restart [--no-socket] [--detach]`                                                                | Stop then serve                                                              |
+  | `trigger <action>`                                                                                | Ask the daemon to run an action now                                          |
+  | `cancel <run_id>`                                                                                 | Cancel an in-flight run (needs a daemon)                                     |
+  | `pause [action] [--reason]`, `resume [action]`                                                    | Global or per-action pause                                                   |
+  | `status`                                                                                          | Print daemon status JSON                                                     |
+  | `action list`, `action show <name>`, `action delete <name>`, `action reset-attempts <name> <key>` | Action management                                                            |
+  | `access check [--repo owner/name] [--host] [--project] [--secret]`                                | Read-only credential and access probes; non-zero exit when any probe fails   |
+  | `access reset-2fa <username>`                                                                     | Clear TOTP enrollment and recovery codes, rotate the session key (DB-direct) |
+  | `secret set <name>`, `secret list`, `secret delete <name>`                                        | Encrypted secrets; `set` reads the value from a hidden prompt or stdin       |
+  | `test-postgres [--image] [--init-sql ...] -- <command>`                                           | Run a command against a throwaway Postgres container                         |
+  | `mcp stdio`                                                                                       | Read-only troubleshooting MCP server over stdio                              |
+  | `migrate [--from]`                                                                                | Import legacy JSON state files into SQLite                                   |
+  | `import [--from] [--allow-nonempty]`                                                              | Copy a SQLite store into the configured database                             |
 
 - **SPEC-4.1.3**: Exit codes: 0 ok, 1 paused, 2 locked, 3 config error, 4 daily cap, 5 unexpected, 6 over budget, 7 conflict, 8 login
   required, 130 cancelled.
@@ -1268,21 +1354,21 @@ sits under and `<n>` counts the requirements in that section from 1. Code cites 
 
 - **SPEC-4.2.1**: Served at the root of the unix socket (unless `--no-socket`) and under `/api` on the TCP listener.
 
-  | Method and path | Purpose |
-  |---|---|
-  | `GET /status` | Version, global pause, activity snapshot, readiness, stale dependency gates, attempt-cap hits, actions |
-  | `GET /actions` | List actions |
-  | `POST /actions/{name}/trigger` | Queue a trigger (400 for synthetic actions, 404 unknown, 409 when paused or not ready, 503 queue full) |
-  | `POST /actions/{name}/pause`, `/resume` | Per-action pause |
-  | `POST /actions/{name}/attempts/{key}/reset` | Clear an attempt counter (404 when none) |
-  | `POST /actions/{name}/delete` | Delete (403 synthetic, 409 when a run is in flight) |
-  | `POST /runs/{id}/cancel` | Cancel a run |
-  | `POST /pause`, `POST /resume` | Global pause |
-  | `GET`/`PUT /settings/{section}` | Settings sections `mint`, `webhook`, `webhook_comment`, `log_filter`, `workdir_gc`, `stream_log_gc`, `preferences`, `concurrency`, `db_retention`, `docker_gc`, `claude`, `auth`, `peers` |
-  | `GET /report/summary`, `/report/daily`, `/report/weekly`, `/report/by-weekday`, `/report/by-hour` | Aggregations; query `range` (`30d`, `90d`, other values mean all time), `action` and, with peering enabled, `instance` (`all`, `local` or a peer name; `SPEC-3.17.11`) |
-  | `GET /peer/state`, `POST /peer/claim`, `GET /peer/summaries` | Peer API (`SPEC-3.17.5`); TCP listener only, bearer-authenticated, mounted only when peering is enabled |
-  | `GET /report/time-by-kind`, `/report/checks`, `/report/stages`, `/report/funnel`, `/report/failure-causes`, `/report/postgres` | Step-time aggregations (`SPEC-4.3.48` through `SPEC-4.3.56`); same `range` and `action` |
-  | `POST /access/check` | Same typed report as `access check` |
+  | Method and path                                                                                                                | Purpose                                                                                                                                                                                   |
+  | ------------------------------------------------------------------------------------------------------------------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+  | `GET /status`                                                                                                                  | Version, global pause, activity snapshot, readiness, stale dependency gates, attempt-cap hits, actions                                                                                    |
+  | `GET /actions`                                                                                                                 | List actions                                                                                                                                                                              |
+  | `POST /actions/{name}/trigger`                                                                                                 | Queue a trigger (400 for synthetic actions, 404 unknown, 409 when paused or not ready, 503 queue full)                                                                                    |
+  | `POST /actions/{name}/pause`, `/resume`                                                                                        | Per-action pause                                                                                                                                                                          |
+  | `POST /actions/{name}/attempts/{key}/reset`                                                                                    | Clear an attempt counter (404 when none)                                                                                                                                                  |
+  | `POST /actions/{name}/delete`                                                                                                  | Delete (403 synthetic, 409 when a run is in flight)                                                                                                                                       |
+  | `POST /runs/{id}/cancel`                                                                                                       | Cancel a run                                                                                                                                                                              |
+  | `POST /pause`, `POST /resume`                                                                                                  | Global pause                                                                                                                                                                              |
+  | `GET`/`PUT /settings/{section}`                                                                                                | Settings sections `mint`, `webhook`, `webhook_comment`, `log_filter`, `workdir_gc`, `stream_log_gc`, `preferences`, `concurrency`, `db_retention`, `docker_gc`, `claude`, `auth`, `peers` |
+  | `GET /report/summary`, `/report/daily`, `/report/weekly`, `/report/by-weekday`, `/report/by-hour`                              | Aggregations; query `range` (`30d`, `90d`, other values mean all time), `action` and, with peering enabled, `instance` (`all`, `local` or a peer name; `SPEC-3.17.11`)                    |
+  | `GET /peer/state`, `POST /peer/claim`, `GET /peer/summaries`                                                                   | Peer API (`SPEC-3.17.5`); TCP listener only, bearer-authenticated, mounted only when peering is enabled                                                                                   |
+  | `GET /report/time-by-kind`, `/report/checks`, `/report/stages`, `/report/funnel`, `/report/failure-causes`, `/report/postgres` | Step-time aggregations (`SPEC-4.3.48` through `SPEC-4.3.56`); same `range` and `action`                                                                                                   |
+  | `POST /access/check`                                                                                                           | Same typed report as `access check`                                                                                                                                                       |
 
 - **SPEC-4.2.2**: A trigger is refused before it is queued, never accepted and silently dropped: a synthetic action (event-driven, no
   `prompt`/`input`) 400s by name from the one shared predicate the web UI also uses; an unknown name 404s; a global
@@ -1424,8 +1510,10 @@ sits under and `<n>` counts the requirements in that section from 1. Code cites 
   value, and a save takes effect without a daemon restart.
 
 - **SPEC-4.3.27**: The Claude, YouTrack, Forgejo, GitHub and git auth cards each validate and materialize their own credential
-  (`SPEC-7.3.1` through `SPEC-7.3.4`) on save; a card left blank clears that credential's configured secret reference rather than leaving a
-  stale reference pointed at a deleted secret.
+  (`SPEC-7.3.1` through `SPEC-7.3.4`) on save; a YouTrack, Forgejo, GitHub or git card left blank clears that credential's
+  configured secret reference rather than leaving a stale reference pointed at a deleted secret. The Claude card's API
+  key field is the exception: a blank submission is rejected with an error naming the field, and the stored key is
+  removed only by the explicit action in `SPEC-4.3.62`.
 
 - **SPEC-4.3.28**: The email test action (`auth_test_email`) sends a real test message through the configured SMTP settings and
   reports delivery failure inline, without persisting anything.
@@ -1438,6 +1526,21 @@ sits under and `<n>` counts the requirements in that section from 1. Code cites 
   `/settings/auth/github`, `/settings/auth/git`, `/settings/auth/email/test`); each also answers `GET` with a `303`
   redirect to `/settings` rather than `405`, since a rejected submission re-renders the full page at that same URL.
   `/settings/auth/claude/cancel` stays POST-only: it always redirects and never renders a page.
+  `/settings/auth/claude/remove-key` (`SPEC-4.3.62`) is POST-only on the same terms as the other Claude card routes.
+
+- **SPEC-4.3.62**: While a stored Anthropic API key exists, the Claude auth card shows a remove action for it, and shows none
+  otherwise. Posting it deletes the stored secret, clears `anthropic_key_ref`, clears the key held in memory for
+  `claude` children and the status probe, and clears a login-required trip whose source is that key (`SPEC-3.7.5`), all
+  in the one request and with no restart. It logs one `info` line naming the secret. A step that fails fails the request
+  with a message naming the step, and the card never shows the key as removed unless the secret is gone. Posting it with
+  no stored key is an error, not a silent no-op.
+
+- **SPEC-4.3.63**: Saving an Anthropic API key first runs a bounded live authentication check with that key (`30s`, with no
+  model run), and has three outcomes that are never collapsed: accepted, and the key is stored; rejected as invalid,
+  and nothing is stored, the card re-renders with a `4xx` status and the rejection reason from the check; the check
+  could not complete (spawn failure, timeout, network), and nothing is stored, the card says the check could not
+  complete and why, as a different message from a rejection. A key is never stored unchecked. A save that stores a key
+  clears a login-required trip whose source is the key (`SPEC-3.7.5`).
 
 #### About and activity pages
 
@@ -1584,10 +1687,10 @@ sits under and `<n>` counts the requirements in that section from 1. Code cites 
 
 ### 4.4 Webhooks
 
-  | Path | Purpose |
-  |---|---|
-  | `POST /webhooks/{provider}/triage/{source}` | CI-failure, success and pull-request deliveries |
-  | `POST /webhooks/{provider}/comment/{source}` | Comment commands |
+| Path                                         | Purpose                                         |
+| -------------------------------------------- | ----------------------------------------------- |
+| `POST /webhooks/{provider}/triage/{source}`  | CI-failure, success and pull-request deliveries |
+| `POST /webhooks/{provider}/comment/{source}` | Comment commands                                |
 
 - **SPEC-4.4.1**: `{provider}` is `forgejo` or `github`; `{source}` names a configured source. Unknown provider, unknown source, a source
   configured for a different provider, or a disabled listener returns 404. Pipeline order and responses:
@@ -1774,7 +1877,7 @@ sits under and `<n>` counts the requirements in that section from 1. Code cites 
   - `webhook.queue_fix_issues` (Webhook sources section) decides whether a created
     `code_fix` or `auto_fix` issue gets `AI Agent` set to the queued value. When false, the issue is still created
     and `AI Agent` stays unset.
-  Neither setting decides whether an issue is created.
+    Neither setting decides whether an issue is created.
 
 - **SPEC-4.4.45**: A detector matches only when the log shows a failure the runner can fix mechanically; today that is the `cargo-fmt`
   signature. A failed workflow with no such signature, whatever its name, is not an `auto_fix`; it goes to the
@@ -2004,31 +2107,32 @@ implementation.
   `migrations/sqlite` (chain) and `migrations/postgres` (squashed chain) and run at open. A test asserts both sets end on the
   same schema. Pool: 16 connections, 30-second acquire timeout. Timestamps are RFC 3339 text.
 
-  | Table | Purpose and key columns |
-  |---|---|
-  | `actions` | Action index: `name` (PK), `file_path`, `yaml_sha256`, `enabled`, `schedule_kind`, `schedule_spec`, `parse_error`, `max_parallel` |
-  | `runs` | One row per run: `id`, `action_name`, `started_at`, `ended_at`, `exit_code`, `jobs_processed`, `triggered_by`, `current_job_key`, `stage`, `job_links` |
-  | `job_outcomes` | Per-attempt result: `run_id` (FK, cascade), `job_key`, `attempt`, `ok`, `claude_ran`, `claude_ok`, `claude_cost_usd`, `attempt_counted`, `summary`, `stream_log_path`, `duration_ms`, `timed_out` |
-  | `run_inflight_jobs` | In-flight jobs: PK (`run_id`, `job_key`), `concurrency_key` |
-  | `run_events` | Diagnostics: `run_id`, `action_name`, `ts`, `level`, `context`, `message` |
-  | `attempt_counters` | PK (`action_name`, `job_key`), `count`, `last_at` |
-  | `daily_ledger` | PK (`action_name`, `date`), `run_count`, `cost_usd` |
-  | `paused_actions`, `global_pause` | Pause state (`global_pause` is a single row, `id = 1`) |
-  | `dependency_gate` | PK (`action_name`, `job_key`), `blocked_until`, `signature`, `blocked_since` |
-  | `settings` | `key` (PK) to JSON `value` |
-  | `secrets` | `name` (unique), age `ciphertext`, `created_at`, `last_used_at` |
-  | `api_keys` | Generated peer API keys (`SPEC-4.3.20` through `SPEC-4.3.24`): `name` (unique), `key_hash` (unique, SHA-256 hex of the plaintext), `created_at`, `last_used_at` |
-  | `ci_failures`, `ci_failure_tests`, `ci_failure_runs` | Failure store: repo, workflow, job, `infra_kind`, `issue_key`, `state`; unique (`failure_id`, `test_id`); run index, commit, branch, PR number |
-  | `agent_pull_requests` | Recorded agent PRs: unique (`host`, `repo`, `pr_number`), `issue_key`, `head_branch`, `fix_attempts`, `state`, `salvaged`, `ready`, `failed` |
-  | `claude_invocations` | Per-invocation cost, token and rate-limit utilization record |
-  | `attempt_steps` | Timed steps of an attempt (`SPEC-3.14.1` through `SPEC-3.14.9`): `run_id`, `job_key`, `attempt`, `seq`, `stage`, `kind`, `label`, `started_at`, `ended_at`, `ok`, `detail`; `job_outcomes` gains `stage` and `outcome` |
-  | `run_summaries` | Peered-instance run highlights (`SPEC-3.17.10`): `run_uuid` (PK), `instance_id`, `seq`, `action_name`, `job_key`, `attempt`, `outcome`, `ok`, `started_at`, `ended_at`, `duration_ms`, `cost_usd`, `timed_out`; own and replicated rows |
-  | `peer_cursors` | PK `peer_instance_id`: `after_seq`, `last_success_at`, `last_error` |
-  | `peer_claims` | Webhook event claims (`SPEC-3.17.8`): `event_key` (PK), `holder_id`, `holder_load`, `claimed_at` |
-  | `web_accounts` | `username`, unique `username_key`, argon2 `password_hash`, `session_key`, TOTP secret (encrypted), `totp_enrolled_at`, `totp_last_step`, `created_by` |
-  | `web_account_recovery_codes` | Hashed one-time recovery codes per account |
-  | `web_invites` | `token_hash` (unique), `created_by`, `expires_at`, `used_at`, `email` |
-  | `web_admin`, `web_admin_recovery_codes` | Legacy single-admin tables, copied into `web_accounts` by migration |
+  | Table                                                | Purpose and key columns                                                                                                                                                                                                                 |
+  | ---------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+  | `actions`                                            | Action index: `name` (PK), `file_path`, `yaml_sha256`, `enabled`, `schedule_kind`, `schedule_spec`, `parse_error`, `max_parallel`                                                                                                       |
+  | `runs`                                               | One row per run: `id`, `action_name`, `started_at`, `ended_at`, `exit_code`, `jobs_processed`, `triggered_by`, `current_job_key`, `stage`, `job_links`                                                                                  |
+  | `job_outcomes`                                       | Per-attempt result: `run_id` (FK, cascade), `job_key`, `attempt`, `ok`, `claude_ran`, `claude_ok`, `claude_cost_usd`, `attempt_counted`, `summary`, `stream_log_path`, `duration_ms`, `timed_out`                                       |
+  | `run_inflight_jobs`                                  | In-flight jobs: PK (`run_id`, `job_key`), `concurrency_key`                                                                                                                                                                             |
+  | `run_events`                                         | Diagnostics: `run_id`, `action_name`, `ts`, `level`, `context`, `message`                                                                                                                                                               |
+  | `attempt_counters`                                   | PK (`action_name`, `job_key`), `count`, `last_at`                                                                                                                                                                                       |
+  | `daily_ledger`                                       | PK (`action_name`, `date`), `run_count`, `cost_usd`                                                                                                                                                                                     |
+  | `paused_actions`, `global_pause`                     | Pause state (`global_pause` is a single row, `id = 1`)                                                                                                                                                                                  |
+  | `dependency_gate`                                    | PK (`action_name`, `job_key`), `blocked_until`, `signature`, `blocked_since`                                                                                                                                                            |
+  | `settings`                                           | `key` (PK) to JSON `value`                                                                                                                                                                                                              |
+  | `secrets`                                            | `name` (unique), age `ciphertext`, `created_at`, `last_used_at`                                                                                                                                                                         |
+  | `api_keys`                                           | Generated peer API keys (`SPEC-4.3.20` through `SPEC-4.3.24`): `name` (unique), `key_hash` (unique, SHA-256 hex of the plaintext), `created_at`, `last_used_at`                                                                         |
+  | `ci_failures`, `ci_failure_tests`, `ci_failure_runs` | Failure store: repo, workflow, job, `infra_kind`, `issue_key`, `state`; unique (`failure_id`, `test_id`); run index, commit, branch, PR number                                                                                          |
+  | `agent_pull_requests`                                | Recorded agent PRs: unique (`host`, `repo`, `pr_number`), `issue_key`, `head_branch`, `fix_attempts`, `state`, `salvaged`, `ready`, `failed`                                                                                            |
+  | `claude_invocations`                                 | Per-invocation cost, token and rate-limit utilization record                                                                                                                                                                            |
+  | `attempt_steps`                                      | Timed steps of an attempt (`SPEC-3.14.1` through `SPEC-3.14.9`): `run_id`, `job_key`, `attempt`, `seq`, `stage`, `kind`, `label`, `started_at`, `ended_at`, `ok`, `detail`; `job_outcomes` gains `stage` and `outcome`                  |
+  | `run_summaries`                                      | Peered-instance run highlights (`SPEC-3.17.10`): `run_uuid` (PK), `instance_id`, `seq`, `action_name`, `job_key`, `attempt`, `outcome`, `ok`, `started_at`, `ended_at`, `duration_ms`, `cost_usd`, `timed_out`; own and replicated rows |
+  | `peer_cursors`                                       | PK `peer_instance_id`: `after_seq`, `last_success_at`, `last_error`                                                                                                                                                                     |
+  | `peer_claims`                                        | Webhook event claims (`SPEC-3.17.8`): `event_key` (PK), `holder_id`, `holder_load`, `claimed_at`                                                                                                                                        |
+  | `peer_work_events`                                   | Peer lifecycle notices (`SPEC-3.17.21`): PK (`instance_id`, `run_id`, `event`), `key`, `pr_number`, `at`, `received_at`                                                                                                                 |
+  | `web_accounts`                                       | `username`, unique `username_key`, argon2 `password_hash`, `session_key`, TOTP secret (encrypted), `totp_enrolled_at`, `totp_last_step`, `created_by`                                                                                   |
+  | `web_account_recovery_codes`                         | Hashed one-time recovery codes per account                                                                                                                                                                                              |
+  | `web_invites`                                        | `token_hash` (unique), `created_by`, `expires_at`, `used_at`, `email`                                                                                                                                                                   |
+  | `web_admin`, `web_admin_recovery_codes`              | Legacy single-admin tables, copied into `web_accounts` by migration                                                                                                                                                                     |
 
 - **SPEC-5.7.2**: Settings keys: `config.mint`, `config.webhook`, `config.webhook_comment`, `config.log_filter`, `config.workdir_gc`,
   `config.stream_log_gc`, `config.preferences`, `config.concurrency`, `config.db_retention`, `config.docker_gc`,
@@ -2042,35 +2146,35 @@ implementation.
 
 ### 6.1 Environment variables
 
-  | Variable | Purpose |
-  |---|---|
-  | `CLAUDE_RUN_CONFIG_DIR`, `CLAUDE_RUN_DATA_DIR`, `CLAUDE_RUN_STATE_DIR`, `CLAUDE_RUN_RUNTIME_DIR` | Override the four directories (defaults: XDG config, data, state, runtime under `claude-run/`) |
-  | `CLAUDE_RUN_ACTIONS_DIR` | Actions directory override |
-  | `CLAUDE_RUN_WORKDIR_BASE` | Workdir base when the action sets none |
-  | `CLAUDE_RUN_LOG` | Tracing filter; wins over `[daemon].log_filter` |
-  | `CLAUDE_RUN_DATABASE_URL_FILE`, `CLAUDE_RUN_DATABASE_URL` | Database URL (file form wins, then variable, then `[database] url`) |
-  | `CLAUDE_RUN_SECRETS_KEY_FILE` | Path of the age key (default `<config dir>/secrets.key`) |
-  | `CLAUDE_RUN_PUBLIC_URL` | Externally reachable base URL for invite links and run-link footers (absolute http or https) |
-  | `CLAUDE_RUN_SMTP_HOST`, `_PORT`, `_ENCRYPTION` (`starttls` default, `tls`, `none`), `_USERNAME`, `_PASSWORD_FILE`, `_PASSWORD`, `_FROM` | SMTP for emailed invites; configured only when host, from and public URL are all set; a username without a password is refused |
-  | `CLAUDE_RUN_TEST_DATABASE_URL` | Test-only: run the suite against PostgreSQL |
-  | `CLAUDE_RUN_GIT_USERNAME`, `CLAUDE_RUN_GIT_PASSWORD` | Set by the runner on its own git child processes for an inline credential helper; not operator settings |
-  | `CLAUDE_RUN_GIT_SHA`, `CLAUDE_RUN_BUILD_DATE` | Build-time metadata |
+| Variable                                                                                                                                | Purpose                                                                                                                        |
+| --------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------ |
+| `CLAUDE_RUN_CONFIG_DIR`, `CLAUDE_RUN_DATA_DIR`, `CLAUDE_RUN_STATE_DIR`, `CLAUDE_RUN_RUNTIME_DIR`                                        | Override the four directories (defaults: XDG config, data, state, runtime under `claude-run/`)                                 |
+| `CLAUDE_RUN_ACTIONS_DIR`                                                                                                                | Actions directory override                                                                                                     |
+| `CLAUDE_RUN_WORKDIR_BASE`                                                                                                               | Workdir base when the action sets none                                                                                         |
+| `CLAUDE_RUN_LOG`                                                                                                                        | Tracing filter; wins over `[daemon].log_filter`                                                                                |
+| `CLAUDE_RUN_DATABASE_URL_FILE`, `CLAUDE_RUN_DATABASE_URL`                                                                               | Database URL (file form wins, then variable, then `[database] url`)                                                            |
+| `CLAUDE_RUN_SECRETS_KEY_FILE`                                                                                                           | Path of the age key (default `<config dir>/secrets.key`)                                                                       |
+| `CLAUDE_RUN_PUBLIC_URL`                                                                                                                 | Externally reachable base URL for invite links and run-link footers (absolute http or https)                                   |
+| `CLAUDE_RUN_SMTP_HOST`, `_PORT`, `_ENCRYPTION` (`starttls` default, `tls`, `none`), `_USERNAME`, `_PASSWORD_FILE`, `_PASSWORD`, `_FROM` | SMTP for emailed invites; configured only when host, from and public URL are all set; a username without a password is refused |
+| `CLAUDE_RUN_TEST_DATABASE_URL`                                                                                                          | Test-only: run the suite against PostgreSQL                                                                                    |
+| `CLAUDE_RUN_GIT_USERNAME`, `CLAUDE_RUN_GIT_PASSWORD`                                                                                    | Set by the runner on its own git child processes for an inline credential helper; not operator settings                        |
+| `CLAUDE_RUN_GIT_SHA`, `CLAUDE_RUN_BUILD_DATE`                                                                                           | Build-time metadata                                                                                                            |
 
 - **SPEC-6.1.1**: `~`, `$VAR` and `${VAR}` are expanded in path values.
 
 ### 6.2 `config.toml` (bootstrap, unknown keys rejected)
 
-  | Key | Default | Purpose |
-  |---|---|---|
-  | `[web] bind` / `port` | `127.0.0.1` / `7321` | TCP listener |
-  | `[web] auth_token_ref` | unset | Secret name of the bearer token |
-  | `[web] require_auth_on_loopback` | `false` | Force auth on a loopback bind |
-  | `[web] auth_username` | unset | Legacy form-login username (used with the token while no account exists) |
-  | `[daemon] log_filter` | unset | Tracing filter |
-  | `[daemon] claude_config_dir` | unset (`<config dir>/claude-agent-home`) | Agent `CLAUDE_CONFIG_DIR`; see `SPEC-8.1.1` through `SPEC-8.1.3` |
-  | `[database] url` | unset (SQLite) | `sqlite://`, `postgres://` or `postgresql://`; any other scheme is a startup error |
-  | `[webhook]`, `[mint]` | see 3.5 | Bootstrap copies of the DB-backed sections |
-  | `[mcp] enabled` / `bind` / `public_url` / `admin_email` / `allowed_hosts` | `false` / `127.0.0.1:7322` / unset / unset / empty | MCP HTTP listener; `public_url` is required when enabled |
+| Key                                                                       | Default                                            | Purpose                                                                            |
+| ------------------------------------------------------------------------- | -------------------------------------------------- | ---------------------------------------------------------------------------------- |
+| `[web] bind` / `port`                                                     | `127.0.0.1` / `7321`                               | TCP listener                                                                       |
+| `[web] auth_token_ref`                                                    | unset                                              | Secret name of the bearer token                                                    |
+| `[web] require_auth_on_loopback`                                          | `false`                                            | Force auth on a loopback bind                                                      |
+| `[web] auth_username`                                                     | unset                                              | Legacy form-login username (used with the token while no account exists)           |
+| `[daemon] log_filter`                                                     | unset                                              | Tracing filter                                                                     |
+| `[daemon] claude_config_dir`                                              | unset (`<config dir>/claude-agent-home`)           | Agent `CLAUDE_CONFIG_DIR`; see `SPEC-8.1.1` through `SPEC-8.1.3`                   |
+| `[database] url`                                                          | unset (SQLite)                                     | `sqlite://`, `postgres://` or `postgresql://`; any other scheme is a startup error |
+| `[webhook]`, `[mint]`                                                     | see 3.5                                            | Bootstrap copies of the DB-backed sections                                         |
+| `[mcp] enabled` / `bind` / `public_url` / `admin_email` / `allowed_hosts` | `false` / `127.0.0.1:7322` / unset / unset / empty | MCP HTTP listener; `public_url` is required when enabled                           |
 
 - **SPEC-6.2.1**: `[webhook.sources.<name>]`: `provider` (`forgejo` default, `github`), `secret_ref`, `allowed_repos` (exact `owner/repo`,
   `owner/*` or `*`; empty denies all), `rate_limit_per_min`, `log_token_ref`, `write_token_ref`. Enabling the listener
@@ -2234,6 +2338,15 @@ implementation.
   never be collapsed into either decided answer, so a transient probe failure never flips readiness in either
   direction.
 
+- **SPEC-7.4.2**: Each probe outcome (`loggedIn` true, `loggedIn` false, indeterminate) is logged at `info` when it differs from the
+  previous one, naming the outcome and the credential source in use (`SPEC-3.7.5`). Whenever a probe reports
+  `loggedIn: false`, and whenever the gate trips `login_required` (`SPEC-3.2.8`), one `warn` line records the state of
+  `.credentials.json` in the agent config dir: whether it exists, its modification time, `claudeAiOauth.expiresAt` and
+  `refreshTokenExpiresAt` as UTC times, whether `expiresAt` is zero, and each `.credentials.json.tmp.*` sibling newer
+  than it (path, modification time, size). A file that cannot be read or parsed is an `error` naming the path and the
+  cause. A `.credentials.json.tmp.*` sibling newer than `.credentials.json` is also a `warn` on every probe, once for
+  each distinct set of such files. No log line carries a token or any credential field other than the two expiry times.
+
 ### 7.5 Interactive Claude sign-in broker
 
 - **SPEC-7.5.1**: Starting a broker-driven `claude auth login` replaces any session already in flight (an operator pressing the button
@@ -2251,6 +2364,22 @@ implementation.
 - **SPEC-7.5.3**: An operator can also abandon an in-flight session explicitly, killing its child immediately rather than waiting for
   the staleness drop above; this is the manual counterpart to the automatic drop, triggered from the Settings Auth
   card.
+
+- **SPEC-7.5.4**: How long the broker waits for the child to exit or answer after a code is submitted (`SPEC-7.5.2`) is
+  `45s` by default and is set with the environment variable `CLAUDE_RUN_LOGIN_CODE_TIMEOUT_SECONDS`, a whole number of
+  seconds from `1` to `900`. The variable is read once, when the daemon starts. A value that is not a whole number in
+  that range makes startup fail with an error naming the variable and the offending value; it is never replaced by the
+  default. The timeout error shown to the operator states the number of seconds that was in force. The `30s` wait for
+  the authorize URL (`SPEC-7.5.1`) is not configurable.
+
+- **SPEC-7.5.5**: A child exiting `0` is `LoggedIn` only after the broker has read `.credentials.json` in the agent config dir and
+  found a `claudeAiOauth` entry whose `expiresAt` is a time in the future. A missing file, a file that does not parse,
+  an `expiresAt` of zero or in the past, or a `.credentials.json.tmp.*` sibling in the same directory that is newer than
+  `.credentials.json` ends the session as `Failed`, not `LoggedIn`: the login-required gate is not cleared, the card
+  tells the operator what was observed, and an `error` line names the path, the observed values and each such sibling
+  (path, modification time, size). A verified sign-in logs one `info` line with the `expiresAt` time. The broker never
+  renames, copies or deletes a credential file to repair it. No log line, page or error carries a token or any
+  credential field other than the two expiry times.
 
 ### 7.6 TCP surface authentication
 
@@ -2606,16 +2735,16 @@ implementation.
 
 - **SPEC-8.12.1**: Integrations by role:
 
-  | Role | Integration |
-  |---|---|
-  | Issue tracker | YouTrack through the `yt` CLI |
-  | Forge | Forgejo through the `fj` CLI; GitHub through `gh`, git, and the GitHub MCP endpoint |
-  | Agent | Claude Code CLI `claude` |
-  | Scripted actions | `nu` (default interpreter) |
-  | State store | SQLite or PostgreSQL |
-  | Email | SMTP (STARTTLS, TLS or none) |
-  | Test databases | Docker (`test-postgres` subcommand) |
-  | MCP web layer | `mcp-web` crate (accounts, OAuth 2.1) |
+  | Role             | Integration                                                                         |
+  | ---------------- | ----------------------------------------------------------------------------------- |
+  | Issue tracker    | YouTrack through the `yt` CLI                                                       |
+  | Forge            | Forgejo through the `fj` CLI; GitHub through `gh`, git, and the GitHub MCP endpoint |
+  | Agent            | Claude Code CLI `claude`                                                            |
+  | Scripted actions | `nu` (default interpreter)                                                          |
+  | State store      | SQLite or PostgreSQL                                                                |
+  | Email            | SMTP (STARTTLS, TLS or none)                                                        |
+  | Test databases   | Docker (`test-postgres` subcommand)                                                 |
+  | MCP web layer    | `mcp-web` crate (accounts, OAuth 2.1)                                               |
 
 - **SPEC-8.12.2**: Credentials for `yt`, `fj` and `gh` come from the `auth` settings (materialized into the CLIs' credential files) or an
   action's `token_ref`, which is injected per job.
@@ -2775,44 +2904,27 @@ implementation.
 
 ### 11.2 Specification changes
 
-This section is the claude-run form of the shared standard on specification changes (common `PSTD-1.1.4` through
-`PSTD-1.1.14`): a person decides a requirement first, on its own branch, and implementation follows.
+This repository adopts the shared standard on specification changes (common `PSTD-1.1.4` through `PSTD-1.1.14`,
+`SPEC-12.1.1`), so a requirement it states is cited by its common id and not restated here. The requirements below keep
+their ids and each names the common requirement that replaced it.
 
-- **SPEC-11.2.1**: A change that adds, alters or removes a requirement in `docs/specification.md` or `docs/standards.md`
-  MUST be made on the long-lived branch `specification` of this repository and merged to `main` before any implementing
-  change is started (`PSTD-1.1.4`).
+- **SPEC-11.2.1**: Superseded by common PSTD-1.1.4.
 
-- **SPEC-11.2.2**: A commit on `specification` MUST change only `docs/specification.md` and `docs/standards.md`
-  (`PSTD-1.1.5`).
+- **SPEC-11.2.2**: Superseded by common PSTD-1.1.5.
 
-- **SPEC-11.2.3**: `specification` MUST be protected so that only a person can push to it, open a pull request from it, or
-  merge one. The account the claude-run AI runner authenticates as to the forge, and every workflow, MUST NOT be able to
-  do any of these (`PSTD-1.1.6`).
+- **SPEC-11.2.3**: Superseded by common PSTD-1.1.6.
 
-- **SPEC-11.2.4**: No workflow of this repository MUST trigger on a push to `specification` (`PSTD-1.1.7`).
+- **SPEC-11.2.4**: Superseded by common PSTD-1.1.7.
 
-- **SPEC-11.2.5**: Every pull request to `main` MUST run the shared `check-specification` action from common, and this
-  repository MUST NOT carry its own copy of that check (`PSTD-1.1.8`, `PSTD-1.3.1`).
+- **SPEC-11.2.5**: Superseded by common PSTD-1.1.8.
 
-- **SPEC-11.2.6**: For a pull request whose head branch is `specification`, the workflows of this repository MUST run
-  exactly `check-specification`, `check-spelling` (`PSTD-1.3.3`) and `check-secrets` (`PSTD-1.4.2`), and MUST skip
-  every other job, including the `changes` job's dependents in `.forgejo/workflows/check.yml`. A job is skipped, never
-  absent (`PSTD-1.1.9`).
+- **SPEC-11.2.6**: Superseded by common PSTD-1.1.9.
 
-- **SPEC-11.2.7**: `specification` MUST be brought up to date by merging `main` into it with a merge commit, immediately
-  before a pull request from it is opened. The pull request MUST be merged with a merge commit, never squashed or
-  rebased, and `specification` MUST NOT be rebased or force-pushed (`PSTD-1.1.10`).
+- **SPEC-11.2.7**: Superseded by common PSTD-1.1.10.
 
-- **SPEC-11.2.8**: An issue or pull request whose work changes either document MUST carry the YouTrack tag `specification`
-  or the Forgejo label `specification`, and its summary or title MUST begin with `SPEC: ` when it changes
-  `docs/specification.md` (including when it changes both documents), or `STD: ` when it changes only
-  `docs/standards.md`. An issue or pull request that changes neither document MUST NOT carry the tag, the label or either
-  prefix (`PSTD-1.1.11`).
+- **SPEC-11.2.8**: Superseded by common PSTD-1.1.11.
 
-- **SPEC-11.2.9**: An implementing issue MUST be filed and queued for the AI runner only after every `SPEC-` and `STD-`
-  identifier it implements is on `main`, and MUST name each one. An implementing change that finds its requirement
-  missing or wrong MUST stop, edit neither document, and report the gap to a person, who decides it on `specification`
-  first (`PSTD-1.1.12`).
+- **SPEC-11.2.9**: Superseded by common PSTD-1.1.12.
 
 ### 11.3 Branch flow
 
@@ -2826,8 +2938,8 @@ This section is the claude-run form of the shared standard on specification chan
   `SPEC-11.3.4` and no other check. The image publication of `SPEC-11.3.5` is not a check. A pull request whose base is
   `main`, and a push to `main`, MUST run the full checks of `SPEC-11.3.4`.
 
-- **SPEC-11.3.4**: The minimal checks are the secrets scan, `check-spelling`, `cargo fmt --all --check`,
-  `cargo clippy --all-targets -- -D warnings` and the `CLAUDE.md` guard. They MUST NOT run a build, the unit tests or an
+- **SPEC-11.3.4**: The minimal checks are the secrets scan, `check-spelling`, `check-dprint` (common `PSTD-1.3.7`),
+  `cargo fmt --all --check`, `cargo clippy --all-targets -- -D warnings` and the `CLAUDE.md` guard. They MUST NOT run a build, the unit tests or an
   image build. The full checks are the minimal checks plus the build, the unit-test suite on SQLite and on PostgreSQL
   (`SPEC-11.1.1`, `SPEC-5.6.1` through `SPEC-5.6.12`) and the builder-stage image compile, which is not pushed.
 
@@ -2850,3 +2962,4 @@ This section is the claude-run form of the shared standard on specification chan
 
   - `common/docs/profile-specification.md`, chapter 1: Rust test build profile.
   - `common/docs/profile-specification.md`, chapter 2: PostgreSQL test profile.
+  - `common/docs/profile-standards.md`, chapter 1: Repository profile.
