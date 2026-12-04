@@ -2904,44 +2904,27 @@ implementation.
 
 ### 11.2 Specification changes
 
-This section is the claude-run form of the shared standard on specification changes (common `PSTD-1.1.4` through
-`PSTD-1.1.14`): a person decides a requirement first, on its own branch, and implementation follows.
+This repository adopts the shared standard on specification changes (common `PSTD-1.1.4` through `PSTD-1.1.14`,
+`SPEC-12.1.1`), so a requirement it states is cited by its common id and not restated here. The requirements below keep
+their ids and each names the common requirement that replaced it.
 
-- **SPEC-11.2.1**: A change that adds, alters or removes a requirement in `docs/specification.md` or `docs/standards.md`
-  MUST be made on the long-lived branch `specification` of this repository and merged to `main` before any implementing
-  change is started (`PSTD-1.1.4`).
+- **SPEC-11.2.1**: Superseded by common PSTD-1.1.4.
 
-- **SPEC-11.2.2**: A commit on `specification` MUST change only `docs/specification.md` and `docs/standards.md`
-  (`PSTD-1.1.5`).
+- **SPEC-11.2.2**: Superseded by common PSTD-1.1.5.
 
-- **SPEC-11.2.3**: `specification` MUST be protected so that only a person can push to it, open a pull request from it, or
-  merge one. The account the claude-run AI runner authenticates as to the forge, and every workflow, MUST NOT be able to
-  do any of these (`PSTD-1.1.6`).
+- **SPEC-11.2.3**: Superseded by common PSTD-1.1.6.
 
-- **SPEC-11.2.4**: No workflow of this repository MUST trigger on a push to `specification` (`PSTD-1.1.7`).
+- **SPEC-11.2.4**: Superseded by common PSTD-1.1.7.
 
-- **SPEC-11.2.5**: Every pull request to `main` MUST run the shared `check-specification` action from common, and this
-  repository MUST NOT carry its own copy of that check (`PSTD-1.1.8`, `PSTD-1.3.1`).
+- **SPEC-11.2.5**: Superseded by common PSTD-1.1.8.
 
-- **SPEC-11.2.6**: For a pull request whose head branch is `specification`, the workflows of this repository MUST run
-  exactly `check-specification`, `check-spelling` (`PSTD-1.3.3`) and `check-secrets` (`PSTD-1.4.2`), and MUST skip
-  every other job, including the `changes` job's dependents in `.forgejo/workflows/check.yml`. A job is skipped, never
-  absent (`PSTD-1.1.9`).
+- **SPEC-11.2.6**: Superseded by common PSTD-1.1.9.
 
-- **SPEC-11.2.7**: `specification` MUST be brought up to date by merging `main` into it with a merge commit, immediately
-  before a pull request from it is opened. The pull request MUST be merged with a merge commit, never squashed or
-  rebased, and `specification` MUST NOT be rebased or force-pushed (`PSTD-1.1.10`).
+- **SPEC-11.2.7**: Superseded by common PSTD-1.1.10.
 
-- **SPEC-11.2.8**: An issue or pull request whose work changes either document MUST carry the YouTrack tag `specification`
-  or the Forgejo label `specification`, and its summary or title MUST begin with `SPEC: ` when it changes
-  `docs/specification.md` (including when it changes both documents), or `STD: ` when it changes only
-  `docs/standards.md`. An issue or pull request that changes neither document MUST NOT carry the tag, the label or either
-  prefix (`PSTD-1.1.11`).
+- **SPEC-11.2.8**: Superseded by common PSTD-1.1.11.
 
-- **SPEC-11.2.9**: An implementing issue MUST be filed and queued for the AI runner only after every `SPEC-` and `STD-`
-  identifier it implements is on `main`, and MUST name each one. An implementing change that finds its requirement
-  missing or wrong MUST stop, edit neither document, and report the gap to a person, who decides it on `specification`
-  first (`PSTD-1.1.12`).
+- **SPEC-11.2.9**: Superseded by common PSTD-1.1.12.
 
 ### 11.3 Branch flow
 
@@ -2955,8 +2938,8 @@ This section is the claude-run form of the shared standard on specification chan
   `SPEC-11.3.4` and no other check. The image publication of `SPEC-11.3.5` is not a check. A pull request whose base is
   `main`, and a push to `main`, MUST run the full checks of `SPEC-11.3.4`.
 
-- **SPEC-11.3.4**: The minimal checks are the secrets scan, `check-spelling`, `cargo fmt --all --check`,
-  `cargo clippy --all-targets -- -D warnings` and the `CLAUDE.md` guard. They MUST NOT run a build, the unit tests or an
+- **SPEC-11.3.4**: The minimal checks are the secrets scan, `check-spelling`, `check-dprint` (common `PSTD-1.3.7`),
+  `cargo fmt --all --check`, `cargo clippy --all-targets -- -D warnings` and the `CLAUDE.md` guard. They MUST NOT run a build, the unit tests or an
   image build. The full checks are the minimal checks plus the build, the unit-test suite on SQLite and on PostgreSQL
   (`SPEC-11.1.1`, `SPEC-5.6.1` through `SPEC-5.6.12`) and the builder-stage image compile, which is not pushed.
 
@@ -2979,3 +2962,4 @@ This section is the claude-run form of the shared standard on specification chan
 
   - `common/docs/profile-specification.md`, chapter 1: Rust test build profile.
   - `common/docs/profile-specification.md`, chapter 2: PostgreSQL test profile.
+  - `common/docs/profile-standards.md`, chapter 1: Repository profile.
