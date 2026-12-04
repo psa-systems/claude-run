@@ -3,7 +3,7 @@
 ## What the agent may write to the tracker
 
 The agent never publishes code: no `git push`, no pull request. The runner's finalize step opens the PR from the local
-commits and owns every field it sets. What the agent *may* do to YouTrack used to be nothing at all; the built-in
+commits and owns every field it sets. What the agent _may_ do to YouTrack used to be nothing at all; the built-in
 prompt now permits a bounded set, because the `No orphan notes` rule requires a run that finds a gap to file it as a
 tracked issue rather than bury it in prose in a PR body.
 
@@ -41,11 +41,11 @@ prompt: it adds the audit write-back and lets the run set `AI Agent = Queued` on
 the one place a built-in prompt permits that field.
 
 **No-code completion path.** A run whose deliverable is tracker output rather than code makes no commits, and the
- ahead check fails such a run (`AI Agent = Failed`, no PR) so a silently-empty engineering run cannot look
+ahead check fails such a run (`AI Agent = Failed`, no PR) so a silently-empty engineering run cannot look
 successful. To finish deliberately with no commits, the agent writes its human-facing summary to
 `$workdir/.claude-run-no-code-change`. Finalize then skips the PR, posts that text verbatim as the issue comment, and
 sets `AI Agent` to `native.youtrack.states.no_code` (defaulting to the `done` label, since there is no PR to review).
-`State` is left untouched, so the issue stays In Progress until a human closes it. Without the marker the 
+`State` is left untouched, so the issue stays In Progress until a human closes it. Without the marker the
 guard is unchanged, and the marker is never an escape hatch for a code task the agent could not finish: that stays
 `.claude-run-needs-review`.
 

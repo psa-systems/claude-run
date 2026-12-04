@@ -1,9 +1,10 @@
-# Nosey Parker has only path-based ignores. Every match in these files is a
-# placeholder, verified by hand:
-# redaction-test fixture tokens
+# Nosey Parker has only path-based ignores. Every match in each file below is a
+# placeholder, verified by hand.
+# redaction-test fixture tokens, none a credential
 src/forge_log.rs
-# example Postgres URIs with placeholder passwords
+# example Postgres URIs with placeholder passwords, none a credential
 docs/configuration.md
+# example Postgres URI with a placeholder password, not a credential
 compose.yml
-# password of the throwaway CI Postgres service container
+# password of the throwaway CI Postgres service container, not a credential
 .forgejo/workflows/check.yml
