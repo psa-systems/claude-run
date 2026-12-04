@@ -41,13 +41,13 @@ Everything is done in the web UI; the deployment needs no change.
 3. On the **Secrets** page, store the token as `newsletter-api-token`.
 4. **New action**, raw YAML (`/actions/new/raw`): paste the example and replace the placeholders in its `env` block. Until every placeholder is replaced and the token is stored, each check stops before it creates any job or state file, naming what is left: `BLOG_FEED_URL` or `NEWSLETTER_URL` on an `example.com` host, `NEWSLETTER_LIST` still `your-list-slug`, `BLOG_NAME` still `Your Blog`, `SENDER_NAME` still `Your Company`, or an empty token.
 
-| Variable | Value |
-|---|---|
-| `BLOG_FEED_URL` | the blog's newsletter feed (only posts marked for the newsletter), for example `https://blog.example.com/blog/newsletter.xml`; not the public `/blog/feed.xml` |
-| `BLOG_NAME` | the blog's name, as readers know it |
-| `SENDER_NAME` | the name the newsletter goes out under |
-| `NEWSLETTER_URL` | your newsletter system's base URL |
-| `NEWSLETTER_LIST` | the slug of the list to draft into |
+| Variable          | Value                                                                                                                                                          |
+| ----------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `BLOG_FEED_URL`   | the blog's newsletter feed (only posts marked for the newsletter), for example `https://blog.example.com/blog/newsletter.xml`; not the public `/blog/feed.xml` |
+| `BLOG_NAME`       | the blog's name, as readers know it                                                                                                                            |
+| `SENDER_NAME`     | the name the newsletter goes out under                                                                                                                         |
+| `NEWSLETTER_URL`  | your newsletter system's base URL                                                                                                                              |
+| `NEWSLETTER_LIST` | the slug of the list to draft into                                                                                                                             |
 
 5. Wait for the first check (or trigger it from the action's page). It only records the posts already in the feed, so it drafts nothing; the log says `first run, <n> existing posts marked as seen`. Publish a post marked for the newsletter and the next check drafts it.
 6. Open the draft in the newsletter system and read it before you approve it, at least for the first few posts.
@@ -58,11 +58,11 @@ To try it against a staging newsletter first, use a copy with a different `NEWSL
 
 The input keeps its state in `$CLAUDE_RUN_DATA_DIR/blog-newsletter/<blog host>--<newsletter host>.*`, one guid per line:
 
-| File | Holds |
-|---|---|
-| `.seen` | a `# seeded <time>` line, then every post drafted or deliberately skipped, plus the posts already in the feed at the first run |
-| `.failed` | one line per failed attempt of a post not yet drafted |
-| `.dropped` | posts given up on after 3 failed attempts |
+| File       | Holds                                                                                                                          |
+| ---------- | ------------------------------------------------------------------------------------------------------------------------------ |
+| `.seen`    | a `# seeded <time>` line, then every post drafted or deliberately skipped, plus the posts already in the feed at the first run |
+| `.failed`  | one line per failed attempt of a post not yet drafted                                                                          |
+| `.dropped` | posts given up on after 3 failed attempts                                                                                      |
 
 When `.seen` does not exist, the run writes the seed time and every guid now in the feed to it and yields no job, so enabling the action on a blog with existing posts mails none of them. Later, an unseen post whose `pubDate` is older than the seed time (one marked for the newsletter after the fact, or an old post that slides back into a trimmed feed) is added to `.seen` without a draft, and the log names it. A post with no readable `pubDate` is not filtered this way.
 

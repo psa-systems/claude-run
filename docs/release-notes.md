@@ -13,15 +13,15 @@ Everything is done in the web UI; the deployment needs no change.
 3. On the **Secrets** page, store the token as `newsletter-api-token`.
 4. **New action**, raw YAML (`/actions/new/raw`): paste the example and replace the placeholders in its `env` block. The run stops with a message until `FORGE_HOST` and `NEWSLETTER_URL` are yours.
 
-| Variable | Value |
-|---|---|
-| `FORGE_HOST` | your Forgejo host; fj must hold a token for it |
+| Variable          | Value                                                                                 |
+| ----------------- | ------------------------------------------------------------------------------------- |
+| `FORGE_HOST`      | your Forgejo host; fj must hold a token for it                                        |
 | `RELEASE_SOURCES` | one `owner/repo = Product` per line (a JSON list of `{"repo", "product"}` also works) |
-| `PRODUCT_NOTES` | one line per product: what it is, as a customer sees it |
-| `SENDER_NAME` | the name the newsletter goes out under |
-| `NEWSLETTER_URL` | your newsletter system's base URL |
-| `NEWSLETTER_LIST` | the list to draft into |
-| `DRAFT_ANY_DAY` | `"true"` to draft outside Mondays from 09:00 UTC, for a test; otherwise `"false"` |
+| `PRODUCT_NOTES`   | one line per product: what it is, as a customer sees it                               |
+| `SENDER_NAME`     | the name the newsletter goes out under                                                |
+| `NEWSLETTER_URL`  | your newsletter system's base URL                                                     |
+| `NEWSLETTER_LIST` | the list to draft into                                                                |
+| `DRAFT_ANY_DAY`   | `"true"` to draft outside Mondays from 09:00 UTC, for a test; otherwise `"false"`     |
 
 5. Trigger it once from the action's page and read the draft in your newsletter system.
 

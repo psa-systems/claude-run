@@ -89,12 +89,12 @@ not have, so every poll failed with `no instance configured. Run 'yt auth login 
 
 The **Auth** card at the top of `/settings` takes those credentials in the browser:
 
-| Credential | Fields | Equivalent CLI | Where it lands |
-|---|---|---|---|
-| Claude | interactive sign-in, or an API key | `claude auth login` / `ANTHROPIC_API_KEY` | the agent's own config dir / that env var on each child |
-| YouTrack | base URL, token | `yt auth login --base-url <url>` | single-file `yt` config at `<CLAUDE_RUN_CONFIG_DIR>/auth/youtrack.yml`, named by `YOUTRACK_CLI_CONFIG` |
-| Forgejo | host, token | `fj auth add-key` | `keys.json` in the daemon's XDG data dir, the same file `fj` writes |
-| GitHub | host (default `github.com`), token | `gh auth login --with-token` | `gh`'s own `hosts.yml` under `<CLAUDE_RUN_CONFIG_DIR>/auth/gh`, named by `GH_CONFIG_DIR` |
+| Credential | Fields                             | Equivalent CLI                            | Where it lands                                                                                         |
+| ---------- | ---------------------------------- | ----------------------------------------- | ------------------------------------------------------------------------------------------------------ |
+| Claude     | interactive sign-in, or an API key | `claude auth login` / `ANTHROPIC_API_KEY` | the agent's own config dir / that env var on each child                                                |
+| YouTrack   | base URL, token                    | `yt auth login --base-url <url>`          | single-file `yt` config at `<CLAUDE_RUN_CONFIG_DIR>/auth/youtrack.yml`, named by `YOUTRACK_CLI_CONFIG` |
+| Forgejo    | host, token                        | `fj auth add-key`                         | `keys.json` in the daemon's XDG data dir, the same file `fj` writes                                    |
+| GitHub     | host (default `github.com`), token | `gh auth login --with-token`              | `gh`'s own `hosts.yml` under `<CLAUDE_RUN_CONFIG_DIR>/auth/gh`, named by `GH_CONFIG_DIR`               |
 
 Each value is encrypted into the secrets store under a fixed name (`auth-anthropic-api-key`, `auth-youtrack-token`,
 `auth-forgejo-token`, `auth-github-token`); the `config.auth` settings document holds only the URL, the host, and those

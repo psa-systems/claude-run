@@ -101,8 +101,8 @@ native:
     automerge:
       enabled: true
   forgejo: {}
-    # base_url / token_ref omitted, as in youtrack.yml: host `fj` credentials, forge host derived from the audit
-    # project's VCS integration.
+# base_url / token_ref omitted, as in youtrack.yml: host `fj` credentials, forge host derived from the audit
+# project's VCS integration.
 
 output:
   file: audit-run.jsonl

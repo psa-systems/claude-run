@@ -62,12 +62,12 @@ agent is never told to push, open PRs, or transition issue state.
 
 **Volumes.** Three, flat, named for what they hold:
 
-| Volume              | Container path   | Purpose                                                                                                    |
-|---------------------|------------------|------------------------------------------------------------------------------------------------------------|
-| `claude-bot-config` | `/config`        | `config.toml`, `actions/`, `secrets.key`, `claude-agent-home/` (the agent's Claude login), `youtrack-cli/` (`yt`), `git/` (commit identity and the `fj auth git-credential` stanza for the Forgejo host) |
-| `claude-bot-data`   | `/data`          | `state.db` (runs, outcomes, the encrypted secrets store; unused on the `postgres` profile), per-job `workdirs/`, `forgejo-cli/` (`fj` keys) |
-| `claude-bot-state`  | `/state`         | logs and per-attempt stream JSONL                                                                          |
-| tmpfs               | `/run/claude-run`| pidfile; ephemeral so nothing stale survives a restart                                                     |
+| Volume              | Container path    | Purpose                                                                                                                                                                                                  |
+| ------------------- | ----------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `claude-bot-config` | `/config`         | `config.toml`, `actions/`, `secrets.key`, `claude-agent-home/` (the agent's Claude login), `youtrack-cli/` (`yt`), `git/` (commit identity and the `fj auth git-credential` stanza for the Forgejo host) |
+| `claude-bot-data`   | `/data`           | `state.db` (runs, outcomes, the encrypted secrets store; unused on the `postgres` profile), per-job `workdirs/`, `forgejo-cli/` (`fj` keys)                                                              |
+| `claude-bot-state`  | `/state`          | logs and per-attempt stream JSONL                                                                                                                                                                        |
+| tmpfs               | `/run/claude-run` | pidfile; ephemeral so nothing stale survives a restart                                                                                                                                                   |
 
 Each tool's store is a subdirectory rather than a mount of its own, because the image points every tool at these roots: `CLAUDE_RUN_{CONFIG,DATA,STATE,RUNTIME}_DIR` for the runner, `XDG_CONFIG_HOME=/config` for `yt`, `XDG_DATA_HOME=/data` for `fj` (which has no config-dir variable of its own, and which claude-run resolves the same way through `dirs::data_dir()`), `CLAUDE_CONFIG_DIR=/config/claude-agent-home` for `claude`, and `GIT_CONFIG_GLOBAL=/config/git/config` for git. `$HOME` holds nothing persistent; it is scratch.
 
