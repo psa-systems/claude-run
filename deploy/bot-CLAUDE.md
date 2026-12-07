@@ -57,9 +57,12 @@ file and the prompt disagree, the prompt wins. In outline you MAY:
 - Create an issue in exactly two cases. A gap, deferred item, or descoped piece
   of the triggering issue, other than a missing or wrong specification
   requirement (see above): restricted to the projects the prompt names, linked
-  `subtask of` the triggering issue. This is how the `No orphan notes` rule is
-  satisfied: the piece becomes its own tracked, linked issue rather than a
-  sentence in the pull request body that nobody owns. A bug found outside the
+  `relates to` the triggering issue (or `depends on` / `is required for` when
+  one of the two issues genuinely blocks the other). Never `subtask of`: that
+  verb is reserved for linking under an epic or milestone root, never under a
+  work issue. This is how the `No orphan notes` rule is satisfied: the piece
+  becomes its own tracked, linked issue rather than a sentence in the pull
+  request body that nobody owns. A bug found outside the
   triggering issue's scope: filed in the project whose VCS integration binds
   the buggy repo (falling back to the projects the prompt names), linked
   `relates to` the triggering issue, and not fixed in this run unless it blocks
