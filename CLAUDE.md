@@ -49,6 +49,7 @@ Each line names one rule and links its full text. A new convention adds one inde
 - `actions/SCHEMA.md` is the authoritative action schema; a change updates runner and doc together ([details](docs/conventions/governance.md#action-schema))
 - `docs/specification.md` is normative: code cites `SPEC-<chapter>.<section>.<n>`, and every attempt with commits ends with a pushed branch ([details](docs/conventions/specification.md))
 - A `specification`-branch PR runs only three CI jobs ([details](docs/conventions/specification.md#the-specification-branch-flow))
+- A runner agent never edits a specification document and reports a gap instead of filing it ([details](docs/conventions/specification.md#agents-never-edit-the-specification))
 
 ### Web UI authentication
 

@@ -9,9 +9,17 @@ tracked issue rather than bury it in prose in a PR body.
 
 Permitted by the built-in default prompt (`prompt_preset: default`, `default_youtrack_prompt`, `src/native/youtrack.rs`):
 
+The same prompt also forbids editing a specification document: `docs/specification.md`, `docs/standards.md`, or
+any other profile specification document in the job's clone. A specification requirement is decided by a person
+first, on the long-lived `specification` branch, and merged before any implementing change starts. A missing or
+wrong specification requirement is therefore excluded from the gap/deferred/descoped-piece issue-creation case
+below: the agent stops, edits neither document, and records the gap in a comment on the triggering issue instead
+of filing a follow-up for it.
+
 - Read anything the token can see, across every project.
 - Create an issue with `yt issue create` in exactly two cases. A gap, deferred item, or descoped piece of the
-  triggering issue: restricted to `native.youtrack.write_projects` (defaulting to empty, which resolves to the
+  triggering issue, other than a missing or wrong specification requirement (see above): restricted to
+  `native.youtrack.write_projects` (defaulting to empty, which resolves to the
   **triggering issue's own project**, so the common case needs no configuration and no site specifics are baked into
   the binary), linked `yt issue link <new-issue> <KEY> --type "relates to"` (or `depends on` / `is required for` when
   one genuinely blocks the other), **never** `--type "subtask of"` (that verb is reserved for linking
