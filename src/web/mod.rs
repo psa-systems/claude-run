@@ -6257,6 +6257,16 @@ async fn auth_save_claude(
     State(s): State<WebState>,
     Form(form): Form<AuthClaudeForm>,
 ) -> Result<Response, WebError> {
+    auth_save_claude_checked(s, form, crate::service_auth::ANTHROPIC_API_BASE_URL).await
+}
+
+/// SPEC-4.3.63: [`auth_save_claude`] with the API origin as a parameter, so a test can point the
+/// key check at a local stub.
+async fn auth_save_claude_checked(
+    s: WebState,
+    form: AuthClaudeForm,
+    api_base_url: &str,
+) -> Result<Response, WebError> {
     let key = form.api_key.trim().to_string();
     if key.is_empty() {
         return render_settings_with(
@@ -6269,6 +6279,32 @@ async fn auth_save_claude(
         .await;
     }
     let name = crate::config::ANTHROPIC_KEY_SECRET;
+    // SPEC-4.3.63: a key is never stored unchecked, and the three outcomes stay distinct.
+    match crate::service_auth::check_api_key(api_base_url, &key).await {
+        crate::service_auth::KeyCheck::Accepted => {}
+        crate::service_auth::KeyCheck::Rejected(reason) => {
+            tracing::info!(secret = name, reason = %reason, "Anthropic API key rejected by the key check; nothing stored");
+            return render_settings_with(
+                &s,
+                StatusCode::UNPROCESSABLE_ENTITY,
+                None,
+                None,
+                Some(format!("the Anthropic API key was rejected: {reason}")),
+            )
+            .await;
+        }
+        crate::service_auth::KeyCheck::Incomplete(cause) => {
+            tracing::warn!(secret = name, cause = %cause, "Anthropic API key check could not complete; nothing stored");
+            return render_settings_with(
+                &s,
+                StatusCode::BAD_GATEWAY,
+                None,
+                None,
+                Some(format!("could not check the key: {cause}")),
+            )
+            .await;
+        }
+    }
     if let Err(e) = put_secret(&s, name, &key).await {
         return render_settings_with(&s, StatusCode::UNPROCESSABLE_ENTITY, None, None, Some(e))
             .await;
@@ -9956,7 +9992,7 @@ mod tests {
             action_create, action_delete, action_detail, action_durations, action_edit_page,
             action_edit_save, action_env_save, action_events_redirect, action_export,
             action_to_youtrack_form, auth_claude_banner, auth_login_code, auth_login_start,
-            auth_save_claude, dashboard, logs, redirect_to_action_edit,
+            auth_save_claude_checked, dashboard, logs, redirect_to_action_edit,
             redirect_to_actions_new_raw, settings_page, settings_save, youtrack_create,
             youtrack_edit_page, youtrack_edit_save, youtrack_form_to_yaml, youtrack_new_page,
             ActionDetailQuery, ActionForm, AuthClaudeForm, AuthCodeForm, DashboardQuery,
@@ -13231,6 +13267,101 @@ mod tests {
             );
         }
 
+        /// A stub of the Anthropic models route answering `status` with `body`; returns its origin.
+        async fn anthropic_models_stub(status: StatusCode, body: &'static str) -> String {
+            let app = axum::Router::new().route(
+                "/v1/models",
+                axum::routing::get(move || async move { (status, body) }),
+            );
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = format!("http://{}", listener.local_addr().unwrap());
+            tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+            addr
+        }
+
+        /// Whether the Claude key secret or its config reference exists.
+        async fn claude_key_stored(s: &WebState) -> bool {
+            let name = crate::config::ANTHROPIC_KEY_SECRET;
+            crate::state::secret_exists(&s.api.pool, name)
+                .await
+                .unwrap()
+                || s.api
+                    .settings
+                    .auth_config()
+                    .await
+                    .anthropic_key_ref
+                    .is_some()
+        }
+
+        async fn save_claude_key_against(s: &WebState, base: &str) -> Response {
+            auth_save_claude_checked(
+                s.clone(),
+                AuthClaudeForm {
+                    api_key: "sk-ant-test-key".to_string(),
+                },
+                base,
+            )
+            .await
+            .unwrap()
+        }
+
+        /// SPEC-4.3.63: a key the API rejects is not stored; the card re-renders with `422` and the
+        /// API's reason.
+        #[tokio::test]
+        async fn a_rejected_api_key_is_not_stored() {
+            let tmp = tempfile::tempdir().unwrap();
+            let s = web_state(tmp.path()).await;
+            let stub = anthropic_models_stub(
+                StatusCode::UNAUTHORIZED,
+                r#"{"error":{"message":"invalid x-api-key"}}"#,
+            )
+            .await;
+            let resp = save_claude_key_against(&s, &stub).await;
+            assert_eq!(resp.status(), StatusCode::UNPROCESSABLE_ENTITY);
+            let html = String::from_utf8(
+                axum::body::to_bytes(resp.into_body(), usize::MAX)
+                    .await
+                    .unwrap()
+                    .to_vec(),
+            )
+            .unwrap();
+            assert!(html.contains("invalid x-api-key"), "{html}");
+            assert!(
+                !claude_key_stored(&s).await,
+                "a rejected key must not be stored"
+            );
+        }
+
+        /// SPEC-4.3.63: a check that cannot complete (a 500, or a refused connection) stores nothing
+        /// and answers `502` with a message distinct from a rejection.
+        #[tokio::test]
+        async fn an_unverifiable_api_key_is_not_stored_and_says_so() {
+            let tmp = tempfile::tempdir().unwrap();
+            let s = web_state(tmp.path()).await;
+            let stub500 = anthropic_models_stub(StatusCode::INTERNAL_SERVER_ERROR, "boom").await;
+            let refused = {
+                let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                format!("http://{}", l.local_addr().unwrap())
+            };
+            for base in [stub500, refused] {
+                let resp = save_claude_key_against(&s, &base).await;
+                assert_eq!(resp.status(), StatusCode::BAD_GATEWAY, "{base}");
+                let html = String::from_utf8(
+                    axum::body::to_bytes(resp.into_body(), usize::MAX)
+                        .await
+                        .unwrap()
+                        .to_vec(),
+                )
+                .unwrap();
+                assert!(html.contains("could not check the key"), "{html}");
+                assert!(!html.contains("was rejected"), "{html}");
+                assert!(
+                    !claude_key_stored(&s).await,
+                    "{base}: nothing may be stored"
+                );
+            }
+        }
+
         /// SPEC-3.7.5: an Anthropic API key save clears an API-key-sourced login-required
         /// trip with no restart, and leaves a login-sourced one in place.
         #[tokio::test]
@@ -13254,15 +13385,20 @@ mod tests {
                 crate::readiness::CredentialSource::Login,
             );
             let s = web_state_with_readiness(tmp.path(), gate.clone()).await;
-            let save = |s: WebState| async move {
-                auth_save_claude(
-                    State(s),
-                    Form(AuthClaudeForm {
-                        api_key: "sk-ant-test-key".to_string(),
-                    }),
-                )
-                .await
-                .unwrap()
+            let stub = anthropic_models_stub(StatusCode::OK, "{}").await;
+            let save = |s: WebState| {
+                let stub = stub.clone();
+                async move {
+                    auth_save_claude_checked(
+                        s,
+                        AuthClaudeForm {
+                            api_key: "sk-ant-test-key".to_string(),
+                        },
+                        &stub,
+                    )
+                    .await
+                    .unwrap()
+                }
             };
 
             let resp = save(s.clone()).await;
