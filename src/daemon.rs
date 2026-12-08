@@ -297,7 +297,11 @@ impl Daemon {
         };
 
         // Broker for the web-UI-driven `claude auth login` (Settings -> Auth).
-        let claude_login = Arc::new(crate::claude_login::LoginBroker::new());
+        // SPEC-7.5.4: read once here; an invalid value fails startup naming the variable.
+        let claude_login = Arc::new(
+            crate::claude_login::LoginBroker::new()
+                .with_code_timeout(crate::claude_login::code_timeout_from_env()?),
+        );
 
         // The scheduler asks this before every pickup and every dispatch.
         let readiness = crate::readiness::ReadinessGate::new(

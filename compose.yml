@@ -63,6 +63,9 @@ services:
       # first start. Set CLAUDE_RUN_SECRETS_KEY_FILE only to supply your own,
       # e.g. from a secret store; the value is a PATH, never key material.
       CLAUDE_RUN_LOG: info
+      # Seconds the Settings sign-in waits for `claude auth login` after the code is
+      # pasted: a whole number from 1 to 900, default 45. A bad value stops startup.
+      # CLAUDE_RUN_LOGIN_CODE_TIMEOUT_SECONDS: "45"
       # The Docker-in-Docker sidecar below shares this service's
       # network namespace, so its loopback-only daemon is reachable here.
       # `claude` sessions the daemon spawns inherit this, since nothing in

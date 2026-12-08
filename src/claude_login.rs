@@ -33,8 +33,50 @@ use crate::error::{Error, Result};
 
 /// How long to wait for the child to print its authorize URL before giving up.
 const URL_TIMEOUT: Duration = Duration::from_secs(30);
-/// How long to wait for the child to exit after the code is submitted.
-const CODE_TIMEOUT: Duration = Duration::from_secs(45);
+/// SPEC-7.5.4: how long to wait for the child to exit after the code is submitted, unless
+/// `CLAUDE_RUN_LOGIN_CODE_TIMEOUT_SECONDS` sets another.
+const DEFAULT_CODE_TIMEOUT: Duration = Duration::from_secs(45);
+/// SPEC-7.5.4: the environment variable that sets the code wait, in whole seconds.
+pub const CODE_TIMEOUT_ENV: &str = "CLAUDE_RUN_LOGIN_CODE_TIMEOUT_SECONDS";
+/// SPEC-7.5.4: the inclusive range of seconds the variable accepts.
+const CODE_TIMEOUT_SECS_RANGE: std::ops::RangeInclusive<u64> = 1..=900;
+
+/// SPEC-7.5.4: the code wait from an environment value. Unset is the default; anything that is
+/// not a whole number of seconds in `1..=900` is an error naming the variable and the value, never
+/// replaced by the default.
+pub fn parse_code_timeout(raw: Option<&str>) -> Result<Duration> {
+    let Some(raw) = raw else {
+        return Ok(DEFAULT_CODE_TIMEOUT);
+    };
+    let secs = if !raw.is_empty() && raw.bytes().all(|b| b.is_ascii_digit()) {
+        raw.parse::<u64>().ok()
+    } else {
+        None
+    };
+    match secs {
+        Some(s) if CODE_TIMEOUT_SECS_RANGE.contains(&s) => Ok(Duration::from_secs(s)),
+        _ => Err(Error::Secret(format!(
+            "{CODE_TIMEOUT_ENV} must be a whole number of seconds from {} to {}, got `{raw}`",
+            CODE_TIMEOUT_SECS_RANGE.start(),
+            CODE_TIMEOUT_SECS_RANGE.end()
+        ))),
+    }
+}
+
+/// SPEC-7.5.4: read `CLAUDE_RUN_LOGIN_CODE_TIMEOUT_SECONDS` from the process environment. A value
+/// that is not valid Unicode is an error like any other invalid value, not "unset".
+pub fn code_timeout_from_env() -> Result<Duration> {
+    match std::env::var_os(CODE_TIMEOUT_ENV) {
+        None => parse_code_timeout(None),
+        Some(os) => match os.to_str() {
+            Some(s) => parse_code_timeout(Some(s)),
+            None => Err(Error::Secret(format!(
+                "{CODE_TIMEOUT_ENV} must be a whole number of seconds, got a value that is not valid Unicode: `{}`",
+                os.to_string_lossy()
+            ))),
+        },
+    }
+}
 /// A started login older than this is abandoned: the child holds a PKCE verifier
 /// and a pipe, and an operator who wandered off should not pin either forever.
 pub const SESSION_MAX_AGE: Duration = Duration::from_secs(15 * 60);
@@ -86,14 +128,31 @@ pub enum CodeOutcome {
 }
 
 /// Daemon-wide holder for the one login that may be in flight.
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub struct LoginBroker {
     pending: Arc<Mutex<Option<Pending>>>,
+    /// SPEC-7.5.4: how long `submit_code` waits after a code is written.
+    code_timeout: Duration,
+}
+
+impl Default for LoginBroker {
+    fn default() -> Self {
+        Self {
+            pending: Arc::default(),
+            code_timeout: DEFAULT_CODE_TIMEOUT,
+        }
+    }
 }
 
 impl LoginBroker {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// SPEC-7.5.4: the same broker with another post-code wait.
+    pub fn with_code_timeout(mut self, code_timeout: Duration) -> Self {
+        self.code_timeout = code_timeout;
+        self
     }
 
     /// Start `claude auth login` under `config_dir` and return the authorize URL.
@@ -234,7 +293,7 @@ impl LoginBroker {
 
         // Poll for exit. The child stays alive on a bad code, so a timeout here
         // is the normal "wrong code" path, not a hang.
-        let deadline = Instant::now() + CODE_TIMEOUT;
+        let deadline = Instant::now() + self.code_timeout;
         loop {
             match pending.child.try_wait() {
                 Ok(Some(status)) => {
@@ -291,7 +350,7 @@ impl LoginBroker {
                 *slot = None;
                 return Err(Error::Secret(format!(
                     "`claude auth login` neither finished nor answered within {}s",
-                    CODE_TIMEOUT.as_secs()
+                    self.code_timeout.as_secs()
                 )));
             }
             std::thread::sleep(Duration::from_millis(200));
@@ -442,6 +501,58 @@ mod tests {
             CodeOutcome::LoggedIn
         );
         assert!(broker.view().is_none(), "a completed login holds nothing");
+    }
+
+    /// SPEC-7.5.4: unset is `45s`, and `1` and `900` are the accepted bounds.
+    #[test]
+    fn the_code_wait_defaults_to_45s_and_accepts_its_bounds() {
+        assert_eq!(parse_code_timeout(None).unwrap(), Duration::from_secs(45));
+        assert_eq!(
+            parse_code_timeout(Some("1")).unwrap(),
+            Duration::from_secs(1)
+        );
+        assert_eq!(
+            parse_code_timeout(Some("900")).unwrap(),
+            Duration::from_secs(900)
+        );
+        assert_eq!(
+            parse_code_timeout(Some("45")).unwrap(),
+            Duration::from_secs(45)
+        );
+    }
+
+    /// SPEC-7.5.4: a value that is not a whole number in `1..=900` is an error naming the variable
+    /// and the offending value, never the default.
+    #[test]
+    fn an_invalid_code_wait_is_an_error_naming_the_variable_and_value() {
+        for bad in ["0", "901", "abc", "", "-5", "1.5", "+5", " 5", "5s"] {
+            let err = parse_code_timeout(Some(bad)).unwrap_err().to_string();
+            assert!(err.contains(CODE_TIMEOUT_ENV), "{bad:?}: {err}");
+            assert!(err.contains(&format!("`{bad}`")), "{bad:?}: {err}");
+        }
+    }
+
+    /// SPEC-7.5.4: the timeout error states the seconds in force. A child that reads the code and
+    /// then says nothing runs the wait out.
+    #[test]
+    fn the_timeout_error_states_the_configured_seconds() {
+        let tmp = tempfile::tempdir().unwrap();
+        let stub = tmp.path().join("claude-stub");
+        write_stub(
+            &stub,
+            "#!/bin/sh\n\
+             echo \"If the browser didn't open, visit: https://claude.com/cai/oauth/authorize?code=true&state=s\"\n\
+             printf 'Paste code here if prompted > '\n\
+             read code\n\
+             sleep 30\n",
+        );
+        let broker = LoginBroker::new().with_code_timeout(Duration::from_secs(1));
+        broker
+            .start(stub.to_str().unwrap(), &tmp.path().to_path_buf())
+            .unwrap();
+        let err = broker.submit_code("any-code").unwrap_err().to_string();
+        assert!(err.contains("within 1s"), "{err}");
+        assert!(broker.view().is_none(), "a timed-out session is dropped");
     }
 
     /// Submitting with no session in flight is an error naming the fix, not a
