@@ -433,6 +433,64 @@ fn write_git_config(
     Ok(())
 }
 
+/// SPEC-4.3.63: the Anthropic API origin the key check talks to.
+pub const ANTHROPIC_API_BASE_URL: &str = "https://api.anthropic.com";
+
+/// SPEC-4.3.63: the bound on one key check.
+const KEY_CHECK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// SPEC-4.3.63: the three outcomes of a live key check, never collapsed into one another.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum KeyCheck {
+    /// The API accepted the key.
+    Accepted,
+    /// The API rejected the key as invalid; carries the API's own reason.
+    Rejected(String),
+    /// The check could not complete (transport error, timeout, or an unexpected status);
+    /// carries the cause. Says nothing about the key itself.
+    Incomplete(String),
+}
+
+/// SPEC-4.3.63: check an Anthropic API key with one `GET {base_url}/v1/models`, which lists
+/// models and runs none, so it spends no model tokens. The key is never logged or returned.
+pub async fn check_api_key(base_url: &str, key: &str) -> KeyCheck {
+    let client = match reqwest::Client::builder()
+        .timeout(KEY_CHECK_TIMEOUT)
+        .build()
+    {
+        Ok(c) => c,
+        Err(e) => return KeyCheck::Incomplete(format!("building the HTTP client failed: {e}")),
+    };
+    let url = format!("{}/v1/models", base_url.trim_end_matches('/'));
+    let response = match client
+        .get(&url)
+        .header("x-api-key", key)
+        .header("anthropic-version", "2023-06-01")
+        .send()
+        .await
+    {
+        Ok(r) => r,
+        Err(e) => return KeyCheck::Incomplete(format!("request to {url} failed: {e}")),
+    };
+    let status = response.status();
+    if status == reqwest::StatusCode::OK {
+        return KeyCheck::Accepted;
+    }
+    if status == reqwest::StatusCode::UNAUTHORIZED {
+        // A body that cannot be read or parsed only costs the API's wording; the 401 is
+        // still a rejection, so the status line stands in for the reason.
+        let reason = match response.json::<serde_json::Value>().await {
+            Ok(body) => body["error"]["message"]
+                .as_str()
+                .map(str::to_string)
+                .unwrap_or_else(|| status.to_string()),
+            Err(_) => status.to_string(),
+        };
+        return KeyCheck::Rejected(reason);
+    }
+    KeyCheck::Incomplete(format!("{url} answered {status}"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -893,5 +951,105 @@ mod tests {
         assert_eq!(status.github_host.as_deref(), Some("github.com"));
 
         std::env::remove_var(crate::secrets::KEY_FILE_ENV);
+    }
+
+    /// A one-route stub of the Anthropic models endpoint that answers `status` with `body`
+    /// and records the headers and path it saw.
+    async fn models_stub(
+        status: axum::http::StatusCode,
+        body: &'static str,
+    ) -> (String, Arc<std::sync::Mutex<Vec<(String, String, String)>>>) {
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen_in = Arc::clone(&seen);
+        let app = axum::Router::new().route(
+            "/v1/models",
+            axum::routing::get(move |headers: axum::http::HeaderMap| {
+                let seen = Arc::clone(&seen_in);
+                async move {
+                    let header = |n: &str| {
+                        headers
+                            .get(n)
+                            .and_then(|v| v.to_str().ok())
+                            .unwrap_or("")
+                            .to_string()
+                    };
+                    seen.lock().unwrap().push((
+                        "/v1/models".to_string(),
+                        header("x-api-key"),
+                        header("anthropic-version"),
+                    ));
+                    (status, body)
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        (addr, seen)
+    }
+
+    /// SPEC-4.3.63: a 200 is accepted, and the check sends the key and API version to the
+    /// models route and nothing else.
+    #[tokio::test]
+    async fn check_api_key_accepts_a_200() {
+        let (base, seen) = models_stub(axum::http::StatusCode::OK, "{}").await;
+        assert_eq!(
+            check_api_key(&base, "sk-ant-good").await,
+            KeyCheck::Accepted
+        );
+        assert_eq!(
+            *seen.lock().unwrap(),
+            vec![(
+                "/v1/models".to_string(),
+                "sk-ant-good".to_string(),
+                "2023-06-01".to_string()
+            )]
+        );
+    }
+
+    /// SPEC-4.3.63: a 401 is a rejection carrying the API's own message.
+    #[tokio::test]
+    async fn check_api_key_rejects_a_401_with_the_api_message() {
+        let (base, _) = models_stub(
+            axum::http::StatusCode::UNAUTHORIZED,
+            r#"{"type":"error","error":{"type":"authentication_error","message":"invalid x-api-key"}}"#,
+        )
+        .await;
+        assert_eq!(
+            check_api_key(&base, "sk-ant-bad").await,
+            KeyCheck::Rejected("invalid x-api-key".to_string())
+        );
+    }
+
+    /// SPEC-4.3.63: a 401 whose body is not the API's JSON is still a rejection.
+    #[tokio::test]
+    async fn check_api_key_rejects_a_401_with_an_unparseable_body() {
+        let (base, _) = models_stub(axum::http::StatusCode::UNAUTHORIZED, "nope").await;
+        match check_api_key(&base, "k").await {
+            KeyCheck::Rejected(reason) => assert!(reason.contains("401"), "{reason}"),
+            other => panic!("expected a rejection, got {other:?}"),
+        }
+    }
+
+    /// SPEC-4.3.63: any other status is "could not check", never a rejection.
+    #[tokio::test]
+    async fn check_api_key_reports_a_500_as_incomplete() {
+        let (base, _) = models_stub(axum::http::StatusCode::INTERNAL_SERVER_ERROR, "boom").await;
+        match check_api_key(&base, "k").await {
+            KeyCheck::Incomplete(cause) => assert!(cause.contains("500"), "{cause}"),
+            other => panic!("expected incomplete, got {other:?}"),
+        }
+    }
+
+    /// SPEC-4.3.63: a refused connection is "could not check", naming the URL.
+    #[tokio::test]
+    async fn check_api_key_reports_a_refused_connection_as_incomplete() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        drop(listener);
+        match check_api_key(&base, "k").await {
+            KeyCheck::Incomplete(cause) => assert!(cause.contains(&base), "{cause}"),
+            other => panic!("expected incomplete, got {other:?}"),
+        }
     }
 }
