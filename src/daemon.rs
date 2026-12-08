@@ -2482,14 +2482,14 @@ async fn login_probe_loop(
     if agent_config_dir.as_os_str().is_empty() {
         return;
     }
-    let log_state = Mutex::new(ProbeLogState::default());
+    let mut watch = ProbeWatch::default();
     loop {
         login_probe_tick(
             &readiness,
             &claude_binary,
             &agent_config_dir,
             &api_key,
-            &log_state,
+            &mut watch,
         )
         .await;
         let interval = if readiness.is_login_required() {
@@ -2501,24 +2501,25 @@ async fn login_probe_loop(
     }
 }
 
-/// SPEC-7.4.2: what [`login_probe_tick`] remembers across ticks so the outcome-change log and
-/// the tmp-sibling warning each fire once per change rather than once per tick.
+/// SPEC-7.4.2: what the probe loop remembers between passes so it logs a change once, not every pass.
 #[derive(Default)]
-struct ProbeLogState {
-    /// The outcome label (`logged_in` / `logged_out` / `indeterminate`) last logged.
+struct ProbeWatch {
     last_outcome: Option<&'static str>,
-    /// The set of `.credentials.json.tmp.*` sibling paths last warned about. `None` once the set
-    /// is empty, so a sibling set that disappears and later reappears warns again.
-    last_tmp_siblings: Option<Vec<PathBuf>>,
+    last_siblings: Vec<PathBuf>,
 }
 
-/// SPEC-7.4.2: the probe outcome as the fixed label the transition log and the credential source
-/// it is paired with; `loggedIn` true/false/indeterminate are the only three values.
-fn probe_outcome_label(outcome: &crate::service_auth::LoginProbeOutcome) -> &'static str {
-    match outcome {
-        crate::service_auth::LoginProbeOutcome::LoggedIn => "logged_in",
-        crate::service_auth::LoginProbeOutcome::LoggedOut => "logged_out",
-        crate::service_auth::LoginProbeOutcome::Indeterminate(_) => "indeterminate",
+impl ProbeWatch {
+    /// True when `outcome` differs from the previous pass's.
+    fn outcome_changed(&mut self, outcome: &'static str) -> bool {
+        self.last_outcome.replace(outcome) != Some(outcome)
+    }
+
+    /// True when `newer_tmp` is non-empty and is not the set already reported.
+    fn siblings_changed(&mut self, newer_tmp: &[crate::service_auth::TmpSibling]) -> bool {
+        let now: Vec<PathBuf> = newer_tmp.iter().map(|t| t.path.clone()).collect();
+        let changed = !now.is_empty() && now != self.last_siblings;
+        self.last_siblings = now;
+        changed
     }
 }
 
@@ -2535,7 +2536,7 @@ async fn login_probe_tick(
     claude_binary: &str,
     agent_config_dir: &Path,
     api_key: &crate::service_auth::ApiKeyHandle,
-    log_state: &Mutex<ProbeLogState>,
+    watch: &mut ProbeWatch,
 ) {
     let check = readiness.check();
     if check.kind == Some(crate::readiness::NotReadyKind::NoCredential) {
@@ -2549,55 +2550,34 @@ async fn login_probe_tick(
         }
     };
     let key_given = key.is_some();
-    let credential = crate::readiness::CredentialSource::in_use(key_given);
     let binary = claude_binary.to_string();
     let dir = agent_config_dir.to_path_buf();
-    let outcome = crate::blocking::in_place(move || {
-        crate::service_auth::probe_claude_login(&binary, &dir, key.as_deref())
+    let (outcome, file) = crate::blocking::in_place(move || {
+        let outcome = crate::service_auth::probe_claude_login(&binary, &dir, key.as_deref());
+        (outcome, crate::service_auth::inspect_credentials(&dir))
     });
-
-    // SPEC-7.4.2: log each outcome change at `info`, naming the outcome and the credential
-    // source in use.
-    let label = probe_outcome_label(&outcome);
-    {
-        let mut state = log_state.lock().await;
-        if state.last_outcome != Some(label) {
-            tracing::info!(
-                outcome = label,
-                credential = credential.as_str(),
-                "Claude login status probe outcome changed"
-            );
-            state.last_outcome = Some(label);
-        }
+    let credential = crate::readiness::CredentialSource::in_use(key_given);
+    let name = match &outcome {
+        crate::service_auth::LoginProbeOutcome::LoggedIn => "logged_in",
+        crate::service_auth::LoginProbeOutcome::LoggedOut => "logged_out",
+        crate::service_auth::LoginProbeOutcome::Indeterminate(_) => "indeterminate",
+    };
+    if watch.outcome_changed(name) {
+        info!(
+            outcome = name,
+            credential = credential.as_str(),
+            "Claude login probe outcome changed"
+        );
     }
-
-    // SPEC-7.4.2: warn about a `.credentials.json.tmp.*` sibling newer than the live file on
-    // every probe, once per distinct set of such files.
-    let file_state = crate::service_auth::inspect_credentials(agent_config_dir);
-    {
-        let mut state = log_state.lock().await;
-        let siblings: Vec<PathBuf> = file_state
-            .tmp_siblings
-            .iter()
-            .map(|s| s.path.clone())
-            .collect();
-        if siblings.is_empty() {
-            state.last_tmp_siblings = None;
-        } else if state.last_tmp_siblings.as_ref() != Some(&siblings) {
-            tracing::warn!(
-                tmp_siblings = ?file_state.tmp_siblings,
-                "newer .credentials.json.tmp.* sibling(s) present next to .credentials.json"
-            );
-            state.last_tmp_siblings = Some(siblings);
-        }
+    if watch.siblings_changed(&file.newer_tmp) {
+        warn!(state = %file.describe(), "a .credentials.json.tmp.* file is newer than .credentials.json");
     }
-
     match outcome {
         crate::service_auth::LoginProbeOutcome::LoggedOut => {
             readiness.trip_login_required(
                 "the status probe reports the Claude CLI is not logged in",
                 "probe",
-                credential,
+                crate::readiness::CredentialSource::in_use(key_given),
             );
         }
         crate::service_auth::LoginProbeOutcome::LoggedIn => {
@@ -2970,6 +2950,41 @@ mod tests {
         );
     }
 
+    /// SPEC-7.4.2: an outcome is reported only when it differs from the previous pass's.
+    #[test]
+    fn a_probe_outcome_is_reported_only_when_it_changes() {
+        let mut w = ProbeWatch::default();
+        assert!(w.outcome_changed("logged_in"), "the first pass reports");
+        assert!(!w.outcome_changed("logged_in"));
+        assert!(w.outcome_changed("logged_out"));
+        assert!(w.outcome_changed("indeterminate"));
+        assert!(w.outcome_changed("logged_in"));
+    }
+
+    /// SPEC-7.4.2: a newer tmp sibling warns once per distinct set, and a set that goes away
+    /// and returns warns again.
+    #[test]
+    fn a_newer_tmp_sibling_warns_once_per_distinct_set() {
+        let sib = |name: &str| crate::service_auth::TmpSibling {
+            path: PathBuf::from(format!("/d/.credentials.json.tmp.{name}")),
+            modified: None,
+            size: 1,
+        };
+        let mut w = ProbeWatch::default();
+        assert!(!w.siblings_changed(&[]), "no siblings, no warning");
+        assert!(w.siblings_changed(&[sib("a")]));
+        assert!(
+            !w.siblings_changed(&[sib("a")]),
+            "the same set is not repeated"
+        );
+        assert!(w.siblings_changed(&[sib("a"), sib("b")]), "a new set warns");
+        assert!(!w.siblings_changed(&[]));
+        assert!(
+            w.siblings_changed(&[sib("a")]),
+            "a returning set warns again"
+        );
+    }
+
     /// A `loggedIn: false` probe trips the gate; a subsequent
     /// `loggedIn: true` clears it.
     #[tokio::test]
@@ -2982,13 +2997,12 @@ mod tests {
         let stub = tmp.path().join("claude-stub.sh");
         crate::testutil::write_stub(&stub, "#!/bin/sh\nprintf '%s' '{\"loggedIn\":false}'\n");
         let key: crate::service_auth::ApiKeyHandle = Arc::new(std::sync::RwLock::new(None));
-        let log_state = Mutex::new(ProbeLogState::default());
         login_probe_tick(
             &readiness,
             stub.to_str().unwrap(),
             tmp.path(),
             &key,
-            &log_state,
+            &mut ProbeWatch::default(),
         )
         .await;
         assert!(!readiness.check().ready);
@@ -3003,7 +3017,7 @@ mod tests {
             stub.to_str().unwrap(),
             tmp.path(),
             &key,
-            &log_state,
+            &mut ProbeWatch::default(),
         )
         .await;
         assert!(readiness.check().ready);
@@ -3022,13 +3036,12 @@ mod tests {
 
         let stub = tmp.path().join("claude-stub.sh");
         crate::testutil::write_stub(&stub, "#!/bin/sh\nprintf '%s' '{\"loggedIn\":false}'\n");
-        let log_state = Mutex::new(ProbeLogState::default());
         login_probe_tick(
             &readiness,
             stub.to_str().unwrap(),
             tmp.path(),
             &key,
-            &log_state,
+            &mut ProbeWatch::default(),
         )
         .await;
         assert_eq!(
@@ -3042,7 +3055,7 @@ mod tests {
             stub.to_str().unwrap(),
             tmp.path(),
             &key,
-            &log_state,
+            &mut ProbeWatch::default(),
         )
         .await;
         assert!(
@@ -3070,13 +3083,12 @@ mod tests {
         // panicking, so this alone would not prove the skip. The real proof is
         // the kind staying `NoCredential` (a probe outcome never sets that
         // kind) with no `login_required` state ever appearing.
-        let log_state = Mutex::new(ProbeLogState::default());
         login_probe_tick(
             &readiness,
             "/nonexistent/claude-binary",
             tmp.path(),
             &key,
-            &log_state,
+            &mut ProbeWatch::default(),
         )
         .await;
         assert!(!readiness.is_login_required());
@@ -3095,180 +3107,17 @@ mod tests {
         let stub = tmp.path().join("claude-stub.sh");
         crate::testutil::write_stub(&stub, "#!/bin/sh\nprintf 'garbage'\nexit 1\n");
         let key: crate::service_auth::ApiKeyHandle = Arc::new(std::sync::RwLock::new(None));
-        let log_state = Mutex::new(ProbeLogState::default());
 
         login_probe_tick(
             &readiness,
             stub.to_str().unwrap(),
             tmp.path(),
             &key,
-            &log_state,
+            &mut ProbeWatch::default(),
         )
         .await;
         assert!(readiness.check().ready, "unchanged: still ready");
         assert!(!readiness.is_login_required());
-    }
-
-    /// SPEC-7.4.2: the outcome-change info log fires once on the first tick and again only
-    /// once the outcome actually changes, naming the credential source in use each time. A
-    /// second tick with the same outcome logs nothing more.
-    #[tokio::test]
-    async fn login_probe_tick_logs_an_outcome_change_once_per_transition() {
-        let tmp = tempfile::tempdir().unwrap();
-        std::fs::write(tmp.path().join(".credentials.json"), "{}").unwrap();
-        let readiness = crate::readiness::ReadinessGate::new(tmp.path().to_path_buf(), None);
-        let stub = tmp.path().join("claude-stub.sh");
-        crate::testutil::write_stub(&stub, "#!/bin/sh\nprintf '%s' '{\"loggedIn\":false}'\n");
-        let key: crate::service_auth::ApiKeyHandle = Arc::new(std::sync::RwLock::new(None));
-        let log_state = Mutex::new(ProbeLogState::default());
-
-        let capture = crate::testutil::LogCapture::start();
-        login_probe_tick(
-            &readiness,
-            stub.to_str().unwrap(),
-            tmp.path(),
-            &key,
-            &log_state,
-        )
-        .await;
-        let first = capture.text();
-        assert_eq!(
-            first
-                .matches("Claude login status probe outcome changed")
-                .count(),
-            1,
-            "{first}"
-        );
-        assert!(
-            first.contains("outcome=logged_out") || first.contains("outcome=\"logged_out\""),
-            "{first}"
-        );
-
-        login_probe_tick(
-            &readiness,
-            stub.to_str().unwrap(),
-            tmp.path(),
-            &key,
-            &log_state,
-        )
-        .await;
-        let after_repeat = capture.text();
-        assert_eq!(
-            after_repeat
-                .matches("Claude login status probe outcome changed")
-                .count(),
-            1,
-            "a repeated outcome must not log again: {after_repeat}"
-        );
-
-        crate::testutil::write_stub(&stub, "#!/bin/sh\nprintf '%s' '{\"loggedIn\":true}'\n");
-        login_probe_tick(
-            &readiness,
-            stub.to_str().unwrap(),
-            tmp.path(),
-            &key,
-            &log_state,
-        )
-        .await;
-        let after_change = capture.text();
-        assert_eq!(
-            after_change
-                .matches("Claude login status probe outcome changed")
-                .count(),
-            2,
-            "an outcome change must log again: {after_change}"
-        );
-    }
-
-    /// SPEC-7.4.2: a `.credentials.json.tmp.*` sibling newer than the live file warns once per
-    /// distinct set, not once per tick; the warning never names a token (`inspect_credentials`
-    /// strips it), and the set re-warns if it changes.
-    #[tokio::test]
-    async fn login_probe_tick_warns_about_tmp_siblings_once_per_distinct_set() {
-        let tmp = tempfile::tempdir().unwrap();
-        let live = tmp.path().join(".credentials.json");
-        std::fs::write(&live, r#"{"claudeAiOauth":{"expiresAt":4000000000000}}"#).unwrap();
-        let old_time =
-            std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000_000);
-        std::fs::File::open(&live)
-            .unwrap()
-            .set_modified(old_time)
-            .unwrap();
-        std::fs::write(
-            tmp.path().join(".credentials.json.tmp.a"),
-            "sk-ant-should-never-appear",
-        )
-        .unwrap();
-
-        let readiness = crate::readiness::ReadinessGate::new(tmp.path().to_path_buf(), None);
-        let stub = tmp.path().join("claude-stub.sh");
-        crate::testutil::write_stub(&stub, "#!/bin/sh\nprintf '%s' '{\"loggedIn\":true}'\n");
-        let key: crate::service_auth::ApiKeyHandle = Arc::new(std::sync::RwLock::new(None));
-        let log_state = Mutex::new(ProbeLogState::default());
-
-        let capture = crate::testutil::LogCapture::start();
-        login_probe_tick(
-            &readiness,
-            stub.to_str().unwrap(),
-            tmp.path(),
-            &key,
-            &log_state,
-        )
-        .await;
-        let first = capture.text();
-        assert_eq!(
-            first
-                .matches(
-                    "newer .credentials.json.tmp.* sibling(s) present next to .credentials.json"
-                )
-                .count(),
-            1,
-            "{first}"
-        );
-        assert!(!first.contains("sk-ant-should-never-appear"), "{first}");
-
-        login_probe_tick(
-            &readiness,
-            stub.to_str().unwrap(),
-            tmp.path(),
-            &key,
-            &log_state,
-        )
-        .await;
-        let after_repeat = capture.text();
-        assert_eq!(
-            after_repeat
-                .matches(
-                    "newer .credentials.json.tmp.* sibling(s) present next to .credentials.json"
-                )
-                .count(),
-            1,
-            "an unchanged sibling set must not warn again: {after_repeat}"
-        );
-
-        std::fs::write(
-            tmp.path().join(".credentials.json.tmp.b"),
-            "sk-ant-should-never-appear-either",
-        )
-        .unwrap();
-        login_probe_tick(
-            &readiness,
-            stub.to_str().unwrap(),
-            tmp.path(),
-            &key,
-            &log_state,
-        )
-        .await;
-        let after_new_sibling = capture.text();
-        assert_eq!(
-            after_new_sibling
-                .matches(
-                    "newer .credentials.json.tmp.* sibling(s) present next to .credentials.json"
-                )
-                .count(),
-            2,
-            "a changed sibling set must warn again: {after_new_sibling}"
-        );
     }
 
     #[test]

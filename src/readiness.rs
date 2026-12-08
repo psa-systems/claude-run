@@ -45,7 +45,7 @@ use std::sync::{Arc, Mutex};
 
 use chrono::{DateTime, Utc};
 
-use crate::service_auth::{inspect_credentials, log_credentials_file_state, ApiKeyHandle};
+use crate::service_auth::ApiKeyHandle;
 
 /// Why the daemon is not ready, phrased for a log line and a page banner.
 pub const NOT_READY_REASON: &str =
@@ -375,12 +375,9 @@ impl ReadinessGate {
                 "Claude login required; scheduling is disabled until a fresh sign-in at Settings -> Auth"
             );
         }
-        // SPEC-7.4.2: every trip (first and repeat alike) records the credentials file state, so
-        // an operator can see what was observed without reproducing the failure. The `always()`
-        // gate (empty `agent_config_dir`) has nothing to inspect.
+        // SPEC-7.4.2: every trip, first or repeated, records the credentials file's state.
         if !self.agent_config_dir.as_os_str().is_empty() {
-            let state = inspect_credentials(&self.agent_config_dir);
-            log_credentials_file_state(&self.agent_config_dir, &state);
+            crate::service_auth::inspect_credentials(&self.agent_config_dir).log("login required");
         }
     }
 
@@ -420,6 +417,33 @@ fn credentials_present(dir: &Path) -> bool {
 mod tests {
     use super::*;
     use std::sync::RwLock;
+
+    /// SPEC-7.4.2: a trip logs the credentials file's state at `warn`, an unparsable file at
+    /// `error`, and never a token.
+    #[test]
+    fn a_trip_logs_the_credentials_file_state_without_a_token() {
+        let tmp = tempfile::tempdir().unwrap();
+        let secret = "sk-ant-oat01-SECRET-TOKEN-VALUE";
+        std::fs::write(
+            tmp.path().join(".credentials.json"),
+            format!(r#"{{"claudeAiOauth":{{"accessToken":"{secret}","expiresAt":0}}}}"#),
+        )
+        .unwrap();
+        let gate = ReadinessGate::new(tmp.path().to_path_buf(), None);
+        let (_, logs) = crate::testutil::capture_logs(|| {
+            gate.trip_login_required("expired", "probe", CredentialSource::Login)
+        });
+        assert!(logs.contains("WARN"), "{logs}");
+        assert!(logs.contains("expiresAt is zero true"), "{logs}");
+        assert!(!logs.contains(secret), "{logs}");
+
+        std::fs::write(tmp.path().join(".credentials.json"), "{{{").unwrap();
+        let (_, logs) = crate::testutil::capture_logs(|| {
+            gate.trip_login_required("expired", "probe", CredentialSource::Login)
+        });
+        assert!(logs.contains("ERROR"), "{logs}");
+        assert!(logs.contains("not valid JSON"), "{logs}");
+    }
 
     #[test]
     fn a_credential_file_makes_the_daemon_ready() {

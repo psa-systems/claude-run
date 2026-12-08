@@ -6720,6 +6720,20 @@ async fn auth_login_code(
             }
             Ok(Redirect::to("/settings?saved=Claude+sign-in").into_response())
         }
+        // SPEC-7.5.5: the child exited 0 but left no usable credentials file. Show what was
+        // observed and leave the login-required gate as it was.
+        Ok(crate::claude_login::CodeOutcome::Failed(observed)) => {
+            render_settings_full(
+                &s,
+                StatusCode::UNPROCESSABLE_ENTITY,
+                None,
+                None,
+                None,
+                Some(observed),
+                None,
+            )
+            .await
+        }
         // The CLI refused the code and is still waiting: show its wording and
         // leave the session open for another paste.
         Ok(crate::claude_login::CodeOutcome::Retry(msg)) => {
@@ -6730,20 +6744,6 @@ async fn auth_login_code(
                 None,
                 None,
                 Some(msg),
-                None,
-            )
-            .await
-        }
-        // SPEC-7.5.5: the child exited 0 but no usable credential landed on disk. The
-        // login-required gate stays tripped: no `clear_login_required_for` call here.
-        Ok(crate::claude_login::CodeOutcome::Failed(msg)) => {
-            render_settings_full(
-                &s,
-                StatusCode::UNPROCESSABLE_ENTITY,
-                None,
-                None,
-                None,
-                Some(format!("sign-in did not leave a usable credential: {msg}")),
                 None,
             )
             .await
@@ -13704,7 +13704,10 @@ mod tests {
                  echo \"If the browser didn't open, visit: https://claude.com/cai/oauth/authorize?code=true&state=s\"\n\
                  printf 'Paste code here if prompted > '\n\
                  read code\n\
-                 if [ \"$code\" = \"good-code\" ]; then exit 0; fi\n\
+                 if [ \"$code\" = \"good-code\" ]; then\n\
+                 printf '{\"claudeAiOauth\":{\"expiresAt\":4102444800000}}' > \"$CLAUDE_CONFIG_DIR/.credentials.json\"\n\
+                 exit 0\n\
+                 fi\n\
                  echo 'Invalid code.' >&2\n\
                  sleep 30\n",
             );
@@ -13721,15 +13724,6 @@ mod tests {
             let started = auth_login_start(State(s.clone())).await.unwrap();
             assert_eq!(started.status(), StatusCode::SEE_OTHER);
 
-            // SPEC-7.5.5: the exit code alone is not enough; a verified login needs a live
-            // `.credentials.json` with a future expiry under the agent config dir.
-            let future_ms = (chrono::Utc::now() + chrono::Duration::days(365)).timestamp_millis();
-            std::fs::write(
-                tmp.path().join(".credentials.json"),
-                format!(r#"{{"claudeAiOauth":{{"expiresAt":{future_ms}}}}}"#),
-            )
-            .unwrap();
-
             let code_resp = auth_login_code(
                 State(s.clone()),
                 Form(AuthCodeForm {
@@ -13745,10 +13739,10 @@ mod tests {
             );
         }
 
-        /// SPEC-7.5.5: the child exiting `0` with no usable credential on disk renders `422`
-        /// naming what was observed, and leaves the gate tripped rather than clearing it.
-        #[tokio::test]
-        async fn an_exit_0_with_no_usable_credential_renders_422_and_leaves_the_gate_tripped() {
+        /// SPEC-7.5.5: a child that exits 0 without leaving a usable credentials file renders a
+        /// `422` naming what was observed and leaves login-required tripped.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn a_sign_in_with_no_usable_credentials_file_keeps_login_required() {
             let tmp = tempfile::tempdir().unwrap();
             let gate = crate::readiness::ReadinessGate::new(
                 tempfile::tempdir().unwrap().path().to_path_buf(),
@@ -13760,7 +13754,6 @@ mod tests {
                 crate::readiness::CredentialSource::Login,
             );
             let base = web_state_with_readiness(tmp.path(), gate.clone()).await;
-
             let stub = tmp.path().join("claude-stub");
             crate::testutil::write_stub(
                 &stub,
@@ -13768,9 +13761,7 @@ mod tests {
                  echo \"If the browser didn't open, visit: https://claude.com/cai/oauth/authorize?code=true&state=s\"\n\
                  printf 'Paste code here if prompted > '\n\
                  read code\n\
-                 if [ \"$code\" = \"good-code\" ]; then exit 0; fi\n\
-                 echo 'Invalid code.' >&2\n\
-                 sleep 30\n",
+                 exit 0\n",
             );
             let s = WebState {
                 api: Arc::new(AppState {
@@ -13781,27 +13772,25 @@ mod tests {
                 }),
                 ..base
             };
-
             auth_login_start(State(s.clone())).await.unwrap();
-            // No `.credentials.json` is ever written, so the exit-0 stub leaves nothing to
-            // verify.
-            let code_resp = auth_login_code(
+            let resp = auth_login_code(
                 State(s.clone()),
                 Form(AuthCodeForm {
-                    code: "good-code".to_string(),
+                    code: "any".to_string(),
                 }),
             )
             .await
             .unwrap();
-            assert_eq!(code_resp.status(), StatusCode::UNPROCESSABLE_ENTITY);
-            let body = body_string(code_resp.into_response()).await;
+            assert_eq!(resp.status(), StatusCode::UNPROCESSABLE_ENTITY);
+            let html = body_string(resp).await;
             assert!(
-                body.contains("sign-in did not leave a usable credential"),
-                "{body}"
+                html.contains("did not leave a usable credentials file"),
+                "{html}"
             );
+            assert!(html.contains("is missing"), "{html}");
             assert!(
                 gate.is_login_required(),
-                "a failed verification must leave the gate tripped"
+                "an unverified sign-in must not clear login-required"
             );
         }
 

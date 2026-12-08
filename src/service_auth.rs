@@ -310,169 +310,214 @@ pub fn probe_claude_login(
     }
 }
 
-/// The filename `.credentials.json` siblings land under while `claude auth login` is still
-/// writing them. SPEC-7.4.2 / SPEC-7.5.5: any such sibling newer than the live file names a
-/// login that has not actually landed where readers expect it.
-const TMP_SIBLING_PREFIX: &str = ".credentials.json.tmp.";
-
-/// One `.credentials.json.tmp.*` sibling found newer than the live file. Never carries a token:
-/// only the path, modification time and size.
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+/// SPEC-7.4.2: one sibling of `.credentials.json` named `.credentials.json.tmp.*`.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TmpSibling {
     pub path: PathBuf,
     pub modified: Option<DateTime<Utc>>,
     pub size: u64,
 }
 
-/// SPEC-7.4.2 / SPEC-7.5.5: everything observable about `.credentials.json` without ever
-/// exposing a token or any field other than the two expiry times.
-///
-/// Read fresh on every call (a handful of `stat`s and, when the file exists, one small read),
-/// never cached: the two call sites (a sign-in verification, a readiness trip) each want the
-/// state at that exact moment.
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+/// SPEC-7.4.2: what `.credentials.json` in the agent config dir looks like. Holds only existence,
+/// times, sizes and paths: never a token or any other credential field.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CredentialsFileState {
-    /// Whether `.credentials.json` exists in the config dir.
+    pub path: PathBuf,
     pub exists: bool,
-    /// Its modification time, when it exists.
     pub modified: Option<DateTime<Utc>>,
-    /// `claudeAiOauth.expiresAt`, as a UTC time, when the file exists, parses, and carries one.
+    /// `claudeAiOauth.expiresAt`, a Unix time in milliseconds on disk.
     pub expires_at: Option<DateTime<Utc>>,
-    /// `claudeAiOauth.refreshTokenExpiresAt`, as a UTC time, under the same conditions.
     pub refresh_token_expires_at: Option<DateTime<Utc>>,
-    /// Whether `claudeAiOauth.expiresAt` is present and exactly zero.
     pub expires_at_is_zero: bool,
-    /// Why the file could not be read or parsed as JSON, when that happened. Carries only the
-    /// path and the I/O or parse error, never file contents.
-    pub error: Option<String>,
-    /// Every `.credentials.json.tmp.*` sibling newer than the live file (or, when the live file
-    /// is missing, every such sibling: there is nothing to compare against, and any of them
-    /// outranks having no credential at all).
-    pub tmp_siblings: Vec<TmpSibling>,
+    /// A read or parse failure, or a missing `claudeAiOauth.expiresAt`; the cause, no content.
+    pub problem: Option<String>,
+    /// Every `.credentials.json.tmp.*` sibling newer than the live file (all of them when the
+    /// live file is missing), sorted by path.
+    pub newer_tmp: Vec<TmpSibling>,
+}
+
+fn utc(t: std::time::SystemTime) -> DateTime<Utc> {
+    DateTime::<Utc>::from(t)
+}
+
+fn expiry_field(oauth: &serde_json::Value, key: &str) -> Option<i64> {
+    oauth.get(key).and_then(serde_json::Value::as_i64)
+}
+
+/// SPEC-7.4.2 and SPEC-7.5.5: read `.credentials.json` and its tmp siblings in `dir`. Read-only:
+/// never renames, copies or deletes anything, and never keeps a field other than the two expiry
+/// times.
+pub fn inspect_credentials(dir: &Path) -> CredentialsFileState {
+    let path = dir.join(".credentials.json");
+    let mut state = CredentialsFileState {
+        path: path.clone(),
+        exists: false,
+        modified: None,
+        expires_at: None,
+        refresh_token_expires_at: None,
+        expires_at_is_zero: false,
+        problem: None,
+        newer_tmp: Vec::new(),
+    };
+    let mut problems: Vec<String> = Vec::new();
+    let mut live_mtime = None;
+    match std::fs::metadata(&path) {
+        Ok(meta) => {
+            state.exists = true;
+            match meta.modified() {
+                Ok(t) => {
+                    live_mtime = Some(t);
+                    state.modified = Some(utc(t));
+                }
+                Err(e) => problems.push(format!("reading the modification time: {e}")),
+            }
+            match std::fs::read_to_string(&path) {
+                Ok(text) => match serde_json::from_str::<serde_json::Value>(&text) {
+                    Ok(v) => match v.get("claudeAiOauth").filter(|o| o.is_object()) {
+                        Some(oauth) => {
+                            match expiry_field(oauth, "expiresAt") {
+                                Some(ms) => {
+                                    state.expires_at_is_zero = ms == 0;
+                                    state.expires_at = DateTime::<Utc>::from_timestamp_millis(ms);
+                                }
+                                None => problems.push(
+                                    "claudeAiOauth.expiresAt is missing or not a number".into(),
+                                ),
+                            }
+                            state.refresh_token_expires_at =
+                                expiry_field(oauth, "refreshTokenExpiresAt")
+                                    .and_then(DateTime::<Utc>::from_timestamp_millis);
+                        }
+                        None => problems.push("no claudeAiOauth entry".into()),
+                    },
+                    // serde_json's message names a position, never the content.
+                    Err(e) => problems.push(format!("not valid JSON: {e}")),
+                },
+                Err(e) => problems.push(format!("reading the file: {e}")),
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => problems.push(format!("reading the file's metadata: {e}")),
+    }
+    match std::fs::read_dir(dir) {
+        Ok(entries) => {
+            for entry in entries {
+                let entry = match entry {
+                    Ok(entry) => entry,
+                    Err(e) => {
+                        problems.push(format!("listing the directory: {e}"));
+                        continue;
+                    }
+                };
+                if !entry
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with(".credentials.json.tmp.")
+                {
+                    continue;
+                }
+                let meta = match entry.metadata() {
+                    Ok(m) => m,
+                    Err(e) => {
+                        problems.push(format!("reading {}: {e}", entry.path().display()));
+                        continue;
+                    }
+                };
+                let modified = meta.modified().ok();
+                let newer = match (live_mtime, modified) {
+                    (Some(live), Some(tmp)) => tmp > live,
+                    // No live file to compare with, or an unreadable time: report it.
+                    _ => true,
+                };
+                if newer {
+                    state.newer_tmp.push(TmpSibling {
+                        path: entry.path(),
+                        modified: modified.map(utc),
+                        size: meta.len(),
+                    });
+                }
+            }
+            state.newer_tmp.sort_by(|a, b| a.path.cmp(&b.path));
+        }
+        Err(e) => problems.push(format!("listing {}: {e}", dir.display())),
+    }
+    if !problems.is_empty() {
+        state.problem = Some(problems.join("; "));
+    }
+    state
 }
 
 impl CredentialsFileState {
-    /// Whether `claudeAiOauth.expiresAt` was found and is a time strictly in the future: the one
-    /// condition SPEC-7.5.5 treats as a usable login, with no newer tmp sibling shadowing it.
-    pub fn is_verified_login(&self) -> bool {
-        self.error.is_none()
-            && self.exists
-            && self.tmp_siblings.is_empty()
-            && !self.expires_at_is_zero
-            && self.expires_at.is_some_and(|t| t > Utc::now())
+    /// One line of observed values for a log or a card: no token, no field but the two expiries.
+    pub fn describe(&self) -> String {
+        let time =
+            |t: &Option<DateTime<Utc>>| t.map_or_else(|| "none".to_string(), |t| t.to_rfc3339());
+        let siblings = if self.newer_tmp.is_empty() {
+            "none".to_string()
+        } else {
+            self.newer_tmp
+                .iter()
+                .map(|s| {
+                    format!(
+                        "{} (modified {}, {} bytes)",
+                        s.path.display(),
+                        time(&s.modified),
+                        s.size
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        format!(
+            "path {}, exists {}, modified {}, expiresAt {}, refreshTokenExpiresAt {}, expiresAt is zero {}, problem {}, newer tmp siblings {}",
+            self.path.display(),
+            self.exists,
+            time(&self.modified),
+            time(&self.expires_at),
+            time(&self.refresh_token_expires_at),
+            self.expires_at_is_zero,
+            self.problem.as_deref().unwrap_or("none"),
+            siblings
+        )
     }
-}
 
-/// A millisecond epoch timestamp (the shape `claude auth login` writes) as a UTC time.
-fn millis_to_utc(ms: i64) -> Option<DateTime<Utc>> {
-    DateTime::<Utc>::from_timestamp_millis(ms)
-}
-
-/// SPEC-7.4.2 / SPEC-7.5.5: read `.credentials.json` in `config_dir` and list every
-/// `.credentials.json.tmp.*` sibling newer than it. Never returns or logs a token or any
-/// credential field other than the two expiry times.
-pub fn inspect_credentials(config_dir: &Path) -> CredentialsFileState {
-    let path = config_dir.join(".credentials.json");
-    let metadata = std::fs::metadata(&path);
-    let exists = metadata.is_ok();
-    let modified = metadata
-        .as_ref()
-        .ok()
-        .and_then(|m| m.modified().ok())
-        .map(DateTime::<Utc>::from);
-
-    let mut expires_at = None;
-    let mut refresh_token_expires_at = None;
-    let mut expires_at_is_zero = false;
-    let mut error = None;
-
-    if exists {
-        match std::fs::read_to_string(&path) {
-            Ok(body) => match serde_json::from_str::<serde_json::Value>(&body) {
-                Ok(v) => {
-                    let oauth = v.get("claudeAiOauth");
-                    let raw_expires_at = oauth
-                        .and_then(|o| o.get("expiresAt"))
-                        .and_then(|e| e.as_i64());
-                    expires_at_is_zero = raw_expires_at == Some(0);
-                    expires_at = raw_expires_at.and_then(millis_to_utc);
-                    refresh_token_expires_at = oauth
-                        .and_then(|o| o.get("refreshTokenExpiresAt"))
-                        .and_then(|e| e.as_i64())
-                        .and_then(millis_to_utc);
-                }
-                Err(e) => error = Some(format!("{} does not parse as JSON: {e}", path.display())),
-            },
-            Err(e) => error = Some(format!("{} could not be read: {e}", path.display())),
+    /// SPEC-7.4.2: log the state. A file that cannot be read or parsed is an `error`; otherwise a
+    /// `warn`, because the caller reports it while a login is failing.
+    pub fn log(&self, why: &str) {
+        if self.problem.is_some() {
+            tracing::error!(why, state = %self.describe(), "Claude credentials file cannot be used");
+        } else {
+            tracing::warn!(why, state = %self.describe(), "Claude credentials file state");
         }
     }
 
-    let tmp_siblings = newer_tmp_siblings(config_dir, modified);
-
-    CredentialsFileState {
-        exists,
-        modified,
-        expires_at,
-        refresh_token_expires_at,
-        expires_at_is_zero,
-        error,
-        tmp_siblings,
+    /// SPEC-7.5.5: the `expiresAt` of a usable sign-in, or what was observed instead. Usable means
+    /// the file exists, parses, `expiresAt` is after `now`, and no tmp sibling is newer.
+    pub fn verify_signin(&self, now: DateTime<Utc>) -> std::result::Result<DateTime<Utc>, String> {
+        let reason = if !self.exists {
+            "the credentials file is missing".to_string()
+        } else if let Some(p) = &self.problem {
+            format!("the credentials file cannot be read: {p}")
+        } else if self.expires_at_is_zero {
+            "the credentials file has an expiresAt of zero".to_string()
+        } else {
+            match self.expires_at {
+                Some(t) if t > now => {
+                    if self.newer_tmp.is_empty() {
+                        return Ok(t);
+                    }
+                    "a newer .credentials.json.tmp.* file sits beside the credentials file"
+                        .to_string()
+                }
+                Some(_) => "the credentials file's expiresAt is in the past".to_string(),
+                None => "the credentials file's expiresAt is not a valid time".to_string(),
+            }
+        };
+        Err(format!(
+            "The sign-in did not leave a usable credentials file: {reason}. Observed: {}",
+            self.describe()
+        ))
     }
-}
-
-/// Every `.credentials.json.tmp.*` sibling of `config_dir` newer than `live_modified`. With no
-/// live file (`live_modified` is `None`), every such sibling counts: there is nothing to be
-/// newer than, and any of them is more login than none at all.
-fn newer_tmp_siblings(config_dir: &Path, live_modified: Option<DateTime<Utc>>) -> Vec<TmpSibling> {
-    let Ok(entries) = std::fs::read_dir(config_dir) else {
-        return Vec::new();
-    };
-    let mut siblings: Vec<TmpSibling> = entries
-        .flatten()
-        .filter(|entry| {
-            entry
-                .file_name()
-                .to_str()
-                .is_some_and(|name| name.starts_with(TMP_SIBLING_PREFIX))
-        })
-        .filter_map(|entry| {
-            let meta = entry.metadata().ok()?;
-            let modified = meta.modified().ok().map(DateTime::<Utc>::from);
-            let newer = match (live_modified, modified) {
-                (Some(live), Some(m)) => m > live,
-                (None, _) => true,
-                (Some(_), None) => false,
-            };
-            newer.then(|| TmpSibling {
-                path: entry.path(),
-                modified,
-                size: meta.len(),
-            })
-        })
-        .collect();
-    siblings.sort_by(|a, b| a.path.cmp(&b.path));
-    siblings
-}
-
-/// SPEC-7.4.2: log `state`, found under `agent_config_dir`, at `warn` (or `error` when the file
-/// could not be read or parsed), naming the observed values and every tmp sibling. Never logs a
-/// token or a credential field other than the two expiry times.
-pub fn log_credentials_file_state(agent_config_dir: &Path, state: &CredentialsFileState) {
-    let path = agent_config_dir.join(".credentials.json");
-    if let Some(err) = &state.error {
-        tracing::error!(path = %path.display(), error = %err, "Claude credentials file could not be read");
-        return;
-    }
-    tracing::warn!(
-        path = %path.display(),
-        exists = state.exists,
-        modified = ?state.modified,
-        expires_at = ?state.expires_at,
-        refresh_token_expires_at = ?state.refresh_token_expires_at,
-        expires_at_is_zero = state.expires_at_is_zero,
-        tmp_siblings = ?state.tmp_siblings,
-        "Claude credentials file state"
-    );
 }
 
 /// Single-quote `s` for interpolation into a POSIX shell command line.
@@ -661,7 +706,6 @@ pub async fn check_api_key(base_url: &str, key: &str) -> KeyCheck {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::testutil::capture_logs;
     use std::os::unix::fs::PermissionsExt;
 
     fn paths_in(dir: &Path) -> Paths {
@@ -1221,157 +1265,68 @@ mod tests {
         }
     }
 
-    /// A millisecond `expiresAt` in the future parses to a UTC time, no error, no tmp
-    /// siblings: SPEC-7.4.2 / SPEC-7.5.5's ordinary case.
-    #[test]
-    fn inspect_credentials_reads_a_valid_file() {
-        let dir = tempfile::tempdir().unwrap();
-        std::fs::write(
-            dir.path().join(".credentials.json"),
-            r#"{"claudeAiOauth":{"expiresAt":4000000000000,"refreshTokenExpiresAt":5000000000000}}"#,
-        )
-        .unwrap();
+    const SECRET: &str = "sk-ant-oat01-SECRET-TOKEN-VALUE";
 
-        let state = inspect_credentials(dir.path());
-        assert!(state.exists);
-        assert!(state.error.is_none());
-        assert!(!state.expires_at_is_zero);
-        assert!(state.tmp_siblings.is_empty());
-        assert_eq!(
-            state.expires_at,
-            Some(DateTime::<Utc>::from_timestamp_millis(4000000000000).unwrap())
-        );
-        assert_eq!(
-            state.refresh_token_expires_at,
-            Some(DateTime::<Utc>::from_timestamp_millis(5000000000000).unwrap())
-        );
-        assert!(state.is_verified_login());
-    }
-
-    /// A missing `.credentials.json` is `exists: false` with no error: SPEC-7.4.2's "the file
-    /// does not exist" case is distinct from "the file could not be parsed".
-    #[test]
-    fn inspect_credentials_reports_a_missing_file() {
-        let dir = tempfile::tempdir().unwrap();
-        let state = inspect_credentials(dir.path());
-        assert!(!state.exists);
-        assert!(state.error.is_none());
-        assert!(!state.is_verified_login());
-    }
-
-    /// `expiresAt: 0` is named distinctly (`expires_at_is_zero`) rather than folded into a
-    /// missing expiry, since SPEC-7.5.5 treats a zero expiry as its own observed cause.
-    #[test]
-    fn inspect_credentials_flags_a_zero_expiry() {
-        let dir = tempfile::tempdir().unwrap();
-        std::fs::write(
-            dir.path().join(".credentials.json"),
-            r#"{"claudeAiOauth":{"expiresAt":0}}"#,
-        )
-        .unwrap();
-
-        let state = inspect_credentials(dir.path());
-        assert!(state.expires_at_is_zero);
-        assert!(!state.is_verified_login());
-    }
-
-    /// Unparseable JSON is an `error`, never a panic or a silently-empty state.
-    #[test]
-    fn inspect_credentials_reports_a_parse_failure() {
-        let dir = tempfile::tempdir().unwrap();
-        std::fs::write(dir.path().join(".credentials.json"), "not json").unwrap();
-
-        let state = inspect_credentials(dir.path());
-        assert!(state.exists);
-        assert!(state.error.is_some());
-        assert!(!state.is_verified_login());
-    }
-
-    /// A `.credentials.json.tmp.*` sibling newer than the live file is reported, and it alone
-    /// is enough to make `is_verified_login` false (SPEC-7.5.5: an in-progress write shadows an
-    /// otherwise-valid live file).
-    #[test]
-    fn inspect_credentials_finds_a_newer_tmp_sibling() {
-        let dir = tempfile::tempdir().unwrap();
-        let live = dir.path().join(".credentials.json");
-        std::fs::write(&live, r#"{"claudeAiOauth":{"expiresAt":4000000000000}}"#).unwrap();
-        let old_time =
-            std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000_000);
-        std::fs::File::open(&live)
+    fn set_mtime(p: &Path, offset_secs: i64) {
+        let now = std::time::SystemTime::now();
+        let d = std::time::Duration::from_secs(offset_secs.unsigned_abs());
+        let t = if offset_secs < 0 { now - d } else { now + d };
+        std::fs::File::options()
+            .write(true)
+            .open(p)
             .unwrap()
-            .set_modified(old_time)
+            .set_modified(t)
             .unwrap();
-
-        std::fs::write(
-            dir.path().join(".credentials.json.tmp.abc123"),
-            "sk-ant-should-never-appear-in-a-log",
-        )
-        .unwrap();
-
-        let state = inspect_credentials(dir.path());
-        assert_eq!(state.tmp_siblings.len(), 1);
-        assert!(state.tmp_siblings[0]
-            .path
-            .to_string_lossy()
-            .ends_with(".credentials.json.tmp.abc123"));
-        assert!(!state.is_verified_login());
     }
 
-    /// With no live file at all, every `.credentials.json.tmp.*` sibling counts as newer:
-    /// there is nothing to compare against (SPEC-7.4.2).
+    /// SPEC-7.4.2: the inspector reports existence, times and the zero flag, lists only tmp
+    /// siblings newer than the live file, and never carries a token.
     #[test]
-    fn inspect_credentials_treats_every_tmp_sibling_as_newer_with_no_live_file() {
-        let dir = tempfile::tempdir().unwrap();
-        std::fs::write(dir.path().join(".credentials.json.tmp.xyz"), "irrelevant").unwrap();
+    fn inspect_credentials_reports_the_file_state_and_newer_siblings_only() {
+        let tmp = tempfile::tempdir().unwrap();
+        let missing = inspect_credentials(tmp.path());
+        assert!(!missing.exists && missing.problem.is_none(), "{missing:?}");
 
-        let state = inspect_credentials(dir.path());
-        assert!(!state.exists);
-        assert_eq!(state.tmp_siblings.len(), 1);
-    }
-
-    /// Neither `inspect_credentials`'s output nor the log line `log_credentials_file_state`
-    /// writes may ever carry a token. A fixture plants a realistic-looking token string in
-    /// `.credentials.json` and in a tmp sibling; this asserts it appears nowhere in the
-    /// serialized state or the log text (SPEC-7.4.2: "no log line carries a token or any
-    /// credential field other than the two expiry times").
-    #[test]
-    fn inspect_credentials_never_exposes_a_token() {
-        const TOKEN: &str = "sk-ant-oat01-super-secret-token-value";
-        let dir = tempfile::tempdir().unwrap();
+        let live = tmp.path().join(".credentials.json");
         std::fs::write(
-            dir.path().join(".credentials.json"),
+            &live,
             format!(
-                r#"{{"claudeAiOauth":{{"accessToken":"{TOKEN}","expiresAt":4000000000000,"refreshToken":"{TOKEN}-refresh"}}}}"#
+                r#"{{"claudeAiOauth":{{"accessToken":"{SECRET}","expiresAt":0,"refreshTokenExpiresAt":4102444800000}}}}"#
             ),
         )
         .unwrap();
-        std::fs::write(dir.path().join(".credentials.json.tmp.1"), TOKEN).unwrap();
+        let old = tmp.path().join(".credentials.json.tmp.old");
+        let new = tmp.path().join(".credentials.json.tmp.new");
+        std::fs::write(&old, "x").unwrap();
+        std::fs::write(&new, "yy").unwrap();
+        set_mtime(&live, -30);
+        set_mtime(&old, -60);
+        set_mtime(&new, 60);
 
-        let state = inspect_credentials(dir.path());
-        let serialized = serde_json::to_string(&state).unwrap();
-        assert!(!serialized.contains(TOKEN), "{serialized}");
-
-        let (_, logs) = capture_logs(|| log_credentials_file_state(dir.path(), &state));
-        assert!(!logs.contains(TOKEN), "{logs}");
+        let state = inspect_credentials(tmp.path());
+        assert!(state.exists && state.problem.is_none(), "{state:?}");
+        assert!(state.expires_at_is_zero);
+        assert!(
+            state.describe().contains("2100-01-01"),
+            "{}",
+            state.describe()
+        );
+        assert_eq!(state.newer_tmp.len(), 1, "{state:?}");
+        assert_eq!(state.newer_tmp[0].path, new);
+        assert_eq!(state.newer_tmp[0].size, 2);
+        let text = format!("{state:?} {}", state.describe());
+        assert!(!text.contains(SECRET), "{text}");
+        assert!(state.verify_signin(Utc::now()).is_err());
     }
 
-    /// `log_credentials_file_state` logs at `error`, not `warn`, when the file could not be
-    /// read or parsed, and still names no token (the error path above covers content;
-    /// this covers the level).
+    /// SPEC-7.4.2: a file that does not parse is a `problem` naming the cause, not the content.
     #[test]
-    fn log_credentials_file_state_uses_error_level_on_a_read_failure() {
-        let dir = tempfile::tempdir().unwrap();
-        let state = CredentialsFileState {
-            exists: true,
-            modified: None,
-            expires_at: None,
-            refresh_token_expires_at: None,
-            expires_at_is_zero: false,
-            error: Some("boom".to_string()),
-            tmp_siblings: Vec::new(),
-        };
-        let (_, logs) = capture_logs(|| log_credentials_file_state(dir.path(), &state));
-        assert!(logs.contains("ERROR"), "{logs}");
-        assert!(logs.contains("boom"), "{logs}");
+    fn inspect_credentials_names_a_parse_failure_without_the_content() {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::write(tmp.path().join(".credentials.json"), format!("{{{SECRET}")).unwrap();
+        let state = inspect_credentials(tmp.path());
+        let problem = state.problem.clone().expect("a parse problem");
+        assert!(problem.contains("not valid JSON"), "{problem}");
+        assert!(!format!("{state:?} {}", state.describe()).contains(SECRET));
     }
 }
