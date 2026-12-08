@@ -8,6 +8,8 @@ It is an example, so a new install does not get it: `actions/examples/` is not s
 
 Authors choose per post whether it goes to the newsletter. The storefront lists only those posts in its newsletter feed, `/blog/newsletter.xml` (`/newsletter.xml` on the blog's own host), in the same RSS shape as the public `/blog/feed.xml`. Point `BLOG_FEED_URL` at the newsletter feed: the public feed would draft every post. A post marked for the newsletter after it was published appears in the feed then and is drafted on the next check, unless it was published before the action's first run (see below).
 
+A site can instead let Mirzam's own feed module watch the blog's newsletter feed and draft the email there, with no claude-run action. PSA does so, which is why its weekly [release notes](release-notes.md) blog post reaches subscribers without this action.
+
 ## What the email says
 
 Claude reads the post's feed entry (title, link, summary, author, categories) and the published post page, and writes the email mainly from the page. A post with no summary has no `description` in the feed; the action then works from the page alone. The pre step drops the page's scripts, styles and HTML comments before Claude reads it, which saves tokens and changes nothing in the article. Claude writes:

@@ -3,28 +3,39 @@
 # https://github.com/harrydowning/vscode-yaml-embedded-languages
 # https://marketplace.visualstudio.com/items?itemName=harrydowning.yaml-embedded-languages
 
-# Weekly release notes drafted into a newsletter system: an example to adapt.
+# Weekly release notes drafted as a blog post or a newsletter edition: an example to adapt.
 #
 # Not installed by default: `actions/examples/` is not seeded into a new install. To use it, paste this file into the
-# web UI (New action, raw YAML), replace the placeholders in `env` and store the token on the Secrets page. The run
-# stops with a message until `NEWSLETTER_URL` and `FORGE_HOST` are yours. See docs/release-notes.md.
+# web UI (New action, raw YAML), replace the placeholders in `env` and store the token on the Secrets page. Every
+# secret named under `secrets` must exist on the Secrets page, or the run stops naming it (actions/SCHEMA.md): store
+# both, or delete the line of the target you do not use. The run stops with a message until the settings the chosen
+# target needs are yours and its token is stored. See docs/release-notes.md.
 #
-# On Mondays from 09:00 UTC the releases published in the last 7 days in the repos below become ONE draft edition, written
-# for customers. The cron line alone is not enough: a Monday with no releases starts no run, so the action stays due and
-# would draft when the first release of the week appears (SPEC-2.2.1 through SPEC-2.2.2). The input therefore also gates on the time: any other
-# time it yields no job and makes no API call. Set `DRAFT_ANY_DAY` to "true" to draft outside that window, for a test. The action only ever creates a draft (`POST <NEWSLETTER_URL>/api/v1/editions`): it never sends or
-# schedules. Adapt the post step if your newsletter system has a different API.
+# On Mondays from 09:00 UTC the releases published in the last 7 days in the repos below become ONE draft, written for
+# customers. `RELEASE_NOTES_TARGET` picks where it goes:
+# - `storefront-blog` (default): an AI-drafted post on the storefront blog at `BLOG_URL` (`POST /api/v1/content`, with
+#   `provenance: "ai"`, the Announcement tag and the newsletter box on). It waits as a draft until a person reviews and
+#   publishes it in the blog admin; the newsletter email then comes from the blog's newsletter feed, not from here.
+# - `newsletter`: a draft edition straight into the newsletter system at `NEWSLETTER_URL`
+#   (`POST /api/v1/editions`), kept for rollback. Adapt the post step if your newsletter system has another API.
+# Either way the action only creates a draft: it never publishes, sends or schedules.
+#
+# The cron line alone is not enough: a Monday with no releases starts no run, so the action stays due and would draft
+# when the first release of the week appears (SPEC-2.2.1 through SPEC-2.2.2). The input therefore also gates on the
+# time: any other time it yields no job and makes no API call. Set `DRAFT_ANY_DAY` to "true" to draft outside that
+# window, for a test.
 #
 # The releases are read through the Forgejo API with the token fj already holds for `FORGE_HOST` (its key store), so a
 # private repo needs no extra secret.
 #
 # One job per ISO week (`dedup_key: week`) and `max_attempts_per_key: 1`: a second trigger in the same week, manual or
-# not, does nothing. To redraft a week, `claude-run action reset-attempts release-notes <week>` and trigger again.
+# not, does nothing. To redraft a week, `claude-run action reset-attempts release-notes <week>` and trigger again. The
+# blog post's slug is `release-notes-<week>`, so a blog that already has it answers a conflict, which counts as drafted.
 # A week without releases yields no job; a week with nothing customer-facing yields no draft.
 #
-# The input looks back 7 days, or to the last draft or skip for this newsletter site if that is earlier: the
-# post step records it in `$CLAUDE_RUN_DATA_DIR/release-notes/<host>.last-draft`, so the releases of a failed week carry
-# over to the next one. The file is per site, so a staging test does not move production's window.
+# The input looks back 7 days, or to the last draft or skip for the target's site if that is earlier: the post step
+# records it in `$CLAUDE_RUN_DATA_DIR/release-notes/<host>.last-draft`, so the releases of a failed week carry over to
+# the next one. The file is per site, so a staging test does not move production's window.
 
 name: release-notes
 kind: scripted
@@ -39,17 +50,50 @@ env:
   # One line per product: what it is, as a customer sees it.
   PRODUCT_NOTES: "Your App: what it does for your customers."
   SENDER_NAME: Your Company
+  # Where the draft goes: `storefront-blog` or `newsletter` (the rollback).
+  RELEASE_NOTES_TARGET: storefront-blog
+  # The storefront blog host's base URL, and the slug of its content type for posts.
+  BLOG_URL: https://blog.example.com
+  BLOG_CONTENT_TYPE: article
+  # The newsletter system, for the `newsletter` target.
   NEWSLETTER_URL: https://news.example.com
   NEWSLETTER_LIST: your-list-slug
   # "true" drafts outside Mondays from 09:00 UTC, for a test. Set it back afterwards.
   DRAFT_ANY_DAY: "false"
 secrets:
-  # The name of a secret on the Secrets page, never the token itself.
+  # The names of secrets on the Secrets page, never the tokens themselves. Each must exist.
+  STOREFRONT_BLOG_TOKEN: storefront-blog-token
   NEWSLETTER_API_TOKEN: newsletter-api-token
 input:
   command: |
-    if ($env.FORGE_HOST | str ends-with "example.com") or ($env.NEWSLETTER_URL | str ends-with "example.com") {
-      error make {msg: "release-notes: replace the placeholders in this action's env block first"}
+    def env-of [name: string] { $env | get --optional $name | default "" | str trim }
+    def placeholder-url [name: string] {
+      try { env-of $name | url parse | get host | str ends-with "example.com" } catch { true }
+    }
+    let target = (env-of RELEASE_NOTES_TARGET)
+    if $target not-in ["storefront-blog" "newsletter"] {
+      print --stderr $"release-notes: RELEASE_NOTES_TARGET is `($target)`; set it to `storefront-blog` or `newsletter`"
+      exit 1
+    }
+    let blog = ($target == "storefront-blog")
+    let placeholders = ({
+      FORGE_HOST: ((env-of FORGE_HOST) | str ends-with "example.com")
+      SENDER_NAME: ((env-of SENDER_NAME) in ["" "Your Company"])
+    } | merge (if $blog {
+      {BLOG_URL: (placeholder-url BLOG_URL)}
+    } else {
+      {NEWSLETTER_URL: (placeholder-url NEWSLETTER_URL), NEWSLETTER_LIST: ((env-of NEWSLETTER_LIST) in ["" "your-list-slug"])}
+    }))
+    let left = ($placeholders | transpose name bad | where bad | get name)
+    if ($left | is-not-empty) {
+      print --stderr $"release-notes: replace the placeholders in this action's env block first: ($left | str join ', ')"
+      exit 1
+    }
+    let token = (if $blog { env-of STOREFRONT_BLOG_TOKEN } else { env-of NEWSLETTER_API_TOKEN })
+    if ($token | is-empty) {
+      let secret = (if $blog { "storefront-blog-token" } else { "newsletter-api-token" })
+      print --stderr $"release-notes: no API token for the ($target) target: store it on the Secrets page as `($secret)`"
+      exit 1
     }
     let now = (date now)
     let utc = ($now | date to-timezone UTC)
@@ -74,8 +118,8 @@ input:
         }
       }
       let data_home = ($env.XDG_DATA_HOME? | default ($nu.home-dir | path join ".local" "share"))
-      let token = (open ($data_home | path join "forgejo-cli" "keys.json") | get hosts | get $host | get token)
-      let site = ($env.NEWSLETTER_URL | url parse | get host)
+      let forge_token = (open ($data_home | path join "forgejo-cli" "keys.json") | get hosts | get $host | get token)
+      let site = ((if $blog { $env.BLOG_URL } else { $env.NEWSLETTER_URL }) | url parse | get host)
       let marker = ($env.CLAUDE_RUN_DATA_DIR | path join "release-notes" $"($site).last-draft")
       let week_ago = ($now - 7day)
       let since = (if ($marker | path exists) {
@@ -83,14 +127,14 @@ input:
         if $last < $week_ago { $last } else { $week_ago }
       } else { $week_ago })
       let releases = ($repos | each {|source|
-        http get --headers {Authorization: $"token ($token)"} $"https://($host)/api/v1/repos/($source.repo)/releases?limit=50"
+        http get --headers {Authorization: $"token ($forge_token)"} $"https://($host)/api/v1/repos/($source.repo)/releases?limit=50"
         | where {|r| (not $r.draft) and (not $r.prerelease) and (($r.published_at | into datetime) > $since) }
         | each {|r| {product: $source.product, repo: $source.repo, tag: $r.tag_name, name: $r.name, published_at: $r.published_at, body: $r.body} }
       } | flatten)
       if ($releases | is-empty) {
         [] | to json
       } else {
-        [{week: ($now | format date "%G-W%V"), gathered_at: ($now | format date "%+"), releases: $releases}] | to json
+        [{week: ($now | format date "%G-W%V"), target: $target, gathered_at: ($now | format date "%+"), releases: $releases}] | to json
       }
     }
 dedup_key: week
@@ -100,17 +144,36 @@ pre:
     if ($path | path exists) { rm $path }
     $job.releases | to json | save $path
 prompt: |
-  $"You draft the product-updates newsletter of ($env.SENDER_NAME) for week ($job.week).
+  let blog = ($job.target? == "storefront-blog")
+  let what = (if $blog { "the weekly release notes post on the blog" } else { "the product-updates newsletter" })
+  let file = (if $blog { "post.json" } else { "edition.json" })
+  let shape = (if $blog {
+    '{"title": string, "summary": string, "body_md": string}'
+  } else {
+    '{"subject": string, "preview_text": string, "body_md": string}'
+  })
+  let fields = (if $blog {
+    '- `title` names the single most useful change, under 70 characters. Never a generic "Release notes" or "This week",
+    and never a list of topics.
+  - `summary` adds to the title in one sentence, under 200 characters, and does not repeat it. It is the text of the
+    newsletter email and the landing page that link to the post.
+  - `body_md` is Markdown with no H1 heading, since the blog shows the title, and no filler introduction.'
+  } else {
+    '- `subject` names the single most useful change, under 70 characters. Never a generic "This week" or a list of topics.
+  - `preview_text` adds to the subject in one sentence, under 200 characters, and does not repeat it.
+  - `body_md` is Markdown with no filler introduction.'
+  })
+  $"You draft ($what) of ($env.SENDER_NAME) for week ($job.week).
 
-  Read `releases.json` in the current directory: the releases published since the last newsletter, each with its
+  Read `releases.json` in the current directory: the releases published since the last release notes, each with its
   `product`. Each release body is a changelog of pull requests.
   ($env.PRODUCT_NOTES)
 
   Several repos with the same `product` are one app to customers: write one section for them, describe a change once
   however many repos it touched, and drop server changes with no visible effect.
 
-  Write `edition.json` in the current directory, and no other file, with this shape:
-  {\"subject\": string, \"preview_text\": string, \"body_md\": string}
+  Write `($file)` in the current directory, and no other file, with this shape:
+  ($shape)
 
   Who reads this: customers who are already subscribed. Keep only changes they would notice and care about, and say in
   plain words what is better for them.
@@ -126,11 +189,10 @@ prompt: |
 
   Writing:
   - No ticket ids, pull request numbers, commit hashes, or links to ($env.FORGE_HOST).
-  - `subject` names the single most useful change, under 70 characters. Never a generic \"This week\" or a list of topics.
-  - `preview_text` adds to the subject in one sentence, under 200 characters, and does not repeat it.
-  - `body_md` is Markdown with no filler introduction. Bullets with a bold lead; a heading per product that has
-    something to say, the product with the biggest news first, and at most the three or four changes that matter most
-    per product. Under 300 words. One or two items is a fine newsletter: do not pad.
+  ($fields)
+    Bullets with a bold lead; a `##` heading per product that has something to say, the product with the biggest news
+    first, and at most the three or four changes that matter most per product. Under 300 words. One or two items is
+    fine: do not pad.
 
   If nothing in these releases qualifies, write instead:
   {\"skip\": true, \"reason\": string}"
@@ -140,33 +202,102 @@ claude:
   effort: medium
 post:
   - |
+    def env-of [name: string] { $env | get --optional $name | default "" | str trim }
+    def fail [msg: string] {
+      print --stderr $"no draft: ($msg)"
+      exit 1
+    }
+    # Only after a draft, a deliberate skip, or a week the blog already has.
+    def mark-drafted [marker: string, at: string] {
+      if ($marker | path exists) { rm $marker }
+      $at | save $marker
+    }
     if not $claude_result.ok {
-      error make {msg: $"no draft: claude failed: ($claude_result.error? | default $claude_result.summary)"}
+      fail $"claude failed: ($claude_result.error? | default $claude_result.summary)"
     }
-    let path = ($workdir | path join "edition.json")
+    # A job gathered before the target was recorded falls back to the env.
+    let target = ($job.target? | default (env-of RELEASE_NOTES_TARGET))
+    if $target not-in ["storefront-blog" "newsletter"] {
+      fail $"RELEASE_NOTES_TARGET `($target)` is neither `storefront-blog` nor `newsletter`"
+    }
+    let blog = ($target == "storefront-blog")
+    let file = (if $blog { "post.json" } else { "edition.json" })
+    let path = ($workdir | path join $file)
     if not ($path | path exists) {
-      error make {msg: "no draft: claude wrote no edition.json"}
+      fail $"claude wrote no ($file)"
     }
-    let edition = (open $path)
-    let site = ($env.NEWSLETTER_URL | url parse | get host)
+    let draft = (try { open --raw $path | from json } catch { fail $"($file) is not valid JSON" })
+    if not (($draft | describe) starts-with "record") { fail $"($file) is not a JSON object" }
+    let api = ((if $blog { $env.BLOG_URL } else { $env.NEWSLETTER_URL }) | str trim --right --char '/')
+    let site = ($api | url parse | get host)
     let marker_dir = ($env.CLAUDE_RUN_DATA_DIR | path join "release-notes")
     let marker = ($marker_dir | path join $"($site).last-draft")
     mkdir $marker_dir
-    if ($edition.skip? | default false) {
-      print $"no draft: nothing customer-facing: ($edition.reason? | default '')"
-      if ($marker | path exists) { rm $marker }
-      $job.gathered_at | save $marker
-    } else {
-      let body = ({list: $env.NEWSLETTER_LIST, subject: $edition.subject, body_md: $edition.body_md}
-        | merge (if ($edition.preview_text? | default "" | is-empty) { {} } else { {preview_text: $edition.preview_text} }))
-      let url = $"($env.NEWSLETTER_URL | str trim --right --char '/')/api/v1/editions"
-      let answer = (http post --full --allow-errors --content-type application/json
-        --headers {Authorization: $"Bearer ($env.NEWSLETTER_API_TOKEN)"} $url $body)
-      if $answer.status != 201 {
-        error make {msg: $"no draft: the newsletter system answered ($answer.status): ($answer.body | to json --raw)"}
+    if ($draft.skip? | default false) == true {
+      print $"no draft: nothing customer-facing: ($draft.reason? | default '')"
+      mark-drafted $marker $job.gathered_at
+    } else if $blog {
+      let title = ($draft.title? | default "")
+      let body_md = ($draft.body_md? | default "")
+      let summary = ($draft.summary? | default "")
+      for field in [[name value]; [title $title] [summary $summary] [body_md $body_md]] {
+        if ($field.value | describe) != "string" { fail $"($field.name) in post.json is not a string" }
       }
-      if ($marker | path exists) { rm $marker }
-      $job.gathered_at | save $marker
+      if ($title | str trim | is-empty) { fail "post.json has no title" }
+      if ($body_md | str trim | is-empty) { fail "post.json has no body_md" }
+      let headers = {Authorization: $"Bearer ($env.STOREFRONT_BLOG_TOKEN)", Accept: "application/json"}
+      let wanted = (env-of BLOG_CONTENT_TYPE)
+      let wanted = (if ($wanted | is-empty) { "article" } else { $wanted })
+      let types = (try {
+        http get --full --allow-errors --max-time 30sec --headers $headers $"($api)/api/v1/content-types"
+      } catch {|e| fail $"the content type lookup failed: ($e.msg)" })
+      if $types.status != 200 {
+        fail $"the blog answered ($types.status) to the content type lookup: ($types.body | to json --raw)"
+      }
+      let listed = (if (($types.body | describe) =~ '^(list|table)') { $types.body } else { [] })
+      let matches = ($listed | where {|t| (($t | describe) starts-with "record") and ($t.slug? == $wanted) })
+      let type_id = (if ($matches | is-empty) { null } else { $matches | first | get --optional id })
+      if $type_id == null { fail $"the blog has no `($wanted)` content type" }
+      let slug = $"release-notes-($job.week | str downcase)"
+      let body = {
+        content_type_id: $type_id
+        title: ($title | str trim)
+        slug: $slug
+        summary: ($summary | str replace --all --regex '\s+' ' ' | str trim)
+        data: {body: $body_md}
+        newsletter: true
+        provenance: "ai"
+        provenance_note: $"release-notes action, week ($job.week)"
+        # Needs the storefront to take tags by {slug, name} on create; see docs/release-notes.md.
+        tags: [{slug: "announcement", name: "Announcement"}]
+      }
+      let answer = (try {
+        (http post --full --allow-errors --max-time 30sec --content-type application/json --headers $headers
+          $"($api)/api/v1/content" $body)
+      } catch {|e|
+        fail $"the create request failed \(($e.msg)\); a draft may exist if it timed out, check the blog before redrafting"
+      })
+      let said = ($answer.body | to json --raw | str downcase)
+      let duplicate = ($answer.status == 409) or (($answer.status >= 400) and ($said =~ 'duplicate|unique') and ($said | str contains "slug"))
+      if $duplicate {
+        print $"no draft: already drafted for ($job.week): the blog already has the slug ($slug)"
+        mark-drafted $marker $job.gathered_at
+      } else if $answer.status not-in [200 201] {
+        fail $"the blog answered ($answer.status): ($answer.body | to json --raw)"
+      } else {
+        mark-drafted $marker $job.gathered_at
+        let id = ((try { $answer.body.id? } catch { null }) | default "?" | into string)
+        print $"draft post ($id) created: ($api)/manage/posts/($id) \(($body.title)\)"
+      }
+    } else {
+      let body = ({list: $env.NEWSLETTER_LIST, subject: $draft.subject, body_md: $draft.body_md}
+        | merge (if ($draft.preview_text? | default "" | is-empty) { {} } else { {preview_text: $draft.preview_text} }))
+      let answer = (http post --full --allow-errors --content-type application/json
+        --headers {Authorization: $"Bearer ($env.NEWSLETTER_API_TOKEN)"} $"($api)/api/v1/editions" $body)
+      if $answer.status != 201 {
+        fail $"the newsletter system answered ($answer.status): ($answer.body | to json --raw)"
+      }
+      mark-drafted $marker $job.gathered_at
       print $"draft edition ($answer.body.id? | default '?') created on ($body.list): ($body.subject)"
     }
 limits:

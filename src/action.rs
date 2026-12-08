@@ -2135,10 +2135,23 @@ native:
         assert_eq!(action.limits.max_attempts_per_key, Some(1));
         assert_eq!(action.claude.allowed_tools.as_deref(), Some("Read,Write"));
         assert_eq!(action.env["NEWSLETTER_LIST"], "your-list-slug");
+        assert_eq!(action.env["RELEASE_NOTES_TARGET"], "storefront-blog");
+        assert_eq!(action.env["BLOG_URL"], "https://blog.example.com");
+        assert_eq!(action.env["BLOG_CONTENT_TYPE"], "article");
         assert_eq!(
             action.secrets["NEWSLETTER_API_TOKEN"],
             "newsletter-api-token"
         );
+        assert_eq!(
+            action.secrets["STOREFRONT_BLOG_TOKEN"],
+            "storefront-blog-token"
+        );
+        let post = action.post[0].code();
+        assert!(post.contains("/api/v1/content"), "{post}");
+        assert!(post.contains("/api/v1/editions"), "{post}");
+        for call in ["/send", "/schedule", "/publish"] {
+            assert!(!post.contains(call), "post must never call {call}");
+        }
         let schedule = action.schedule.as_ref().expect("scheduled");
         assert_eq!(schedule.kind, ScheduleKind::Cron);
         crate::scheduler::parse_schedule(schedule).expect("cron spec parses");
@@ -2443,7 +2456,7 @@ native:
                     .find(|(r, _, _)| *r == route)
                     .map(|(_, s, b)| (*s, b.clone()))
                     .unwrap_or((404, "not found".to_string()));
-                let kind = if out.starts_with('{') {
+                let kind = if out.starts_with('{') || out.starts_with('[') {
                     "application/json"
                 } else {
                     "text/plain"
@@ -2651,6 +2664,384 @@ native:
         assert!(run.ok, "{}", run.stderr);
         assert_eq!(run.seen, "p1\n");
         assert!(requests.lock().unwrap().is_empty(), "a skip posts nothing");
+    }
+
+    const RELEASE_NOTES: &str = include_str!("../actions/examples/release-notes.yml");
+
+    /// The env every release-notes snippet expects, with the placeholders replaced.
+    fn release_notes_env(
+        target: &str,
+        blog_url: &str,
+        newsletter_url: &str,
+    ) -> Vec<(&'static str, String)> {
+        vec![
+            ("RELEASE_NOTES_TARGET", target.to_string()),
+            ("FORGE_HOST", "forge.test".to_string()),
+            ("RELEASE_SOURCES", "a/b = App".to_string()),
+            ("PRODUCT_NOTES", "App: an app.".to_string()),
+            ("SENDER_NAME", "Test Co".to_string()),
+            ("BLOG_URL", blog_url.to_string()),
+            ("BLOG_CONTENT_TYPE", "article".to_string()),
+            ("NEWSLETTER_URL", newsletter_url.to_string()),
+            ("NEWSLETTER_LIST", "news".to_string()),
+            ("DRAFT_ANY_DAY", "false".to_string()),
+            ("STOREFRONT_BLOG_TOKEN", "blog-secret-value".to_string()),
+            ("NEWSLETTER_API_TOKEN", "news-secret-value".to_string()),
+        ]
+    }
+
+    /// An unknown target, a placeholder the chosen target needs, or that target's missing
+    /// token stops the input before any state exists; the other target's settings are not
+    /// checked. Runs the real `input.command` through `nu`.
+    #[test]
+    fn release_notes_input_checks_only_what_the_target_needs() {
+        if !nu_available() {
+            return;
+        }
+        let action = validate_str(RELEASE_NOTES, "t").unwrap().action;
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("input.nu");
+        std::fs::write(&script, action.input.as_ref().unwrap().command.code()).unwrap();
+        let data = dir.path().join("data");
+        // (env overrides, stderr must say, stderr must not say)
+        type Case<'a> = (&'a [(&'a str, &'a str)], &'a str, &'a str);
+        let cases: &[Case] = &[
+            (
+                &[("RELEASE_NOTES_TARGET", "mirzam")],
+                "RELEASE_NOTES_TARGET is `mirzam`",
+                "placeholders",
+            ),
+            (
+                &[("FORGE_HOST", "forge.example.com")],
+                "FORGE_HOST",
+                "BLOG_URL",
+            ),
+            (
+                &[
+                    ("BLOG_URL", "https://blog.example.com"),
+                    ("NEWSLETTER_URL", "https://news.example.com"),
+                    ("NEWSLETTER_LIST", "your-list-slug"),
+                ],
+                "BLOG_URL",
+                "NEWSLETTER",
+            ),
+            (
+                &[
+                    ("RELEASE_NOTES_TARGET", "newsletter"),
+                    ("NEWSLETTER_URL", "https://news.example.com"),
+                    ("BLOG_URL", "https://blog.example.com"),
+                ],
+                "NEWSLETTER_URL",
+                "BLOG_URL",
+            ),
+            (
+                &[
+                    ("RELEASE_NOTES_TARGET", "newsletter"),
+                    ("NEWSLETTER_LIST", "your-list-slug"),
+                ],
+                "NEWSLETTER_LIST",
+                "BLOG_URL",
+            ),
+            (
+                &[("STOREFRONT_BLOG_TOKEN", ""), ("NEWSLETTER_API_TOKEN", "")],
+                "storefront-blog-token",
+                "newsletter-api-token",
+            ),
+            (
+                &[
+                    ("RELEASE_NOTES_TARGET", "newsletter"),
+                    ("NEWSLETTER_API_TOKEN", ""),
+                    ("STOREFRONT_BLOG_TOKEN", ""),
+                ],
+                "newsletter-api-token",
+                "storefront-blog-token",
+            ),
+        ];
+        for (overrides, said, unsaid) in cases {
+            let out = std::process::Command::new("nu")
+                .arg(&script)
+                .envs(release_notes_env(
+                    "storefront-blog",
+                    "https://blog.test",
+                    "https://news.test",
+                ))
+                .envs(
+                    overrides
+                        .iter()
+                        .map(|(k, v)| (k.to_string(), v.to_string())),
+                )
+                .env("CLAUDE_RUN_DATA_DIR", &data)
+                .output()
+                .unwrap();
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            assert!(!out.status.success(), "{overrides:?} must stop the run");
+            assert!(stderr.contains(said), "{overrides:?}: {stderr}");
+            assert!(!stderr.contains(unsaid), "{overrides:?}: {stderr}");
+        }
+        assert!(!data.exists(), "no marker before the settings are yours");
+    }
+
+    /// What one run of the release-notes post step left behind.
+    struct ReleasePost {
+        ok: bool,
+        stdout: String,
+        stderr: String,
+        marker: String,
+    }
+
+    const OLD_MARKER: &str = "2026-11-30T09:00:00+00:00";
+    const GATHERED_AT: &str = "2026-12-07T09:00:00+00:00";
+
+    /// Runs the real post step through `nu` with the runner's binding prelude, for week
+    /// 2026-W50 and Claude's output `file` (name, content). The target's marker starts at
+    /// `OLD_MARKER`; both URLs point at `api`.
+    fn run_release_post(target: &str, api: &str, file: Option<(&str, &str)>) -> ReleasePost {
+        let action = validate_str(RELEASE_NOTES, "t").unwrap().action;
+        let dir = tempfile::tempdir().unwrap();
+        let workdir = dir.path().join("work");
+        std::fs::create_dir_all(&workdir).unwrap();
+        if let Some((name, content)) = file {
+            std::fs::write(workdir.join(name), content).unwrap();
+        }
+        let bindings = [
+            (
+                "job",
+                serde_json::json!({"week": "2026-W50", "target": target, "gathered_at": GATHERED_AT, "releases": []}),
+            ),
+            ("workdir", serde_json::json!(workdir.display().to_string())),
+            (
+                "claude_result",
+                serde_json::json!({"ok": true, "summary": "done", "error": "", "cost": 0.0}),
+            ),
+        ];
+        let mut script = String::new();
+        for (name, value) in &bindings {
+            let path = dir.path().join(format!("binding-{name}.json"));
+            std::fs::write(&path, value.to_string()).unwrap();
+            script.push_str(&format!(
+                "let {name} = (open --raw '{}' | from json)\n",
+                path.display()
+            ));
+        }
+        script.push_str(action.post[0].code());
+        let script_path = dir.path().join("post.nu");
+        std::fs::write(&script_path, script).unwrap();
+        let data = dir.path().join("data");
+        let marker = data.join("release-notes").join("127.0.0.1.last-draft");
+        std::fs::create_dir_all(marker.parent().unwrap()).unwrap();
+        std::fs::write(&marker, OLD_MARKER).unwrap();
+        let out = std::process::Command::new("nu")
+            .arg(&script_path)
+            .envs(release_notes_env(target, api, api))
+            .env("CLAUDE_RUN_DATA_DIR", &data)
+            .output()
+            .unwrap();
+        ReleasePost {
+            ok: out.status.success(),
+            stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
+            stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
+            marker: std::fs::read_to_string(&marker).unwrap_or_default(),
+        }
+    }
+
+    const GOOD_POST: &str = r###"{"title": "Search finds results as you type", "summary": "Results now  appear while you type.", "body_md": "## App\n\n- **Faster search**: results appear as you type."}"###;
+    const ARTICLE_TYPES: &str =
+        r#"[{"id": "ct-page", "slug": "page"}, {"id": "ct-article", "slug": "article"}]"#;
+
+    /// The blog target looks up the `article` type, then creates one AI-drafted post with
+    /// exactly the fields the storefront accepts and no `status`, prints its admin URL and
+    /// moves the marker. The token is never printed.
+    #[test]
+    fn release_notes_blog_post_drafts_an_ai_announcement() {
+        if !nu_available() {
+            return;
+        }
+        let (api, requests) = serve_api(&[
+            ("GET /api/v1/content-types", 200, ARTICLE_TYPES),
+            (
+                "POST /api/v1/content",
+                200,
+                r#"{"id": "post-9", "title": "x"}"#,
+            ),
+        ]);
+        let run = run_release_post("storefront-blog", &api, Some(("post.json", GOOD_POST)));
+        assert!(run.ok, "{}", run.stderr);
+        let said = format!(
+            "draft post post-9 created: {api}/manage/posts/post-9 (Search finds results as you type)"
+        );
+        assert!(run.stdout.contains(&said), "{}", run.stdout);
+        assert_eq!(run.marker, GATHERED_AT);
+        for out in [&run.stdout, &run.stderr] {
+            assert!(!out.contains("blog-secret-value"), "token printed: {out}");
+        }
+        let requests = requests.lock().unwrap();
+        let routes: Vec<&str> = requests.iter().map(|(r, _)| r.as_str()).collect();
+        assert_eq!(
+            routes,
+            ["GET /api/v1/content-types", "POST /api/v1/content"]
+        );
+        let sent: serde_json::Value = serde_json::from_str(&requests[1].1).unwrap();
+        let mut keys: Vec<&str> = sent
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        keys.sort_unstable();
+        assert_eq!(
+            keys,
+            [
+                "content_type_id",
+                "data",
+                "newsletter",
+                "provenance",
+                "provenance_note",
+                "slug",
+                "summary",
+                "tags",
+                "title",
+            ],
+            "no `status`: an AI post waits as a draft for review"
+        );
+        assert_eq!(sent["content_type_id"], "ct-article");
+        assert_eq!(sent["title"], "Search finds results as you type");
+        assert_eq!(sent["slug"], "release-notes-2026-w50");
+        assert_eq!(sent["summary"], "Results now appear while you type.");
+        assert_eq!(
+            sent["data"],
+            serde_json::json!({"body": "## App\n\n- **Faster search**: results appear as you type."})
+        );
+        assert_eq!(sent["newsletter"], true);
+        assert_eq!(sent["provenance"], "ai");
+        assert_eq!(
+            sent["provenance_note"],
+            "release-notes action, week 2026-W50"
+        );
+        assert_eq!(
+            sent["tags"],
+            serde_json::json!([{"slug": "announcement", "name": "Announcement"}])
+        );
+    }
+
+    /// A blog without the `article` content type creates nothing and keeps the marker.
+    #[test]
+    fn release_notes_blog_post_needs_the_article_type() {
+        if !nu_available() {
+            return;
+        }
+        let (api, requests) = serve_api(&[
+            (
+                "GET /api/v1/content-types",
+                200,
+                r#"[{"id": "ct-page", "slug": "page"}]"#,
+            ),
+            ("POST /api/v1/content", 200, r#"{"id": "post-9"}"#),
+        ]);
+        let run = run_release_post("storefront-blog", &api, Some(("post.json", GOOD_POST)));
+        assert!(!run.ok);
+        assert!(
+            run.stderr
+                .contains("no draft: the blog has no `article` content type"),
+            "{}",
+            run.stderr
+        );
+        assert_eq!(run.marker, OLD_MARKER);
+        let requests = requests.lock().unwrap();
+        let routes: Vec<&str> = requests.iter().map(|(r, _)| r.as_str()).collect();
+        assert_eq!(routes, ["GET /api/v1/content-types"]);
+    }
+
+    /// A slug the blog already has (409, or an error naming a duplicate slug) means the
+    /// week is drafted: no error, and the marker moves.
+    #[test]
+    fn release_notes_blog_post_treats_a_duplicate_slug_as_drafted() {
+        if !nu_available() {
+            return;
+        }
+        for (status, body) in [
+            (409, r#"{"error": "conflict"}"#),
+            (
+                500,
+                r#"{"error": "duplicate key value violates unique constraint \"content_site_id_content_type_id_slug_key\""}"#,
+            ),
+        ] {
+            let (api, _) = serve_api(&[
+                ("GET /api/v1/content-types", 200, ARTICLE_TYPES),
+                ("POST /api/v1/content", status, body),
+            ]);
+            let run = run_release_post("storefront-blog", &api, Some(("post.json", GOOD_POST)));
+            assert!(run.ok, "{status}: {}", run.stderr);
+            assert!(
+                run.stdout.contains("already drafted for 2026-W50"),
+                "{status}: {}",
+                run.stdout
+            );
+            assert_eq!(run.marker, GATHERED_AT, "{status}");
+        }
+    }
+
+    /// Any other refusal, such as the review gate's 422, fails the run and keeps the marker,
+    /// so the week's releases carry over.
+    #[test]
+    fn release_notes_blog_post_refusal_keeps_the_marker() {
+        if !nu_available() {
+            return;
+        }
+        let (api, _) = serve_api(&[
+            ("GET /api/v1/content-types", 200, ARTICLE_TYPES),
+            (
+                "POST /api/v1/content",
+                422,
+                r#"{"error": "review_required", "message": "AI-drafted content needs review"}"#,
+            ),
+        ]);
+        let run = run_release_post("storefront-blog", &api, Some(("post.json", GOOD_POST)));
+        assert!(!run.ok);
+        assert!(run.stderr.contains("answered 422"), "{}", run.stderr);
+        assert_eq!(run.marker, OLD_MARKER);
+    }
+
+    /// A deliberate skip calls nothing and moves the marker.
+    #[test]
+    fn release_notes_blog_skip_posts_nothing() {
+        if !nu_available() {
+            return;
+        }
+        let (api, requests) = serve_api(&[]);
+        let run = run_release_post(
+            "storefront-blog",
+            &api,
+            Some(("post.json", r#"{"skip": true, "reason": "internal only"}"#)),
+        );
+        assert!(run.ok, "{}", run.stderr);
+        assert!(requests.lock().unwrap().is_empty());
+        assert_eq!(run.marker, GATHERED_AT);
+    }
+
+    /// The `newsletter` target, the rollback, still drafts an edition and touches no blog.
+    #[test]
+    fn release_notes_newsletter_target_still_drafts_an_edition() {
+        if !nu_available() {
+            return;
+        }
+        let (api, requests) = serve_api(&[("POST /api/v1/editions", 201, r#"{"id": 5}"#)]);
+        let edition = r#"{"subject": "Search is faster", "preview_text": "Results as you type.", "body_md": "- **Search**: faster."}"#;
+        let run = run_release_post("newsletter", &api, Some(("edition.json", edition)));
+        assert!(run.ok, "{}", run.stderr);
+        assert!(
+            run.stdout
+                .contains("draft edition 5 created on news: Search is faster"),
+            "{}",
+            run.stdout
+        );
+        assert_eq!(run.marker, GATHERED_AT);
+        let requests = requests.lock().unwrap();
+        let routes: Vec<&str> = requests.iter().map(|(r, _)| r.as_str()).collect();
+        assert_eq!(routes, ["POST /api/v1/editions"]);
+        let sent: serde_json::Value = serde_json::from_str(&requests[0].1).unwrap();
+        assert_eq!(sent["list"], "news");
+        assert_eq!(sent["subject"], "Search is faster");
+        assert_eq!(sent["preview_text"], "Results as you type.");
     }
 
     /// Query partition: the reporting action and the worker action
