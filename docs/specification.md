@@ -963,7 +963,8 @@ PR comment "/claude ..." -> webhook -> authorize -> claude session -> push withi
 
 - **SPEC-3.13.2**: The start comment names: the action, the attempt number and its stage (`SPEC-3.14.1` through `SPEC-3.14.9`), the run link, the session
   timeout, and an expected duration. The expected duration is the median of the last 20 completed attempts of the same
-  action and stage; with fewer than 3 such attempts it says "no history" instead of a number.
+  action and stage that finished within the last 7 days; with fewer than 3 such attempts it says "no history" instead
+  of a number.
 
 - **SPEC-3.13.3**: A comment-command start comment mentions the commenter by login and names the trigger (`/claude`) and the instruction
   length, so the person who typed it sees that it was picked up. Rejections (a missing permission, an over-long body, a
