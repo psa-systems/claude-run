@@ -45,7 +45,7 @@ use std::sync::{Arc, Mutex};
 
 use chrono::{DateTime, Utc};
 
-use crate::service_auth::ApiKeyHandle;
+use crate::service_auth::{inspect_credentials, log_credentials_file_state, ApiKeyHandle};
 
 /// Why the daemon is not ready, phrased for a log line and a page banner.
 pub const NOT_READY_REASON: &str =
@@ -374,6 +374,13 @@ impl ReadinessGate {
                 credential = credential.as_str(),
                 "Claude login required; scheduling is disabled until a fresh sign-in at Settings -> Auth"
             );
+        }
+        // SPEC-7.4.2: every trip (first and repeat alike) records the credentials file state, so
+        // an operator can see what was observed without reproducing the failure. The `always()`
+        // gate (empty `agent_config_dir`) has nothing to inspect.
+        if !self.agent_config_dir.as_os_str().is_empty() {
+            let state = inspect_credentials(&self.agent_config_dir);
+            log_credentials_file_state(&self.agent_config_dir, &state);
         }
     }
 

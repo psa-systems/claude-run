@@ -6734,6 +6734,20 @@ async fn auth_login_code(
             )
             .await
         }
+        // SPEC-7.5.5: the child exited 0 but no usable credential landed on disk. The
+        // login-required gate stays tripped: no `clear_login_required_for` call here.
+        Ok(crate::claude_login::CodeOutcome::Failed(msg)) => {
+            render_settings_full(
+                &s,
+                StatusCode::UNPROCESSABLE_ENTITY,
+                None,
+                None,
+                None,
+                Some(format!("sign-in did not leave a usable credential: {msg}")),
+                None,
+            )
+            .await
+        }
         Err(e) => {
             render_settings_full(
                 &s,

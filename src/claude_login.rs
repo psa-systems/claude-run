@@ -29,7 +29,10 @@ use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use chrono::Utc;
+
 use crate::error::{Error, Result};
+use crate::service_auth::CredentialsFileState;
 
 /// How long to wait for the child to print its authorize URL before giving up.
 const URL_TIMEOUT: Duration = Duration::from_secs(30);
@@ -96,6 +99,9 @@ struct Pending {
     stdin: ChildStdin,
     url: String,
     started: Instant,
+    /// SPEC-7.5.5: where the child was told to write `.credentials.json`, so a verified exit can
+    /// read it back.
+    config_dir: PathBuf,
     /// Everything the child has written to stdout and stderr, appended by the
     /// reader threads. The tail is what the operator is shown when a code is
     /// refused, so the CLI's own wording reaches the page instead of a generic
@@ -120,11 +126,48 @@ impl Pending {
 /// Outcome of submitting a code.
 #[derive(Debug, PartialEq, Eq)]
 pub enum CodeOutcome {
-    /// The child exited 0. The credential now lives in its config dir.
+    /// The child exited 0 AND `.credentials.json` was read back with a `claudeAiOauth.expiresAt`
+    /// in the future and no newer tmp sibling (SPEC-7.5.5).
     LoggedIn,
     /// The child rejected the code and is still waiting: the operator can paste
     /// another one into the same session. Carries the CLI's own message.
     Retry(String),
+    /// The child exited 0 but what landed on disk is not a usable login: missing, unparsable,
+    /// a zero or past `expiresAt`, or a newer tmp sibling shadowing it. Carries what was
+    /// observed, for the card. The login-required gate is not cleared on this outcome.
+    Failed(String),
+}
+
+/// SPEC-7.5.5: a child exiting `0` is `LoggedIn` only once the credentials file itself confirms
+/// it: it exists, parses, carries a `claudeAiOauth.expiresAt` in the future, and no
+/// `.credentials.json.tmp.*` sibling newer than it remains. Returns the verified expiry on
+/// success, or a message describing what was observed on failure.
+fn verify_login(state: &CredentialsFileState) -> std::result::Result<chrono::DateTime<Utc>, String> {
+    if let Some(err) = &state.error {
+        return Err(format!(".credentials.json could not be read: {err}"));
+    }
+    if !state.exists {
+        return Err(".credentials.json is missing".to_string());
+    }
+    if !state.tmp_siblings.is_empty() {
+        let names: Vec<String> = state
+            .tmp_siblings
+            .iter()
+            .map(|s| s.path.display().to_string())
+            .collect();
+        return Err(format!(
+            "a newer .credentials.json.tmp.* sibling is present: {}",
+            names.join(", ")
+        ));
+    }
+    if state.expires_at_is_zero {
+        return Err("claudeAiOauth.expiresAt is zero".to_string());
+    }
+    match state.expires_at {
+        None => Err("claudeAiOauth.expiresAt is missing".to_string()),
+        Some(t) if t <= Utc::now() => Err(format!("claudeAiOauth.expiresAt {t} is in the past")),
+        Some(t) => Ok(t),
+    }
 }
 
 /// Daemon-wide holder for the one login that may be in flight.
@@ -251,6 +294,7 @@ impl LoginBroker {
             stdin,
             url: url.clone(),
             started: Instant::now(),
+            config_dir: config_dir.clone(),
             output,
             errors,
         });
@@ -298,10 +342,11 @@ impl LoginBroker {
             match pending.child.try_wait() {
                 Ok(Some(status)) => {
                     let seen = pending.output.lock().map(|o| o.clone()).unwrap_or_default();
+                    let config_dir = pending.config_dir.clone();
                     let _ = pending.child.wait();
                     *slot = None;
                     return if status.success() {
-                        Ok(CodeOutcome::LoggedIn)
+                        Ok(finish_logged_in_or_failed(&config_dir))
                     } else {
                         Err(Error::Secret(format!(
                             "`claude auth login` exited {}: {}",
@@ -329,10 +374,11 @@ impl LoginBroker {
                 // Re-check before believing the text.
                 if let Ok(Some(status)) = pending.child.try_wait() {
                     let seen = pending.output.lock().map(|o| o.clone()).unwrap_or_default();
+                    let config_dir = pending.config_dir.clone();
                     let _ = pending.child.wait();
                     *slot = None;
                     return if status.success() {
-                        Ok(CodeOutcome::LoggedIn)
+                        Ok(finish_logged_in_or_failed(&config_dir))
                     } else {
                         Err(Error::Secret(format!(
                             "`claude auth login` exited {}: {}",
@@ -396,6 +442,34 @@ impl LoginBroker {
     }
 }
 
+/// SPEC-7.5.5: after the child exits `0`, read `.credentials.json` back and decide whether the
+/// sign-in actually landed. Logs one `info` with the expiry on success, or one `error` naming
+/// the path, the observed values and every tmp sibling on failure. Never logs a token or any
+/// credential field other than the two expiry times.
+fn finish_logged_in_or_failed(config_dir: &std::path::Path) -> CodeOutcome {
+    let state = crate::service_auth::inspect_credentials(config_dir);
+    match verify_login(&state) {
+        Ok(expires_at) => {
+            tracing::info!(expires_at = %expires_at, "Claude sign-in verified");
+            CodeOutcome::LoggedIn
+        }
+        Err(observed) => {
+            tracing::error!(
+                path = %config_dir.join(".credentials.json").display(),
+                exists = state.exists,
+                modified = ?state.modified,
+                expires_at = ?state.expires_at,
+                refresh_token_expires_at = ?state.refresh_token_expires_at,
+                expires_at_is_zero = state.expires_at_is_zero,
+                tmp_siblings = ?state.tmp_siblings,
+                observed = %observed,
+                "Claude sign-in exited 0 but left no usable credential"
+            );
+            CodeOutcome::Failed(observed)
+        }
+    }
+}
+
 fn append(buf: &Arc<Mutex<String>>, line: &str) {
     if let Ok(mut b) = buf.lock() {
         b.push_str(line);
@@ -427,6 +501,17 @@ fn extract_url(line: &str) -> Option<String> {
 mod tests {
     use super::*;
     use crate::testutil::write_stub;
+
+    /// SPEC-7.5.5: a `claudeAiOauth.expiresAt` one year in the future, the shape a successful
+    /// `claude auth login` leaves behind, so `finish_logged_in_or_failed` reads it as verified.
+    fn write_valid_credentials(dir: &std::path::Path) {
+        let future_ms = (Utc::now() + chrono::Duration::days(365)).timestamp_millis();
+        std::fs::write(
+            dir.join(".credentials.json"),
+            format!(r#"{{"claudeAiOauth":{{"expiresAt":{future_ms}}}}}"#),
+        )
+        .unwrap();
+    }
 
     #[test]
     fn the_authorize_url_is_recognized_in_the_cli_wording() {
@@ -494,13 +579,141 @@ mod tests {
         broker.cancel();
         assert!(broker.view().is_none(), "cancel terminates the session");
 
-        // The happy path clears the session.
+        // The happy path clears the session, once the credentials file itself confirms the
+        // sign-in (SPEC-7.5.5).
+        write_valid_credentials(tmp.path());
         broker.start(stub.to_str().unwrap(), &dir).unwrap();
         assert_eq!(
             broker.submit_code("good-code").unwrap(),
             CodeOutcome::LoggedIn
         );
         assert!(broker.view().is_none(), "a completed login holds nothing");
+    }
+
+    /// SPEC-7.5.5: the child exiting `0` is not enough on its own. A missing credentials file
+    /// (nothing written it, here: the stub never touches `.credentials.json`) ends the session
+    /// as `Failed`, not `LoggedIn`, and the message names what was observed.
+    #[test]
+    fn an_exit_0_with_no_credentials_file_is_failed_not_logged_in() {
+        let tmp = tempfile::tempdir().unwrap();
+        let stub = tmp.path().join("claude-stub");
+        write_stub(
+            &stub,
+            "#!/bin/sh\n\
+             echo \"If the browser didn't open, visit: https://claude.com/cai/oauth/authorize?code=true&state=s\"\n\
+             read code\n\
+             exit 0\n",
+        );
+
+        let broker = LoginBroker::new();
+        let dir = tmp.path().to_path_buf();
+        broker.start(stub.to_str().unwrap(), &dir).unwrap();
+        match broker.submit_code("good-code").unwrap() {
+            CodeOutcome::Failed(msg) => assert!(msg.contains("missing"), "{msg}"),
+            other => panic!("expected Failed, got {other:?}"),
+        }
+        assert!(broker.view().is_none(), "the session still ends either way");
+    }
+
+    /// SPEC-7.5.5: a zero `expiresAt` (the symptom this issue was filed for) is also `Failed`.
+    #[test]
+    fn an_exit_0_with_a_zero_expiry_is_failed() {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::write(
+            tmp.path().join(".credentials.json"),
+            r#"{"claudeAiOauth":{"expiresAt":0}}"#,
+        )
+        .unwrap();
+        let stub = tmp.path().join("claude-stub");
+        write_stub(
+            &stub,
+            "#!/bin/sh\n\
+             echo \"If the browser didn't open, visit: https://claude.com/cai/oauth/authorize?code=true&state=s\"\n\
+             read code\n\
+             exit 0\n",
+        );
+
+        let broker = LoginBroker::new();
+        let dir = tmp.path().to_path_buf();
+        broker.start(stub.to_str().unwrap(), &dir).unwrap();
+        match broker.submit_code("good-code").unwrap() {
+            CodeOutcome::Failed(msg) => assert!(msg.contains("zero"), "{msg}"),
+            other => panic!("expected Failed, got {other:?}"),
+        }
+    }
+
+    /// SPEC-7.5.5: a `.credentials.json.tmp.*` sibling newer than the live file also fails the
+    /// sign-in, naming the sibling.
+    #[test]
+    fn an_exit_0_with_a_newer_tmp_sibling_is_failed() {
+        let tmp = tempfile::tempdir().unwrap();
+        write_valid_credentials(tmp.path());
+        // Guarantee the sibling's mtime is strictly newer than the live file's.
+        std::thread::sleep(Duration::from_millis(20));
+        let sibling = tmp.path().join(".credentials.json.tmp.abc123");
+        std::fs::write(&sibling, "{}").unwrap();
+
+        let stub = tmp.path().join("claude-stub");
+        write_stub(
+            &stub,
+            "#!/bin/sh\n\
+             echo \"If the browser didn't open, visit: https://claude.com/cai/oauth/authorize?code=true&state=s\"\n\
+             read code\n\
+             exit 0\n",
+        );
+
+        let broker = LoginBroker::new();
+        let dir = tmp.path().to_path_buf();
+        broker.start(stub.to_str().unwrap(), &dir).unwrap();
+        match broker.submit_code("good-code").unwrap() {
+            CodeOutcome::Failed(msg) => assert!(msg.contains("tmp."), "{msg}"),
+            other => panic!("expected Failed, got {other:?}"),
+        }
+    }
+
+    /// SPEC-7.5.5: a verification failure never repairs the credentials file or removes a
+    /// stray tmp sibling. `verify_login` only reads; this asserts it, bit for bit, on every
+    /// file the fixture above can fail against.
+    #[test]
+    fn verification_never_touches_the_credentials_file_or_its_siblings() {
+        let tmp = tempfile::tempdir().unwrap();
+        let live = tmp.path().join(".credentials.json");
+        std::fs::write(&live, r#"{"claudeAiOauth":{"expiresAt":0}}"#).unwrap();
+        let sibling = tmp.path().join(".credentials.json.tmp.abc123");
+        std::fs::write(&sibling, "leave me alone").unwrap();
+        let live_before = std::fs::read(&live).unwrap();
+        let sibling_before = std::fs::read(&sibling).unwrap();
+
+        let stub = tmp.path().join("claude-stub");
+        write_stub(
+            &stub,
+            "#!/bin/sh\n\
+             echo \"If the browser didn't open, visit: https://claude.com/cai/oauth/authorize?code=true&state=s\"\n\
+             read code\n\
+             exit 0\n",
+        );
+        let broker = LoginBroker::new();
+        let dir = tmp.path().to_path_buf();
+        broker.start(stub.to_str().unwrap(), &dir).unwrap();
+        match broker.submit_code("good-code").unwrap() {
+            CodeOutcome::Failed(_) => {}
+            other => panic!("expected Failed, got {other:?}"),
+        }
+
+        assert_eq!(
+            std::fs::read(&live).unwrap(),
+            live_before,
+            "a failed verification must never rewrite .credentials.json"
+        );
+        assert_eq!(
+            std::fs::read(&sibling).unwrap(),
+            sibling_before,
+            "a failed verification must never touch a tmp sibling"
+        );
+        assert!(
+            live.exists() && sibling.exists(),
+            "no file may be renamed away or deleted"
+        );
     }
 
     /// SPEC-7.5.4: unset is `45s`, and `1` and `900` are the accepted bounds.
@@ -589,6 +802,7 @@ mod tests {
              sleep 30\n",
         );
 
+        write_valid_credentials(tmp.path());
         let broker = LoginBroker::new();
         let dir = tmp.path().to_path_buf();
         broker.start(stub.to_str().unwrap(), &dir).unwrap();
