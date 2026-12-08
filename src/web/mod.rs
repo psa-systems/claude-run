@@ -6249,10 +6249,9 @@ async fn save_auth_config(
     Ok(())
 }
 
-/// SPEC-4.3.26 through SPEC-4.3.30: "Saving the Claude auth card requires a non-empty API key;
-/// a successful save also clears any login-required gate with no restart,
-/// alongside a brokered sign-in and the status probe." The
-/// `/settings/auth/claude` handler.
+/// SPEC-4.3.26 through SPEC-4.3.30, SPEC-4.3.63: saving the Claude auth card requires a non-empty
+/// API key that passes a live check; a successful save also clears a login-required trip that
+/// blames the key (SPEC-3.7.5) with no restart. The `/settings/auth/claude` handler.
 async fn auth_save_claude(
     State(s): State<WebState>,
     Form(form): Form<AuthClaudeForm>,
