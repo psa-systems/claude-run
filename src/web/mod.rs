@@ -6279,10 +6279,9 @@ async fn auth_save_claude(
         return render_settings_with(&s, StatusCode::UNPROCESSABLE_ENTITY, None, None, Some(e))
             .await;
     }
-    // An API key save is one of the ways login-required clears with no
-    // restart, alongside a brokered sign-in and the status probe.
+    // SPEC-3.7.5: a key save clears only a trip that blames the key.
     if let Some(gate) = &s.api.readiness {
-        gate.clear_login_required();
+        gate.clear_login_required_for(crate::readiness::CredentialSource::ApiKey);
     }
     Ok(Redirect::to("/settings?saved=Claude+auth").into_response())
 }
@@ -6614,7 +6613,7 @@ async fn auth_login_code(
             // drop right away and the next scheduler tick dispatches
             // normally.
             if let Some(gate) = &s.api.readiness {
-                gate.clear_login_required();
+                gate.clear_login_required_for(crate::readiness::CredentialSource::Login);
             }
             Ok(Redirect::to("/settings?saved=Claude+sign-in").into_response())
         }
@@ -13210,7 +13209,11 @@ mod tests {
                 tempfile::tempdir().unwrap().path().to_path_buf(),
                 None,
             );
-            gate.trip_login_required("OAuth session expired", "invocation");
+            gate.trip_login_required(
+                "OAuth session expired",
+                "invocation",
+                crate::readiness::CredentialSource::Login,
+            );
             let s = web_state_with_readiness(tmp.path(), gate).await;
 
             let page = settings_page(
@@ -13228,10 +13231,10 @@ mod tests {
             );
         }
 
-        /// An Anthropic API key save clears login-required with no restart,
-        /// alongside a brokered sign-in and the status probe.
+        /// SPEC-3.7.5: an Anthropic API key save clears an API-key-sourced login-required
+        /// trip with no restart, and leaves a login-sourced one in place.
         #[tokio::test]
-        async fn saving_an_api_key_clears_login_required() {
+        async fn saving_an_api_key_clears_only_an_api_key_trip() {
             use age::secrecy::ExposeSecret;
             // The save encrypts through the process-global key env; without a
             // key of its own this fails with 422 wherever no operator key exists.
@@ -13245,22 +13248,40 @@ mod tests {
                 tempfile::tempdir().unwrap().path().to_path_buf(),
                 None,
             );
-            gate.trip_login_required("OAuth session expired", "invocation");
-            assert!(gate.is_login_required());
+            gate.trip_login_required(
+                "OAuth session expired",
+                "invocation",
+                crate::readiness::CredentialSource::Login,
+            );
             let s = web_state_with_readiness(tmp.path(), gate.clone()).await;
+            let save = |s: WebState| async move {
+                auth_save_claude(
+                    State(s),
+                    Form(AuthClaudeForm {
+                        api_key: "sk-ant-test-key".to_string(),
+                    }),
+                )
+                .await
+                .unwrap()
+            };
 
-            let resp = auth_save_claude(
-                State(s.clone()),
-                Form(AuthClaudeForm {
-                    api_key: "sk-ant-test-key".to_string(),
-                }),
-            )
-            .await
-            .unwrap();
+            let resp = save(s.clone()).await;
+            assert_eq!(resp.status(), StatusCode::SEE_OTHER);
+            assert!(
+                gate.is_login_required(),
+                "a key save must not clear a login-sourced trip"
+            );
+
+            gate.trip_login_required(
+                "Invalid API key",
+                "invocation",
+                crate::readiness::CredentialSource::ApiKey,
+            );
+            let resp = save(s.clone()).await;
             assert_eq!(resp.status(), StatusCode::SEE_OTHER);
             assert!(
                 !gate.is_login_required(),
-                "saving an API key must clear login-required"
+                "saving an API key must clear an API-key-sourced trip"
             );
 
             std::env::remove_var(crate::secrets::KEY_FILE_ENV);
@@ -13275,7 +13296,11 @@ mod tests {
                 tempfile::tempdir().unwrap().path().to_path_buf(),
                 None,
             );
-            gate.trip_login_required("OAuth session expired", "invocation");
+            gate.trip_login_required(
+                "OAuth session expired",
+                "invocation",
+                crate::readiness::CredentialSource::Login,
+            );
             let base = web_state_with_readiness(tmp.path(), gate.clone()).await;
 
             let stub = tmp.path().join("claude-stub");
@@ -13347,7 +13372,11 @@ mod tests {
                 tempfile::tempdir().unwrap().path().to_path_buf(),
                 None,
             );
-            login_gate.trip_login_required("OAuth session expired", "invocation");
+            login_gate.trip_login_required(
+                "OAuth session expired",
+                "invocation",
+                crate::readiness::CredentialSource::Login,
+            );
             let s = web_state_with_readiness(tmp.path(), login_gate).await;
             let html =
                 body_string(auth_claude_banner(State(s)).await.unwrap().into_response()).await;

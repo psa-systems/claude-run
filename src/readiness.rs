@@ -31,7 +31,7 @@
 //! logged independently, each exactly once per transition: the credential axis
 //! keeps its existing once-per-direction log, and the login-required axis is
 //! logged solely by [`ReadinessGate::trip_login_required`] /
-//! [`ReadinessGate::clear_login_required`], guarded so a repeated trip (or a
+//! [`ReadinessGate::clear_login_required_for`], guarded so a repeated trip (or a
 //! probe re-confirming an already-tripped state) writes nothing further.
 //!
 //! SPEC-3.7.1 through SPEC-3.7.3: the three credential sources, checked in priority order
@@ -71,13 +71,43 @@ impl NotReadyKind {
     }
 }
 
+/// SPEC-3.7.5: which credential a login-required trip blames. `ApiKey` when the
+/// failing invocation or probe was given an API key (SPEC-3.7.4), `Login` otherwise.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CredentialSource {
+    ApiKey,
+    Login,
+}
+
+impl CredentialSource {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            CredentialSource::ApiKey => "api_key",
+            CredentialSource::Login => "login",
+        }
+    }
+
+    /// SPEC-3.7.4: a stored key, else a non-empty `ANTHROPIC_API_KEY` in the daemon's
+    /// environment, is what a child and the probe are handed; with neither, the login is.
+    pub fn in_use(stored_key_present: bool) -> Self {
+        if stored_key_present
+            || std::env::var_os("ANTHROPIC_API_KEY").is_some_and(|v| !v.is_empty())
+        {
+            CredentialSource::ApiKey
+        } else {
+            CredentialSource::Login
+        }
+    }
+}
+
 /// The login-required state: the CLI's own message, when it was first observed,
-/// and where the observation came from. Cloned out of the gate's mutex rather
+/// and which credential it blames. Cloned out of the gate's mutex rather
 /// than held under lock, so a reader never blocks a concurrent trip.
 #[derive(Debug, Clone)]
 struct LoginRequiredState {
     message: String,
     detected_at: DateTime<Utc>,
+    credential: CredentialSource,
 }
 
 /// The readiness answer plus how the credential was found, for the UI.
@@ -94,6 +124,9 @@ pub struct Readiness {
     /// When the login-required state was first observed, set only when `kind`
     /// is `LoginRequired`.
     pub login_required_since: Option<DateTime<Utc>>,
+    /// SPEC-3.7.5: the credential the trip blames, set only when `kind` is
+    /// `LoginRequired`.
+    pub login_credential: Option<CredentialSource>,
 }
 
 impl Readiness {
@@ -101,15 +134,25 @@ impl Readiness {
     pub fn reason(&self) -> Option<String> {
         match self.kind? {
             NotReadyKind::NoCredential => Some(NOT_READY_REASON.to_string()),
-            NotReadyKind::LoginRequired => Some(format!(
-                "Claude login required ({}, detected {}): sign in again at Settings -> Auth",
-                self.login_message
+            NotReadyKind::LoginRequired => {
+                let message = self
+                    .login_message
                     .as_deref()
-                    .unwrap_or("authentication failed"),
-                self.login_required_since
+                    .unwrap_or("authentication failed");
+                let since = self
+                    .login_required_since
                     .map(|t| t.to_rfc3339())
-                    .unwrap_or_default(),
-            )),
+                    .unwrap_or_default();
+                Some(match self.login_credential {
+                    // SPEC-3.7.5: signing in again cannot fix a bad key.
+                    Some(CredentialSource::ApiKey) => format!(
+                        "Claude API key rejected ({message}, detected {since}): the stored or environment API key is the failing credential; replace or remove it at Settings -> Auth"
+                    ),
+                    Some(CredentialSource::Login) | None => format!(
+                        "Claude login required ({message}, detected {since}): sign in again at Settings -> Auth"
+                    ),
+                })
+            }
         }
     }
 }
@@ -130,9 +173,10 @@ pub struct ReadinessGate {
     /// CREDENTIAL axis only; the login-required axis logs independently (see
     /// [`Self::trip_login_required`]).
     last_ready: Arc<AtomicBool>,
-    /// Set when the CLI itself reported an authentication failure,
-    /// cleared on a successful sign-in / API key save / a probe reporting
-    /// `loggedIn: true`. Not persisted: a restart re-derives it from the
+    /// Set when the CLI itself reported an authentication failure, cleared per
+    /// SPEC-3.7.5 by the owner of the credential it blames (a verified sign-in or a
+    /// probe reporting `loggedIn: true` for `Login`; a key save or removal for
+    /// `ApiKey`). Not persisted: a restart re-derives it from the
     /// startup probe, and a re-trip after a restart costs nothing.
     login_required: Arc<Mutex<Option<LoginRequiredState>>>,
 }
@@ -174,6 +218,7 @@ impl ReadinessGate {
                 kind: None,
                 login_message: None,
                 login_required_since: None,
+                login_credential: None,
             };
         }
         if credentials_present(&self.agent_config_dir) {
@@ -183,6 +228,7 @@ impl ReadinessGate {
                 kind: None,
                 login_message: None,
                 login_required_since: None,
+                login_credential: None,
             };
         }
         let stored_key = self
@@ -197,6 +243,7 @@ impl ReadinessGate {
                 kind: None,
                 login_message: None,
                 login_required_since: None,
+                login_credential: None,
             };
         }
         if std::env::var_os("ANTHROPIC_API_KEY").is_some_and(|v| !v.is_empty()) {
@@ -206,6 +253,7 @@ impl ReadinessGate {
                 kind: None,
                 login_message: None,
                 login_required_since: None,
+                login_credential: None,
             };
         }
         Readiness {
@@ -214,6 +262,7 @@ impl ReadinessGate {
             kind: Some(NotReadyKind::NoCredential),
             login_message: None,
             login_required_since: None,
+            login_credential: None,
         }
     }
 
@@ -245,6 +294,7 @@ impl ReadinessGate {
                 kind: Some(NotReadyKind::LoginRequired),
                 login_message: Some(state.message),
                 login_required_since: Some(state.detected_at),
+                login_credential: Some(state.credential),
             };
         }
         self.credential_readiness()
@@ -255,7 +305,7 @@ impl ReadinessGate {
     /// Readiness for a scheduling decision, logging each CREDENTIAL-axis
     /// transition once. The login-required axis is logged separately, exactly
     /// once per transition, by [`Self::trip_login_required`] /
-    /// [`Self::clear_login_required`] themselves.
+    /// [`Self::clear_login_required_for`] themselves.
     pub fn ready(&self) -> bool {
         let cred = self.credential_readiness();
         let was = self.last_ready.swap(cred.ready, Ordering::Relaxed);
@@ -290,14 +340,20 @@ impl ReadinessGate {
 
     /// Record that the CLI itself reported an authentication failure (a
     /// structured `authentication_failed`, never matched on human-readable
-    /// text). `source` is `"invocation"` or `"probe"`, carried through to the
-    /// UI only for operator context; detection logic never branches on it.
+    /// text). `source` is `"invocation"` or `"probe"`, the detector, carried through
+    /// to the log for operator context; detection logic never branches on it.
+    /// `credential` is the credential the failing call was given (SPEC-3.7.5).
     /// Logs once, at `error`, the first time this trips; a repeated trip (a
     /// second invocation failing, or the probe re-confirming) updates the
-    /// message/time silently.
-    /// SPEC-7.4.1 / SPEC-7.5.1 through SPEC-7.5.3: write-side primitive that trips the login-required
-    /// axis.
-    pub fn trip_login_required(&self, message: impl Into<String>, source: &'static str) {
+    /// message and credential silently and keeps the first detection time.
+    /// SPEC-7.4.1 / SPEC-7.5.1 through SPEC-7.5.3 and SPEC-3.7.5: write-side primitive that trips
+    /// the login-required axis.
+    pub fn trip_login_required(
+        &self,
+        message: impl Into<String>,
+        source: &'static str,
+        credential: CredentialSource,
+    ) {
         let message = message.into();
         let mut guard = self
             .login_required
@@ -308,30 +364,37 @@ impl ReadinessGate {
         *guard = Some(LoginRequiredState {
             message: message.clone(),
             detected_at: guard.as_ref().map(|s| s.detected_at).unwrap_or(now),
+            credential,
         });
         drop(guard);
         if !already_tripped {
             tracing::error!(
                 message = %message,
                 source,
+                credential = credential.as_str(),
                 "Claude login required; scheduling is disabled until a fresh sign-in at Settings -> Auth"
             );
         }
     }
 
-    /// Clear the login-required state (a brokered sign-in completed, an API key
-    /// was saved, or the status probe reported `loggedIn: true`). Logs once, at
-    /// `info`, only when the state was actually set.
+    /// SPEC-3.7.5: clear the login-required state only when its recorded credential is
+    /// `credential`, so a caller clears only the trips it owns: the probe and a verified
+    /// sign-in clear `Login`; a key save or removal clears `ApiKey`. Logs once, at `info`,
+    /// only when a trip was actually cleared.
     /// SPEC-7.4.1 / SPEC-7.5.1 through SPEC-7.5.3: write-side primitive that clears the
     /// login-required axis.
-    pub fn clear_login_required(&self) {
+    pub fn clear_login_required_for(&self, credential: CredentialSource) {
         let mut guard = self
             .login_required
             .lock()
             .expect("readiness mutex poisoned");
-        if guard.take().is_some() {
+        if guard.as_ref().is_some_and(|s| s.credential == credential) {
+            guard.take();
             drop(guard);
-            tracing::info!("Claude login restored; scheduling enabled");
+            tracing::info!(
+                credential = credential.as_str(),
+                "Claude credential restored; scheduling enabled"
+            );
         }
     }
 }
@@ -422,6 +485,7 @@ mod tests {
         gate.trip_login_required(
             "OAuth session expired and could not be refreshed",
             "invocation",
+            CredentialSource::Login,
         );
         let r = gate.check();
         assert!(!r.ready);
@@ -446,15 +510,15 @@ mod tests {
         std::fs::write(tmp.path().join(".credentials.json"), "{}").unwrap();
         let gate = ReadinessGate::new(tmp.path().to_path_buf(), None);
 
-        gate.trip_login_required("first", "invocation");
+        gate.trip_login_required("first", "invocation", CredentialSource::Login);
         let first_since = gate.check().login_required_since.unwrap();
         std::thread::sleep(std::time::Duration::from_millis(5));
-        gate.trip_login_required("second", "probe");
+        gate.trip_login_required("second", "probe", CredentialSource::Login);
         let r = gate.check();
         assert_eq!(r.login_required_since.unwrap(), first_since);
         assert_eq!(r.login_message.as_deref(), Some("second"));
 
-        gate.clear_login_required();
+        gate.clear_login_required_for(CredentialSource::Login);
         let r = gate.check();
         assert!(r.ready);
         assert_eq!(r.kind, None);
@@ -469,7 +533,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         std::fs::write(tmp.path().join(".credentials.json"), "{}").unwrap();
         let gate = ReadinessGate::new(tmp.path().to_path_buf(), None);
-        gate.trip_login_required("expired", "invocation");
+        gate.trip_login_required("expired", "invocation", CredentialSource::Login);
         // Not ready overall (login required)...
         assert!(!gate.ready());
         // ...but the credential itself is still considered present underneath.
@@ -482,8 +546,68 @@ mod tests {
     #[test]
     fn the_always_gate_ignores_a_trip() {
         let gate = ReadinessGate::always();
-        gate.trip_login_required("should not matter", "invocation");
+        gate.trip_login_required("should not matter", "invocation", CredentialSource::Login);
         assert!(gate.check().ready);
         assert!(gate.ready());
+    }
+
+    /// SPEC-3.7.5: a probe reporting `loggedIn: true` clears a login-sourced trip and
+    /// leaves an API-key-sourced one in place.
+    #[test]
+    fn the_probe_clears_only_a_login_sourced_trip() {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::write(tmp.path().join(".credentials.json"), "{}").unwrap();
+        let gate = ReadinessGate::new(tmp.path().to_path_buf(), None);
+
+        gate.trip_login_required("expired", "probe", CredentialSource::Login);
+        gate.clear_login_required_for(CredentialSource::Login);
+        assert!(
+            gate.check().ready,
+            "a login trip clears on the probe outcome"
+        );
+
+        gate.trip_login_required("bad key", "invocation", CredentialSource::ApiKey);
+        gate.clear_login_required_for(CredentialSource::Login);
+        let r = gate.check();
+        assert!(!r.ready, "the probe must not clear an API-key trip");
+        assert_eq!(r.login_credential, Some(CredentialSource::ApiKey));
+
+        gate.clear_login_required_for(CredentialSource::ApiKey);
+        assert!(gate.check().ready, "the key's own owner clears it");
+    }
+
+    /// SPEC-3.7.5: the banner for an API-key trip names the key and never advises signing
+    /// in again; a login trip keeps the sign-in wording.
+    #[test]
+    fn the_reason_names_the_failing_credential() {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::write(tmp.path().join(".credentials.json"), "{}").unwrap();
+        let gate = ReadinessGate::new(tmp.path().to_path_buf(), None);
+
+        gate.trip_login_required("Invalid API key", "invocation", CredentialSource::ApiKey);
+        let key = gate.check().reason().unwrap();
+        assert!(key.contains("API key"), "{key}");
+        assert!(key.contains("replace or remove"), "{key}");
+        assert!(!key.contains("sign in again"), "{key}");
+
+        gate.trip_login_required("expired", "invocation", CredentialSource::Login);
+        let login = gate.check().reason().unwrap();
+        assert!(
+            login.contains("sign in again at Settings -> Auth"),
+            "{login}"
+        );
+        assert!(!login.contains("API key"), "{login}");
+    }
+
+    /// SPEC-3.7.4: a stored key or a non-empty environment key makes the key the credential
+    /// in use; with neither it is the login.
+    #[test]
+    fn the_credential_in_use_follows_the_key_priority() {
+        assert_eq!(CredentialSource::in_use(true), CredentialSource::ApiKey);
+        // `ANTHROPIC_API_KEY` is process-global, so the env branch is left to the
+        // stored-key axis here and only the no-key default is asserted when it is unset.
+        if std::env::var_os("ANTHROPIC_API_KEY").is_none_or(|v| v.is_empty()) {
+            assert_eq!(CredentialSource::in_use(false), CredentialSource::Login);
+        }
     }
 }

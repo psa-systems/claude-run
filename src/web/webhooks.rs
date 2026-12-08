@@ -12462,7 +12462,11 @@ mod tests {
                 tempfile::tempdir().unwrap().path().to_path_buf(),
                 None,
             );
-            readiness.trip_login_required("OAuth session expired", "invocation");
+            readiness.trip_login_required(
+                "OAuth session expired",
+                "invocation",
+                crate::readiness::CredentialSource::Login,
+            );
             st = st.with_readiness(readiness);
 
             let raw = failure_payload("contoso/claude-run");

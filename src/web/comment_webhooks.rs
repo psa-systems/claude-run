@@ -5625,7 +5625,11 @@ mod tests {
             tempfile::tempdir().unwrap().path().to_path_buf(),
             None,
         );
-        readiness.trip_login_required("OAuth session expired", "invocation");
+        readiness.trip_login_required(
+            "OAuth session expired",
+            "invocation",
+            crate::readiness::CredentialSource::Login,
+        );
         let ctx = CommentContext {
             pool: pool.clone(),
             paths: paths.clone(),
