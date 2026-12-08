@@ -142,7 +142,9 @@ pub enum CodeOutcome {
 /// it: it exists, parses, carries a `claudeAiOauth.expiresAt` in the future, and no
 /// `.credentials.json.tmp.*` sibling newer than it remains. Returns the verified expiry on
 /// success, or a message describing what was observed on failure.
-fn verify_login(state: &CredentialsFileState) -> std::result::Result<chrono::DateTime<Utc>, String> {
+fn verify_login(
+    state: &CredentialsFileState,
+) -> std::result::Result<chrono::DateTime<Utc>, String> {
     if let Some(err) = &state.error {
         return Err(format!(".credentials.json could not be read: {err}"));
     }

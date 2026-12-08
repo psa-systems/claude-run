@@ -13721,6 +13721,15 @@ mod tests {
             let started = auth_login_start(State(s.clone())).await.unwrap();
             assert_eq!(started.status(), StatusCode::SEE_OTHER);
 
+            // SPEC-7.5.5: the exit code alone is not enough; a verified login needs a live
+            // `.credentials.json` with a future expiry under the agent config dir.
+            let future_ms = (chrono::Utc::now() + chrono::Duration::days(365)).timestamp_millis();
+            std::fs::write(
+                tmp.path().join(".credentials.json"),
+                format!(r#"{{"claudeAiOauth":{{"expiresAt":{future_ms}}}}}"#),
+            )
+            .unwrap();
+
             let code_resp = auth_login_code(
                 State(s.clone()),
                 Form(AuthCodeForm {
@@ -13733,6 +13742,66 @@ mod tests {
             assert!(
                 !gate.is_login_required(),
                 "a completed sign-in must clear login-required"
+            );
+        }
+
+        /// SPEC-7.5.5: the child exiting `0` with no usable credential on disk renders `422`
+        /// naming what was observed, and leaves the gate tripped rather than clearing it.
+        #[tokio::test]
+        async fn an_exit_0_with_no_usable_credential_renders_422_and_leaves_the_gate_tripped() {
+            let tmp = tempfile::tempdir().unwrap();
+            let gate = crate::readiness::ReadinessGate::new(
+                tempfile::tempdir().unwrap().path().to_path_buf(),
+                None,
+            );
+            gate.trip_login_required(
+                "OAuth session expired",
+                "invocation",
+                crate::readiness::CredentialSource::Login,
+            );
+            let base = web_state_with_readiness(tmp.path(), gate.clone()).await;
+
+            let stub = tmp.path().join("claude-stub");
+            crate::testutil::write_stub(
+                &stub,
+                "#!/bin/sh\n\
+                 echo \"If the browser didn't open, visit: https://claude.com/cai/oauth/authorize?code=true&state=s\"\n\
+                 printf 'Paste code here if prompted > '\n\
+                 read code\n\
+                 if [ \"$code\" = \"good-code\" ]; then exit 0; fi\n\
+                 echo 'Invalid code.' >&2\n\
+                 sleep 30\n",
+            );
+            let s = WebState {
+                api: Arc::new(AppState {
+                    claude_login: Some(Arc::new(crate::claude_login::LoginBroker::new())),
+                    claude_binary: stub.to_str().unwrap().to_string(),
+                    agent_config_dir: Some(tmp.path().to_path_buf()),
+                    ..(*base.api).clone()
+                }),
+                ..base
+            };
+
+            auth_login_start(State(s.clone())).await.unwrap();
+            // No `.credentials.json` is ever written, so the exit-0 stub leaves nothing to
+            // verify.
+            let code_resp = auth_login_code(
+                State(s.clone()),
+                Form(AuthCodeForm {
+                    code: "good-code".to_string(),
+                }),
+            )
+            .await
+            .unwrap();
+            assert_eq!(code_resp.status(), StatusCode::UNPROCESSABLE_ENTITY);
+            let body = body_string(code_resp.into_response()).await;
+            assert!(
+                body.contains("sign-in did not leave a usable credential"),
+                "{body}"
+            );
+            assert!(
+                gate.is_login_required(),
+                "a failed verification must leave the gate tripped"
             );
         }
 

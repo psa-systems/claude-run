@@ -391,7 +391,9 @@ pub fn inspect_credentials(config_dir: &Path) -> CredentialsFileState {
             Ok(body) => match serde_json::from_str::<serde_json::Value>(&body) {
                 Ok(v) => {
                     let oauth = v.get("claudeAiOauth");
-                    let raw_expires_at = oauth.and_then(|o| o.get("expiresAt")).and_then(|e| e.as_i64());
+                    let raw_expires_at = oauth
+                        .and_then(|o| o.get("expiresAt"))
+                        .and_then(|e| e.as_i64());
                     expires_at_is_zero = raw_expires_at == Some(0);
                     expires_at = raw_expires_at.and_then(millis_to_utc);
                     refresh_token_expires_at = oauth
@@ -1293,7 +1295,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let live = dir.path().join(".credentials.json");
         std::fs::write(&live, r#"{"claudeAiOauth":{"expiresAt":4000000000000}}"#).unwrap();
-        let old_time = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000_000);
+        let old_time =
+            std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000_000);
         std::fs::File::open(&live)
             .unwrap()
             .set_modified(old_time)
@@ -1307,12 +1310,10 @@ mod tests {
 
         let state = inspect_credentials(dir.path());
         assert_eq!(state.tmp_siblings.len(), 1);
-        assert!(
-            state.tmp_siblings[0]
-                .path
-                .to_string_lossy()
-                .ends_with(".credentials.json.tmp.abc123")
-        );
+        assert!(state.tmp_siblings[0]
+            .path
+            .to_string_lossy()
+            .ends_with(".credentials.json.tmp.abc123"));
         assert!(!state.is_verified_login());
     }
 

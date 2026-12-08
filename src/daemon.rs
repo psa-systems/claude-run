@@ -2983,7 +2983,14 @@ mod tests {
         crate::testutil::write_stub(&stub, "#!/bin/sh\nprintf '%s' '{\"loggedIn\":false}'\n");
         let key: crate::service_auth::ApiKeyHandle = Arc::new(std::sync::RwLock::new(None));
         let log_state = Mutex::new(ProbeLogState::default());
-        login_probe_tick(&readiness, stub.to_str().unwrap(), tmp.path(), &key, &log_state).await;
+        login_probe_tick(
+            &readiness,
+            stub.to_str().unwrap(),
+            tmp.path(),
+            &key,
+            &log_state,
+        )
+        .await;
         assert!(!readiness.check().ready);
         assert_eq!(
             readiness.check().kind,
@@ -2991,7 +2998,14 @@ mod tests {
         );
 
         crate::testutil::write_stub(&stub, "#!/bin/sh\nprintf '%s' '{\"loggedIn\":true}'\n");
-        login_probe_tick(&readiness, stub.to_str().unwrap(), tmp.path(), &key, &log_state).await;
+        login_probe_tick(
+            &readiness,
+            stub.to_str().unwrap(),
+            tmp.path(),
+            &key,
+            &log_state,
+        )
+        .await;
         assert!(readiness.check().ready);
     }
 
@@ -3009,14 +3023,28 @@ mod tests {
         let stub = tmp.path().join("claude-stub.sh");
         crate::testutil::write_stub(&stub, "#!/bin/sh\nprintf '%s' '{\"loggedIn\":false}'\n");
         let log_state = Mutex::new(ProbeLogState::default());
-        login_probe_tick(&readiness, stub.to_str().unwrap(), tmp.path(), &key, &log_state).await;
+        login_probe_tick(
+            &readiness,
+            stub.to_str().unwrap(),
+            tmp.path(),
+            &key,
+            &log_state,
+        )
+        .await;
         assert_eq!(
             readiness.check().login_credential,
             Some(crate::readiness::CredentialSource::ApiKey)
         );
 
         crate::testutil::write_stub(&stub, "#!/bin/sh\nprintf '%s' '{\"loggedIn\":true}'\n");
-        login_probe_tick(&readiness, stub.to_str().unwrap(), tmp.path(), &key, &log_state).await;
+        login_probe_tick(
+            &readiness,
+            stub.to_str().unwrap(),
+            tmp.path(),
+            &key,
+            &log_state,
+        )
+        .await;
         assert!(
             !readiness.check().ready,
             "a probe reporting loggedIn must leave an API-key trip in place"
@@ -3069,7 +3097,14 @@ mod tests {
         let key: crate::service_auth::ApiKeyHandle = Arc::new(std::sync::RwLock::new(None));
         let log_state = Mutex::new(ProbeLogState::default());
 
-        login_probe_tick(&readiness, stub.to_str().unwrap(), tmp.path(), &key, &log_state).await;
+        login_probe_tick(
+            &readiness,
+            stub.to_str().unwrap(),
+            tmp.path(),
+            &key,
+            &log_state,
+        )
+        .await;
         assert!(readiness.check().ready, "unchanged: still ready");
         assert!(!readiness.is_login_required());
     }
@@ -3088,28 +3123,58 @@ mod tests {
         let log_state = Mutex::new(ProbeLogState::default());
 
         let capture = crate::testutil::LogCapture::start();
-        login_probe_tick(&readiness, stub.to_str().unwrap(), tmp.path(), &key, &log_state).await;
+        login_probe_tick(
+            &readiness,
+            stub.to_str().unwrap(),
+            tmp.path(),
+            &key,
+            &log_state,
+        )
+        .await;
         let first = capture.text();
         assert_eq!(
-            first.matches("Claude login status probe outcome changed").count(),
+            first
+                .matches("Claude login status probe outcome changed")
+                .count(),
             1,
             "{first}"
         );
-        assert!(first.contains("outcome=logged_out") || first.contains("outcome=\"logged_out\""), "{first}");
+        assert!(
+            first.contains("outcome=logged_out") || first.contains("outcome=\"logged_out\""),
+            "{first}"
+        );
 
-        login_probe_tick(&readiness, stub.to_str().unwrap(), tmp.path(), &key, &log_state).await;
+        login_probe_tick(
+            &readiness,
+            stub.to_str().unwrap(),
+            tmp.path(),
+            &key,
+            &log_state,
+        )
+        .await;
         let after_repeat = capture.text();
         assert_eq!(
-            after_repeat.matches("Claude login status probe outcome changed").count(),
+            after_repeat
+                .matches("Claude login status probe outcome changed")
+                .count(),
             1,
             "a repeated outcome must not log again: {after_repeat}"
         );
 
         crate::testutil::write_stub(&stub, "#!/bin/sh\nprintf '%s' '{\"loggedIn\":true}'\n");
-        login_probe_tick(&readiness, stub.to_str().unwrap(), tmp.path(), &key, &log_state).await;
+        login_probe_tick(
+            &readiness,
+            stub.to_str().unwrap(),
+            tmp.path(),
+            &key,
+            &log_state,
+        )
+        .await;
         let after_change = capture.text();
         assert_eq!(
-            after_change.matches("Claude login status probe outcome changed").count(),
+            after_change
+                .matches("Claude login status probe outcome changed")
+                .count(),
             2,
             "an outcome change must log again: {after_change}"
         );
@@ -3125,7 +3190,10 @@ mod tests {
         std::fs::write(&live, r#"{"claudeAiOauth":{"expiresAt":4000000000000}}"#).unwrap();
         let old_time =
             std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000_000);
-        std::fs::File::open(&live).unwrap().set_modified(old_time).unwrap();
+        std::fs::File::open(&live)
+            .unwrap()
+            .set_modified(old_time)
+            .unwrap();
         std::fs::write(
             tmp.path().join(".credentials.json.tmp.a"),
             "sk-ant-should-never-appear",
@@ -3139,22 +3207,40 @@ mod tests {
         let log_state = Mutex::new(ProbeLogState::default());
 
         let capture = crate::testutil::LogCapture::start();
-        login_probe_tick(&readiness, stub.to_str().unwrap(), tmp.path(), &key, &log_state).await;
+        login_probe_tick(
+            &readiness,
+            stub.to_str().unwrap(),
+            tmp.path(),
+            &key,
+            &log_state,
+        )
+        .await;
         let first = capture.text();
         assert_eq!(
             first
-                .matches("newer .credentials.json.tmp.* sibling(s) present next to .credentials.json")
+                .matches(
+                    "newer .credentials.json.tmp.* sibling(s) present next to .credentials.json"
+                )
                 .count(),
             1,
             "{first}"
         );
         assert!(!first.contains("sk-ant-should-never-appear"), "{first}");
 
-        login_probe_tick(&readiness, stub.to_str().unwrap(), tmp.path(), &key, &log_state).await;
+        login_probe_tick(
+            &readiness,
+            stub.to_str().unwrap(),
+            tmp.path(),
+            &key,
+            &log_state,
+        )
+        .await;
         let after_repeat = capture.text();
         assert_eq!(
             after_repeat
-                .matches("newer .credentials.json.tmp.* sibling(s) present next to .credentials.json")
+                .matches(
+                    "newer .credentials.json.tmp.* sibling(s) present next to .credentials.json"
+                )
                 .count(),
             1,
             "an unchanged sibling set must not warn again: {after_repeat}"
@@ -3165,11 +3251,20 @@ mod tests {
             "sk-ant-should-never-appear-either",
         )
         .unwrap();
-        login_probe_tick(&readiness, stub.to_str().unwrap(), tmp.path(), &key, &log_state).await;
+        login_probe_tick(
+            &readiness,
+            stub.to_str().unwrap(),
+            tmp.path(),
+            &key,
+            &log_state,
+        )
+        .await;
         let after_new_sibling = capture.text();
         assert_eq!(
             after_new_sibling
-                .matches("newer .credentials.json.tmp.* sibling(s) present next to .credentials.json")
+                .matches(
+                    "newer .credentials.json.tmp.* sibling(s) present next to .credentials.json"
+                )
                 .count(),
             2,
             "a changed sibling set must warn again: {after_new_sibling}"
