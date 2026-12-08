@@ -2514,6 +2514,7 @@ async fn login_probe_tick(
             None
         }
     };
+    let key_given = key.is_some();
     let binary = claude_binary.to_string();
     let dir = agent_config_dir.to_path_buf();
     let outcome = crate::blocking::in_place(move || {
@@ -2524,10 +2525,13 @@ async fn login_probe_tick(
             readiness.trip_login_required(
                 "the status probe reports the Claude CLI is not logged in",
                 "probe",
+                crate::readiness::CredentialSource::in_use(key_given),
             );
         }
         crate::service_auth::LoginProbeOutcome::LoggedIn => {
-            readiness.clear_login_required();
+            // SPEC-3.7.5: the probe does not validate an external key, so it clears only
+            // a trip that blames the login.
+            readiness.clear_login_required_for(crate::readiness::CredentialSource::Login);
         }
         crate::service_auth::LoginProbeOutcome::Indeterminate(reason) => {
             // Neither logged in nor logged out: change nothing. A spawn
@@ -2916,6 +2920,33 @@ mod tests {
         crate::testutil::write_stub(&stub, "#!/bin/sh\nprintf '%s' '{\"loggedIn\":true}'\n");
         login_probe_tick(&readiness, stub.to_str().unwrap(), tmp.path(), &key).await;
         assert!(readiness.check().ready);
+    }
+
+    /// SPEC-3.7.5: a probe handed an API key that reports `loggedIn: false` trips an
+    /// API-key-sourced trip, and a later `loggedIn: true` does not clear it, because the probe
+    /// does not validate an external key.
+    #[tokio::test]
+    async fn login_probe_tick_never_clears_an_api_key_sourced_trip() {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::write(tmp.path().join(".credentials.json"), "{}").unwrap();
+        let readiness = crate::readiness::ReadinessGate::new(tmp.path().to_path_buf(), None);
+        let key: crate::service_auth::ApiKeyHandle =
+            Arc::new(std::sync::RwLock::new(Some("sk-ant-test".to_string())));
+
+        let stub = tmp.path().join("claude-stub.sh");
+        crate::testutil::write_stub(&stub, "#!/bin/sh\nprintf '%s' '{\"loggedIn\":false}'\n");
+        login_probe_tick(&readiness, stub.to_str().unwrap(), tmp.path(), &key).await;
+        assert_eq!(
+            readiness.check().login_credential,
+            Some(crate::readiness::CredentialSource::ApiKey)
+        );
+
+        crate::testutil::write_stub(&stub, "#!/bin/sh\nprintf '%s' '{\"loggedIn\":true}'\n");
+        login_probe_tick(&readiness, stub.to_str().unwrap(), tmp.path(), &key).await;
+        assert!(
+            !readiness.check().ready,
+            "a probe reporting loggedIn must leave an API-key trip in place"
+        );
     }
 
     /// The probe is skipped entirely while unready for the no-credential

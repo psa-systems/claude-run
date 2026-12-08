@@ -6279,10 +6279,9 @@ async fn auth_save_claude(
         return render_settings_with(&s, StatusCode::UNPROCESSABLE_ENTITY, None, None, Some(e))
             .await;
     }
-    // An API key save is one of the ways login-required clears with no
-    // restart, alongside a brokered sign-in and the status probe.
+    // SPEC-3.7.5: a key save clears only a trip that blames the key.
     if let Some(gate) = &s.api.readiness {
-        gate.clear_login_required();
+        gate.clear_login_required_for(crate::readiness::CredentialSource::ApiKey);
     }
     Ok(Redirect::to("/settings?saved=Claude+auth").into_response())
 }
@@ -6614,7 +6613,7 @@ async fn auth_login_code(
             // drop right away and the next scheduler tick dispatches
             // normally.
             if let Some(gate) = &s.api.readiness {
-                gate.clear_login_required();
+                gate.clear_login_required_for(crate::readiness::CredentialSource::Login);
             }
             Ok(Redirect::to("/settings?saved=Claude+sign-in").into_response())
         }
@@ -13210,7 +13209,11 @@ mod tests {
                 tempfile::tempdir().unwrap().path().to_path_buf(),
                 None,
             );
-            gate.trip_login_required("OAuth session expired", "invocation");
+            gate.trip_login_required(
+                "OAuth session expired",
+                "invocation",
+                crate::readiness::CredentialSource::Login,
+            );
             let s = web_state_with_readiness(tmp.path(), gate).await;
 
             let page = settings_page(
@@ -13245,7 +13248,11 @@ mod tests {
                 tempfile::tempdir().unwrap().path().to_path_buf(),
                 None,
             );
-            gate.trip_login_required("OAuth session expired", "invocation");
+            gate.trip_login_required(
+                "OAuth session expired",
+                "invocation",
+                crate::readiness::CredentialSource::Login,
+            );
             assert!(gate.is_login_required());
             let s = web_state_with_readiness(tmp.path(), gate.clone()).await;
 
@@ -13275,7 +13282,11 @@ mod tests {
                 tempfile::tempdir().unwrap().path().to_path_buf(),
                 None,
             );
-            gate.trip_login_required("OAuth session expired", "invocation");
+            gate.trip_login_required(
+                "OAuth session expired",
+                "invocation",
+                crate::readiness::CredentialSource::Login,
+            );
             let base = web_state_with_readiness(tmp.path(), gate.clone()).await;
 
             let stub = tmp.path().join("claude-stub");
@@ -13347,7 +13358,11 @@ mod tests {
                 tempfile::tempdir().unwrap().path().to_path_buf(),
                 None,
             );
-            login_gate.trip_login_required("OAuth session expired", "invocation");
+            login_gate.trip_login_required(
+                "OAuth session expired",
+                "invocation",
+                crate::readiness::CredentialSource::Login,
+            );
             let s = web_state_with_readiness(tmp.path(), login_gate).await;
             let html =
                 body_string(auth_claude_banner(State(s)).await.unwrap().into_response()).await;

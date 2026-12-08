@@ -9644,7 +9644,11 @@ mod tests {
             tempfile::tempdir().unwrap().path().to_path_buf(),
             None,
         );
-        readiness.trip_login_required("OAuth session expired", "test");
+        readiness.trip_login_required(
+            "OAuth session expired",
+            "test",
+            crate::readiness::CredentialSource::Login,
+        );
         let gate = crate::pause::PauseGate::new(pool.clone()).with_readiness(readiness);
         let pause = gate.for_action_run("yt");
 
@@ -10412,7 +10416,13 @@ mod tests {
         let tracker = FakeTracker::new("Queued");
         *tracker.on_set_field.lock().unwrap() = Some(Box::new({
             let readiness = readiness.clone();
-            move || readiness.trip_login_required("OAuth session expired", "test")
+            move || {
+                readiness.trip_login_required(
+                    "OAuth session expired",
+                    "test",
+                    crate::readiness::CredentialSource::Login,
+                )
+            }
         }));
         let forge = CliBackend::new(Arc::new(StubRunner::new()));
 
