@@ -95,6 +95,8 @@ struct Pending {
     child: Child,
     stdin: ChildStdin,
     url: String,
+    /// The agent config dir the child signs in under; read back to verify the sign-in.
+    config_dir: PathBuf,
     started: Instant,
     /// Everything the child has written to stdout and stderr, appended by the
     /// reader threads. The tail is what the operator is shown when a code is
@@ -120,8 +122,11 @@ impl Pending {
 /// Outcome of submitting a code.
 #[derive(Debug, PartialEq, Eq)]
 pub enum CodeOutcome {
-    /// The child exited 0. The credential now lives in its config dir.
+    /// The child exited 0 and the credentials file it left was verified (SPEC-7.5.5).
     LoggedIn,
+    /// The child exited 0 but the credentials file is not usable (SPEC-7.5.5). Carries what was
+    /// observed. The session is over and the login-required gate stays as it was.
+    Failed(String),
     /// The child rejected the code and is still waiting: the operator can paste
     /// another one into the same session. Carries the CLI's own message.
     Retry(String),
@@ -250,6 +255,7 @@ impl LoginBroker {
             child,
             stdin,
             url: url.clone(),
+            config_dir: config_dir.clone(),
             started: Instant::now(),
             output,
             errors,
@@ -262,8 +268,8 @@ impl LoginBroker {
     /// `Ok(LoggedIn)` clears the session. `Ok(Retry)` keeps it, because the CLI
     /// re-arms its prompt after a bad code. Every error path terminates the
     /// child rather than leaving a half-dead session behind.
-    // SPEC-7.5.1 through SPEC-7.5.3: exit 0 is LoggedIn; a refused code keeps the session and
-    // returns the CLI's own wording as Retry rather than erroring.
+    // SPEC-7.5.1 through SPEC-7.5.3, SPEC-7.5.5: exit 0 is LoggedIn only once the credentials file
+    // verifies, else Failed; a refused code keeps the session and returns the CLI's wording as Retry.
     pub fn submit_code(&self, code: &str) -> Result<CodeOutcome> {
         let mut slot = self.lock()?;
         let Some(pending) = slot.as_mut() else {
@@ -299,9 +305,10 @@ impl LoginBroker {
                 Ok(Some(status)) => {
                     let seen = pending.output.lock().map(|o| o.clone()).unwrap_or_default();
                     let _ = pending.child.wait();
+                    let config_dir = pending.config_dir.clone();
                     *slot = None;
                     return if status.success() {
-                        Ok(CodeOutcome::LoggedIn)
+                        Ok(verified_outcome(&config_dir))
                     } else {
                         Err(Error::Secret(format!(
                             "`claude auth login` exited {}: {}",
@@ -330,9 +337,10 @@ impl LoginBroker {
                 if let Ok(Some(status)) = pending.child.try_wait() {
                     let seen = pending.output.lock().map(|o| o.clone()).unwrap_or_default();
                     let _ = pending.child.wait();
+                    let config_dir = pending.config_dir.clone();
                     *slot = None;
                     return if status.success() {
-                        Ok(CodeOutcome::LoggedIn)
+                        Ok(verified_outcome(&config_dir))
                     } else {
                         Err(Error::Secret(format!(
                             "`claude auth login` exited {}: {}",
@@ -393,6 +401,29 @@ impl LoginBroker {
         self.pending
             .lock()
             .map_err(|e| Error::Secret(format!("login broker lock poisoned: {e}")))
+    }
+}
+
+/// SPEC-7.5.5: a child that exited 0 is `LoggedIn` only when the credentials file it left is
+/// usable. Reads only; the broker never renames, copies or deletes a credential file.
+fn verified_outcome(config_dir: &std::path::Path) -> CodeOutcome {
+    verify_outcome_at(config_dir, chrono::Utc::now())
+}
+
+fn verify_outcome_at(
+    config_dir: &std::path::Path,
+    now: chrono::DateTime<chrono::Utc>,
+) -> CodeOutcome {
+    let state = crate::service_auth::inspect_credentials(config_dir);
+    match state.verify_signin(now) {
+        Ok(expires_at) => {
+            tracing::info!(expires_at = %expires_at.to_rfc3339(), "claude sign-in verified");
+            CodeOutcome::LoggedIn
+        }
+        Err(observed) => {
+            tracing::error!(state = %state.describe(), "claude sign-in exited 0 but left no usable credentials file");
+            CodeOutcome::Failed(observed)
+        }
     }
 }
 
@@ -473,7 +504,10 @@ mod tests {
              echo \"If the browser didn't open, visit: https://claude.com/cai/oauth/authorize?code=true&state=s\"\n\
              printf 'Paste code here if prompted > '\n\
              read code\n\
-             if [ \"$code\" = \"good-code\" ]; then exit 0; fi\n\
+             if [ \"$code\" = \"good-code\" ]; then\n\
+             printf '{\"claudeAiOauth\":{\"expiresAt\":4102444800000}}' > \"$CLAUDE_CONFIG_DIR/.credentials.json\"\n\
+             exit 0\n\
+             fi\n\
              echo 'Invalid code. Please make sure the full code was copied.' >&2\n\
              sleep 30\n",
         );
@@ -501,6 +535,144 @@ mod tests {
             CodeOutcome::LoggedIn
         );
         assert!(broker.view().is_none(), "a completed login holds nothing");
+    }
+
+    /// A stub `claude auth login` that exits 0 on any code, leaving whatever the test put in `dir`.
+    fn exit_zero_login(dir: &std::path::Path) -> (LoginBroker, String) {
+        let stub = dir.join("claude-stub");
+        write_stub(
+            &stub,
+            "#!/bin/sh\n\
+             echo \"If the browser didn't open, visit: https://claude.com/cai/oauth/authorize?code=true&state=s\"\n\
+             printf 'Paste code here if prompted > '\n\
+             read code\n\
+             exit 0\n",
+        );
+        (LoginBroker::new(), stub.to_str().unwrap().to_string())
+    }
+
+    const SECRET: &str = "sk-ant-oat01-SECRET-TOKEN-VALUE";
+
+    fn credentials_json(expires_at: i64) -> String {
+        format!(
+            r#"{{"claudeAiOauth":{{"accessToken":"{SECRET}","refreshToken":"{SECRET}","expiresAt":{expires_at},"refreshTokenExpiresAt":4102444800000}}}}"#
+        )
+    }
+
+    fn submit_after_exit_zero(dir: &std::path::Path) -> (CodeOutcome, String) {
+        let (broker, stub) = exit_zero_login(dir);
+        broker.start(&stub, &dir.to_path_buf()).unwrap();
+        let (outcome, logs) = crate::testutil::capture_logs(|| broker.submit_code("any").unwrap());
+        assert!(broker.view().is_none(), "a finished sign-in holds nothing");
+        (outcome, logs)
+    }
+
+    /// Every file name in `dir` except the stub, with its bytes, sorted.
+    fn snapshot(dir: &std::path::Path) -> Vec<(String, Vec<u8>)> {
+        let mut v: Vec<_> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|e| {
+                let e = e.unwrap();
+                (
+                    e.file_name().to_string_lossy().into_owned(),
+                    std::fs::read(e.path()).unwrap(),
+                )
+            })
+            .filter(|(n, _)| n != "claude-stub")
+            .collect();
+        v.sort();
+        v
+    }
+
+    /// SPEC-7.5.5: exit 0 with a future `expiresAt` is `LoggedIn` and logs the expiry at `info`,
+    /// never a token.
+    #[test]
+    fn exit_zero_with_a_future_expiry_is_logged_in() {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::write(
+            tmp.path().join(".credentials.json"),
+            credentials_json(4102444800000),
+        )
+        .unwrap();
+        let (outcome, logs) = submit_after_exit_zero(tmp.path());
+        assert_eq!(outcome, CodeOutcome::LoggedIn);
+        assert!(logs.contains("claude sign-in verified"), "{logs}");
+        assert!(logs.contains("2100-01-01"), "{logs}");
+        assert!(!logs.contains(SECRET), "{logs}");
+    }
+
+    /// SPEC-7.5.5: a missing file, unparsable JSON, no `claudeAiOauth` entry, a zero or past
+    /// `expiresAt`, or a newer tmp sibling each end as `Failed` with the observed values, an
+    /// `error` log, no token anywhere, and every file left byte-identical.
+    #[test]
+    fn exit_zero_with_an_unusable_file_is_failed() {
+        fn live(dir: &std::path::Path, body: &str) {
+            std::fs::write(dir.join(".credentials.json"), body).unwrap();
+        }
+        type Setup = Box<dyn Fn(&std::path::Path)>;
+        let cases: Vec<(&str, &str, Setup)> = vec![
+            ("missing", "is missing", Box::new(|_| {})),
+            (
+                "unparsable",
+                "not valid JSON",
+                Box::new(|d| live(d, &format!("{{{SECRET}"))),
+            ),
+            (
+                "no entry",
+                "no claudeAiOauth entry",
+                Box::new(|d| live(d, &format!(r#"{{"other":"{SECRET}"}}"#))),
+            ),
+            (
+                "zero",
+                "expiresAt of zero",
+                Box::new(|d| live(d, &credentials_json(0))),
+            ),
+            (
+                "past",
+                "in the past",
+                Box::new(|d| live(d, &credentials_json(1_000_000_000_000))),
+            ),
+            (
+                "newer sibling",
+                "newer .credentials.json.tmp.",
+                Box::new(|d| {
+                    live(d, &credentials_json(4102444800000));
+                    let tmp = d.join(".credentials.json.tmp.1234");
+                    std::fs::write(&tmp, credentials_json(4102444800000)).unwrap();
+                    std::fs::File::options()
+                        .write(true)
+                        .open(&tmp)
+                        .unwrap()
+                        .set_modified(std::time::SystemTime::now() + Duration::from_secs(60))
+                        .unwrap();
+                }),
+            ),
+        ];
+        for (name, expect, setup) in cases {
+            let tmp = tempfile::tempdir().unwrap();
+            setup(tmp.path());
+            let before = snapshot(tmp.path());
+            let (outcome, logs) = submit_after_exit_zero(tmp.path());
+            let CodeOutcome::Failed(observed) = outcome else {
+                panic!("{name}: expected Failed, got {outcome:?}");
+            };
+            assert!(observed.contains(expect), "{name}: {observed}");
+            assert!(observed.contains(".credentials.json"), "{name}: {observed}");
+            assert!(logs.contains("ERROR"), "{name}: {logs}");
+            assert!(
+                logs.contains("no usable credentials file"),
+                "{name}: {logs}"
+            );
+            assert!(
+                !observed.contains(SECRET) && !logs.contains(SECRET),
+                "{name}: a token reached the card or the log"
+            );
+            assert_eq!(
+                before,
+                snapshot(tmp.path()),
+                "{name}: the broker changed a credential file"
+            );
+        }
     }
 
     /// SPEC-7.5.4: unset is `45s`, and `1` and `900` are the accepted bounds.
@@ -584,7 +756,10 @@ mod tests {
              while [ $i -lt 5 ]; do echo \"still working on it $i\"; sleep 0.1; i=$((i+1)); done\n\
              printf 'Paste code here if prompted > '\n\
              read code\n\
-             if [ \"$code\" = \"good-code\" ]; then exit 0; fi\n\
+             if [ \"$code\" = \"good-code\" ]; then\n\
+             printf '{\"claudeAiOauth\":{\"expiresAt\":4102444800000}}' > \"$CLAUDE_CONFIG_DIR/.credentials.json\"\n\
+             exit 0\n\
+             fi\n\
              echo 'Invalid code. Please make sure the full code was copied.' >&2\n\
              sleep 30\n",
         );
