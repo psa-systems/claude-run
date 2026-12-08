@@ -6720,6 +6720,20 @@ async fn auth_login_code(
             }
             Ok(Redirect::to("/settings?saved=Claude+sign-in").into_response())
         }
+        // SPEC-7.5.5: the child exited 0 but left no usable credentials file. Show what was
+        // observed and leave the login-required gate as it was.
+        Ok(crate::claude_login::CodeOutcome::Failed(observed)) => {
+            render_settings_full(
+                &s,
+                StatusCode::UNPROCESSABLE_ENTITY,
+                None,
+                None,
+                None,
+                Some(observed),
+                None,
+            )
+            .await
+        }
         // The CLI refused the code and is still waiting: show its wording and
         // leave the session open for another paste.
         Ok(crate::claude_login::CodeOutcome::Retry(msg)) => {
@@ -13690,7 +13704,10 @@ mod tests {
                  echo \"If the browser didn't open, visit: https://claude.com/cai/oauth/authorize?code=true&state=s\"\n\
                  printf 'Paste code here if prompted > '\n\
                  read code\n\
-                 if [ \"$code\" = \"good-code\" ]; then exit 0; fi\n\
+                 if [ \"$code\" = \"good-code\" ]; then\n\
+                 printf '{\"claudeAiOauth\":{\"expiresAt\":4102444800000}}' > \"$CLAUDE_CONFIG_DIR/.credentials.json\"\n\
+                 exit 0\n\
+                 fi\n\
                  echo 'Invalid code.' >&2\n\
                  sleep 30\n",
             );
@@ -13719,6 +13736,61 @@ mod tests {
             assert!(
                 !gate.is_login_required(),
                 "a completed sign-in must clear login-required"
+            );
+        }
+
+        /// SPEC-7.5.5: a child that exits 0 without leaving a usable credentials file renders a
+        /// `422` naming what was observed and leaves login-required tripped.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn a_sign_in_with_no_usable_credentials_file_keeps_login_required() {
+            let tmp = tempfile::tempdir().unwrap();
+            let gate = crate::readiness::ReadinessGate::new(
+                tempfile::tempdir().unwrap().path().to_path_buf(),
+                None,
+            );
+            gate.trip_login_required(
+                "OAuth session expired",
+                "invocation",
+                crate::readiness::CredentialSource::Login,
+            );
+            let base = web_state_with_readiness(tmp.path(), gate.clone()).await;
+            let stub = tmp.path().join("claude-stub");
+            crate::testutil::write_stub(
+                &stub,
+                "#!/bin/sh\n\
+                 echo \"If the browser didn't open, visit: https://claude.com/cai/oauth/authorize?code=true&state=s\"\n\
+                 printf 'Paste code here if prompted > '\n\
+                 read code\n\
+                 exit 0\n",
+            );
+            let s = WebState {
+                api: Arc::new(AppState {
+                    claude_login: Some(Arc::new(crate::claude_login::LoginBroker::new())),
+                    claude_binary: stub.to_str().unwrap().to_string(),
+                    agent_config_dir: Some(tmp.path().to_path_buf()),
+                    ..(*base.api).clone()
+                }),
+                ..base
+            };
+            auth_login_start(State(s.clone())).await.unwrap();
+            let resp = auth_login_code(
+                State(s.clone()),
+                Form(AuthCodeForm {
+                    code: "any".to_string(),
+                }),
+            )
+            .await
+            .unwrap();
+            assert_eq!(resp.status(), StatusCode::UNPROCESSABLE_ENTITY);
+            let html = body_string(resp).await;
+            assert!(
+                html.contains("did not leave a usable credentials file"),
+                "{html}"
+            );
+            assert!(html.contains("is missing"), "{html}");
+            assert!(
+                gate.is_login_required(),
+                "an unverified sign-in must not clear login-required"
             );
         }
 

@@ -2482,14 +2482,44 @@ async fn login_probe_loop(
     if agent_config_dir.as_os_str().is_empty() {
         return;
     }
+    let mut watch = ProbeWatch::default();
     loop {
-        login_probe_tick(&readiness, &claude_binary, &agent_config_dir, &api_key).await;
+        login_probe_tick(
+            &readiness,
+            &claude_binary,
+            &agent_config_dir,
+            &api_key,
+            &mut watch,
+        )
+        .await;
         let interval = if readiness.is_login_required() {
             LOGIN_PROBE_INTERVAL_LOGIN_REQUIRED_SECS
         } else {
             LOGIN_PROBE_INTERVAL_READY_SECS
         };
         tokio::time::sleep(std::time::Duration::from_secs(interval)).await;
+    }
+}
+
+/// SPEC-7.4.2: what the probe loop remembers between passes so it logs a change once, not every pass.
+#[derive(Default)]
+struct ProbeWatch {
+    last_outcome: Option<&'static str>,
+    last_siblings: Vec<PathBuf>,
+}
+
+impl ProbeWatch {
+    /// True when `outcome` differs from the previous pass's.
+    fn outcome_changed(&mut self, outcome: &'static str) -> bool {
+        self.last_outcome.replace(outcome) != Some(outcome)
+    }
+
+    /// True when `newer_tmp` is non-empty and is not the set already reported.
+    fn siblings_changed(&mut self, newer_tmp: &[crate::service_auth::TmpSibling]) -> bool {
+        let now: Vec<PathBuf> = newer_tmp.iter().map(|t| t.path.clone()).collect();
+        let changed = !now.is_empty() && now != self.last_siblings;
+        self.last_siblings = now;
+        changed
     }
 }
 
@@ -2506,6 +2536,7 @@ async fn login_probe_tick(
     claude_binary: &str,
     agent_config_dir: &Path,
     api_key: &crate::service_auth::ApiKeyHandle,
+    watch: &mut ProbeWatch,
 ) {
     let check = readiness.check();
     if check.kind == Some(crate::readiness::NotReadyKind::NoCredential) {
@@ -2521,9 +2552,26 @@ async fn login_probe_tick(
     let key_given = key.is_some();
     let binary = claude_binary.to_string();
     let dir = agent_config_dir.to_path_buf();
-    let outcome = crate::blocking::in_place(move || {
-        crate::service_auth::probe_claude_login(&binary, &dir, key.as_deref())
+    let (outcome, file) = crate::blocking::in_place(move || {
+        let outcome = crate::service_auth::probe_claude_login(&binary, &dir, key.as_deref());
+        (outcome, crate::service_auth::inspect_credentials(&dir))
     });
+    let credential = crate::readiness::CredentialSource::in_use(key_given);
+    let name = match &outcome {
+        crate::service_auth::LoginProbeOutcome::LoggedIn => "logged_in",
+        crate::service_auth::LoginProbeOutcome::LoggedOut => "logged_out",
+        crate::service_auth::LoginProbeOutcome::Indeterminate(_) => "indeterminate",
+    };
+    if watch.outcome_changed(name) {
+        info!(
+            outcome = name,
+            credential = credential.as_str(),
+            "Claude login probe outcome changed"
+        );
+    }
+    if watch.siblings_changed(&file.newer_tmp) {
+        warn!(state = %file.describe(), "a .credentials.json.tmp.* file is newer than .credentials.json");
+    }
     match outcome {
         crate::service_auth::LoginProbeOutcome::LoggedOut => {
             readiness.trip_login_required(
@@ -2902,6 +2950,41 @@ mod tests {
         );
     }
 
+    /// SPEC-7.4.2: an outcome is reported only when it differs from the previous pass's.
+    #[test]
+    fn a_probe_outcome_is_reported_only_when_it_changes() {
+        let mut w = ProbeWatch::default();
+        assert!(w.outcome_changed("logged_in"), "the first pass reports");
+        assert!(!w.outcome_changed("logged_in"));
+        assert!(w.outcome_changed("logged_out"));
+        assert!(w.outcome_changed("indeterminate"));
+        assert!(w.outcome_changed("logged_in"));
+    }
+
+    /// SPEC-7.4.2: a newer tmp sibling warns once per distinct set, and a set that goes away
+    /// and returns warns again.
+    #[test]
+    fn a_newer_tmp_sibling_warns_once_per_distinct_set() {
+        let sib = |name: &str| crate::service_auth::TmpSibling {
+            path: PathBuf::from(format!("/d/.credentials.json.tmp.{name}")),
+            modified: None,
+            size: 1,
+        };
+        let mut w = ProbeWatch::default();
+        assert!(!w.siblings_changed(&[]), "no siblings, no warning");
+        assert!(w.siblings_changed(&[sib("a")]));
+        assert!(
+            !w.siblings_changed(&[sib("a")]),
+            "the same set is not repeated"
+        );
+        assert!(w.siblings_changed(&[sib("a"), sib("b")]), "a new set warns");
+        assert!(!w.siblings_changed(&[]));
+        assert!(
+            w.siblings_changed(&[sib("a")]),
+            "a returning set warns again"
+        );
+    }
+
     /// A `loggedIn: false` probe trips the gate; a subsequent
     /// `loggedIn: true` clears it.
     #[tokio::test]
@@ -2914,7 +2997,14 @@ mod tests {
         let stub = tmp.path().join("claude-stub.sh");
         crate::testutil::write_stub(&stub, "#!/bin/sh\nprintf '%s' '{\"loggedIn\":false}'\n");
         let key: crate::service_auth::ApiKeyHandle = Arc::new(std::sync::RwLock::new(None));
-        login_probe_tick(&readiness, stub.to_str().unwrap(), tmp.path(), &key).await;
+        login_probe_tick(
+            &readiness,
+            stub.to_str().unwrap(),
+            tmp.path(),
+            &key,
+            &mut ProbeWatch::default(),
+        )
+        .await;
         assert!(!readiness.check().ready);
         assert_eq!(
             readiness.check().kind,
@@ -2922,7 +3012,14 @@ mod tests {
         );
 
         crate::testutil::write_stub(&stub, "#!/bin/sh\nprintf '%s' '{\"loggedIn\":true}'\n");
-        login_probe_tick(&readiness, stub.to_str().unwrap(), tmp.path(), &key).await;
+        login_probe_tick(
+            &readiness,
+            stub.to_str().unwrap(),
+            tmp.path(),
+            &key,
+            &mut ProbeWatch::default(),
+        )
+        .await;
         assert!(readiness.check().ready);
     }
 
@@ -2939,14 +3036,28 @@ mod tests {
 
         let stub = tmp.path().join("claude-stub.sh");
         crate::testutil::write_stub(&stub, "#!/bin/sh\nprintf '%s' '{\"loggedIn\":false}'\n");
-        login_probe_tick(&readiness, stub.to_str().unwrap(), tmp.path(), &key).await;
+        login_probe_tick(
+            &readiness,
+            stub.to_str().unwrap(),
+            tmp.path(),
+            &key,
+            &mut ProbeWatch::default(),
+        )
+        .await;
         assert_eq!(
             readiness.check().login_credential,
             Some(crate::readiness::CredentialSource::ApiKey)
         );
 
         crate::testutil::write_stub(&stub, "#!/bin/sh\nprintf '%s' '{\"loggedIn\":true}'\n");
-        login_probe_tick(&readiness, stub.to_str().unwrap(), tmp.path(), &key).await;
+        login_probe_tick(
+            &readiness,
+            stub.to_str().unwrap(),
+            tmp.path(),
+            &key,
+            &mut ProbeWatch::default(),
+        )
+        .await;
         assert!(
             !readiness.check().ready,
             "a probe reporting loggedIn must leave an API-key trip in place"
@@ -2972,7 +3083,14 @@ mod tests {
         // panicking, so this alone would not prove the skip. The real proof is
         // the kind staying `NoCredential` (a probe outcome never sets that
         // kind) with no `login_required` state ever appearing.
-        login_probe_tick(&readiness, "/nonexistent/claude-binary", tmp.path(), &key).await;
+        login_probe_tick(
+            &readiness,
+            "/nonexistent/claude-binary",
+            tmp.path(),
+            &key,
+            &mut ProbeWatch::default(),
+        )
+        .await;
         assert!(!readiness.is_login_required());
         assert_eq!(
             readiness.check().kind,
@@ -2990,7 +3108,14 @@ mod tests {
         crate::testutil::write_stub(&stub, "#!/bin/sh\nprintf 'garbage'\nexit 1\n");
         let key: crate::service_auth::ApiKeyHandle = Arc::new(std::sync::RwLock::new(None));
 
-        login_probe_tick(&readiness, stub.to_str().unwrap(), tmp.path(), &key).await;
+        login_probe_tick(
+            &readiness,
+            stub.to_str().unwrap(),
+            tmp.path(),
+            &key,
+            &mut ProbeWatch::default(),
+        )
+        .await;
         assert!(readiness.check().ready, "unchanged: still ready");
         assert!(!readiness.is_login_required());
     }
