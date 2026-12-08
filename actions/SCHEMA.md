@@ -14,22 +14,22 @@ attempt caps, timeouts, and a cost-based usage check. The action YAML supplies e
 ## File shape
 
 ```yaml
-name: <kebab-id>            # required
-kind: scripted              # optional: scripted (default) | youtrack | closed-issue-summary
-enabled: true               # optional, default true; false skips the action in the scheduler
-workdir_base: /path/to/dir  # optional, overrides $CLAUDE_RUN_WORKDIR_BASE for this action
-link_template: https://tracker.example.com/issue/{key}  # optional override; {key} -> job key (render_link). Default for YouTrack actions: the Settings -> Auth card's YouTrack URL + /issue/{key}. Drives every tracker-keyed job-key link in the web UI: the run-detail tables, the Dashboard's dependency-gate and attempt-cap banners (Issue/Job columns and the gate's blocker keys), /logs (Context column and the row's own key inside Message), the usage report's Job key column, and the job stream page's heading/breadcrumb.
+name: <kebab-id> # required
+kind: scripted # optional: scripted (default) | youtrack | closed-issue-summary
+enabled: true # optional, default true; false skips the action in the scheduler
+workdir_base: /path/to/dir # optional, overrides $CLAUDE_RUN_WORKDIR_BASE for this action
+link_template: https://tracker.example.com/issue/{key} # optional override; {key} -> job key (render_link). Default for YouTrack actions: the Settings -> Auth card's YouTrack URL + /issue/{key}. Drives every tracker-keyed job-key link in the web UI: the run-detail tables, the Dashboard's dependency-gate and attempt-cap banners (Issue/Job columns and the gate's blocker keys), /logs (Context column and the row's own key inside Message), the usage report's Job key column, and the job stream page's heading/breadcrumb.
 input:
-  command: |                # required, nu snippet, stdout = JSON array
+  command: | # required, nu snippet, stdout = JSON array
     #!/usr/bin/env nu
     ...
-dedup_key: <field>          # optional, job field used to track attempts
-filter: |                   # optional, nu snippet; exit non-zero to skip job
+dedup_key: <field> # optional, job field used to track attempts
+filter: | # optional, nu snippet; exit non-zero to skip job
   ...
 pre: # optional, ordered list of nu snippets
   - |
     ...
-prompt: |                   # required, nu snippet that returns the prompt string
+prompt: | # required, nu snippet that returns the prompt string
   ...
 claude: # optional, all keys optional
   cwd: ...
@@ -37,28 +37,28 @@ claude: # optional, all keys optional
   permission_mode: acceptEdits
   model: opus
   effort: high
-  autocompact: 200000       # compaction window: auto, or 100000-1000000 tokens
+  autocompact: 200000 # compaction window: auto, or 100000-1000000 tokens
 post: # optional, ordered list of nu snippets
   - |
     ...
 output:
-  file: <name>.log          # optional, appended JSONL of per-job outcomes
+  file: <name>.log # optional, appended JSONL of per-job outcomes
 limits: # optional per-action overrides of the built-in defaults
   max_attempts_per_key: 3
   max_runs_per_day: 20
   claude_timeout_seconds: 600
   review_timeout_seconds: 1800
   daily_budget_usd: 5.00
-  run_budget_usd: 5.00      # spend ceiling for ONE run; unset = daily_budget_usd
+  run_budget_usd: 5.00 # spend ceiling for ONE run; unset = daily_budget_usd
   budget_warn_fraction: 0.8 # warn once at this fraction of run_budget_usd
   max_issues_per_run: 25
 concurrency: # optional; default is strictly sequential
-  max_parallel: 1           # distinct-key jobs in flight at once, daemon-wide (default 1)
-  key: [ project, repo, workflow ]   # job fields composing the concurrency key
-  max_ci_in_flight_per_repo: 3       # runner PRs per repo with CI pending at once; 0 = no cap
+  max_parallel: 1 # distinct-key jobs in flight at once, daemon-wide (default 1)
+  key: [project, repo, workflow] # job fields composing the concurrency key
+  max_ci_in_flight_per_repo: 3 # runner PRs per repo with CI pending at once; 0 = no cap
 schedule: # optional; omit for trigger-only (manual)
-  kind: interval            # interval | cron | manual
-  spec: 30m                 # interval/cron spec; omit for manual
+  kind: interval # interval | cron | manual
+  spec: 30m # interval/cron spec; omit for manual
 ```
 
 ## Script fields: `run` / `shell`
@@ -72,7 +72,7 @@ The script-bearing fields (`input.command`, `filter`, each `pre`, `prompt`, each
 name resolved on `PATH` (no arguments); e.g. `nu`, `bash`, `sh`.
 
 ```yaml
-filter: exit 0                 # string form, runs with nu
+filter: exit 0 # string form, runs with nu
 
 prompt: # mapping form
   run: |
@@ -80,7 +80,7 @@ prompt: # mapping form
   shell: nu
 
 pre:
-  - run: |                     # this step runs with bash
+  - run: | # this step runs with bash
       set -euo pipefail
       echo "$job" | jq -r .id
     shell: bash
@@ -119,7 +119,7 @@ The dispatch discriminator. Selects how the runner executes the action:
   block.
 - `closed-issue-summary`: a built-in Rust handler that counts and lists every issue closed in a rolling window across a
   configured project list, files that report as a new issue, and hangs it off a nominated parent as a subtask.
-The automation used as a reporting tool rather than as an issue worker: it clones no repository, starts
+  The automation used as a reporting tool rather than as an issue worker: it clones no repository, starts
   no agent session, and opens no pull request. Config only, supplying a typed
   [`native`](#native-record-required-for-native-kinds) block.
 
@@ -149,15 +149,15 @@ level of the action, not inside `native`.
 kind: youtrack
 native:
   youtrack:
-    base_url: https://yt.example          # optional; required when token_ref is set
-    token_ref: yt-prod                    # optional; name of an encrypted secret
-    query: "-Resolved AI Agent: Queued"   # issues to pick up; may reference {{audit_project}}
-    custom_field: "AI Agent"              # field holding the state machine
-    audit_project: AUDIT                  # optional; substituted for {{audit_project}} in query
-    audit_target_type: Epic               # optional; substituted for {{audit_target_type}} in the audit preset's S1 step
-    assignee: octocat                     # optional; assign the issue on pickup (login, me, or unassigned)
-    prompt_preset: default                # optional; built-in prompt used when `prompt` is unset: default | audit
-    prompt: |                             # optional; full-replacement override, wins over prompt_preset
+    base_url: https://yt.example # optional; required when token_ref is set
+    token_ref: yt-prod # optional; name of an encrypted secret
+    query: "-Resolved AI Agent: Queued" # issues to pick up; may reference {{audit_project}}
+    custom_field: "AI Agent" # field holding the state machine
+    audit_project: AUDIT # optional; substituted for {{audit_project}} in query
+    audit_target_type: Epic # optional; substituted for {{audit_target_type}} in the audit preset's S1 step
+    assignee: octocat # optional; assign the issue on pickup (login, me, or unassigned)
+    prompt_preset: default # optional; built-in prompt used when `prompt` is unset: default | audit
+    prompt: | # optional; full-replacement override, wins over prompt_preset
       Work issue {{key}}: {{summary}}
       Repo cloned at {{workdir}} ({{clone_url}}).
     states: # AI Agent / State labels the handler drives
@@ -166,74 +166,76 @@ native:
       code_review: Code Review
       needs_review: Needs Review
       failed: Failed
-      done: Done                          # unused unless a no_code label falls back to it (states.no_code)
-      in_progress: In Progress            # the standard State field value set in pre
-      state_done: Done                    # deprecated and ignored; a YouTrack workflow
-                                           # resolves the issue on merge, not the runner
-    automerge:                            # optional; CI-gated automerge of the opened PR
-      enabled: false                      # off by default; finalize stops at Code Review either way.
-                                           # when true, a later success/recover webhook event merges
-                                           # once checks are green (finalize never polls);
-                                           # merging writes no State or AI Agent field
-      finalize_status_timeout_secs: 10    # bound on finalize's one status read; a PR already green
-                                           # merges in the same tick; 0 skips that read
-      branch_up_to_date: match_forge       # match_forge (default) | require | dont_require;
-                                           # whether a behind-base PR must update from base
-                                           # before automerging it
-    dependencies:                         # optional; pre-clone dependency gate
-      enabled: true                       # on by default; false makes the gate a no-op
-      recheck_timeout: 5m                 # backoff before a blocked issue is re-evaluated
-      block_on:                           # direction-resolved link verbs that block
-        - depends on                      # Depend INWARD: an open blocker gates this issue
-        - parent for                      # Subtask OUTWARD: an open child gates this parent
-      block_cross_project: true           # false: a link to an issue in another project never blocks
-    tags:                                 # optional; tags written alongside an AI Agent value
-      needs_info: Needs-Info              # tag added with the needs-review-marker park; empty writes no tag
-    install_hooks: true                   # optional; install the clone's git hooks in pre
+      done: Done # unused unless a no_code label falls back to it (states.no_code)
+      in_progress: In Progress # the standard State field value set in pre
+      state_done: Done # deprecated and ignored; a YouTrack workflow
+    # resolves the issue on merge, not the runner
+    automerge: # optional; CI-gated automerge of the opened PR
+      enabled: false # off by default; finalize stops at Code Review either way.
+      # when true, a later success/recover webhook event merges
+      # once checks are green (finalize never polls);
+      # merging writes no State or AI Agent field
+      finalize_status_timeout_secs: 10 # bound on finalize's one status read; a PR already green
+      # merges in the same tick; 0 skips that read
+      branch_up_to_date: match_forge # match_forge (default) | require | dont_require;
+    # whether a behind-base PR must update from base
+    # before automerging it
+    dependencies: # optional; pre-clone dependency gate
+      enabled: true # on by default; false makes the gate a no-op
+      recheck_timeout: 5m # backoff before a blocked issue is re-evaluated
+      block_on: # direction-resolved link verbs that block
+        - depends on # Depend INWARD: an open blocker gates this issue
+        - parent for # Subtask OUTWARD: an open child gates this parent
+      block_cross_project: true # false: a link to an issue in another project never blocks
+      settle_parked: false # true: an open blocker parked at needs-review/failed does not block
+    tags: # optional; tags written alongside an AI Agent value
+      needs_info: Needs-Info # tag added with the needs-review-marker park; empty writes no tag
+    install_hooks: true # optional; install the clone's git hooks in pre
   forgejo:
-    base_url: https://forge.example       # optional; default derives host per issue VCS
-    token_ref: fj-prod                    # optional; name of an encrypted secret
-    pr_strategy: branch                   # optional; branch (default) | agit
-  github:                                 # optional; all fields default
-    hosts:                                # extra GitHub hosts beyond github.com (GHE)
+    base_url: https://forge.example # optional; default derives host per issue VCS
+    token_ref: fj-prod # optional; name of an encrypted secret
+    pr_strategy: branch # optional; branch (default) | agit
+  github: # optional; all fields default
+    hosts: # extra GitHub hosts beyond github.com (GHE)
       - ghe.example.com
-    mcp_endpoint: https://api.githubcopilot.com/mcp/  # override the remote GitHub MCP URL
-    token_ref: gh-prod                    # optional; name of an encrypted secret (GitHub PAT)
+    mcp_endpoint: https://api.githubcopilot.com/mcp/ # override the remote GitHub MCP URL
+    token_ref: gh-prod # optional; name of an encrypted secret (GitHub PAT)
 ```
 
-| Key                     | Default                            | Meaning                                                                                             |
-|-------------------------|------------------------------------|-----------------------------------------------------------------------------------------------------|
-| `youtrack.base_url`     | host-configured `yt`               | YouTrack base URL. Required when `token_ref` is set (the injected `yt` config needs a `url`).       |
-| `youtrack.token_ref`    | none                               | Name of an encrypted secret holding the YouTrack API token. `None` uses host `yt` auth. |
-| `youtrack.query`        | `-Resolved AI Agent: Queued`       | Issue query selecting the jobs this action picks up. May contain the literal placeholder `{{audit_project}}`, substituted with `audit_project` by [`YoutrackSource::resolved_query`] before the query reaches `yt`; `query` itself keeps the placeholder on disk, so saving the action never freezes in a resolved literal. Two youtrack actions must never both match one issue: they poll on the same interval, so the winner is a race and the loser's repo or prompt is the wrong one. The shipped set partitions on project plus tag: `audit-run.yml` selects `-Resolved AI Agent: Queued project: {{audit_project}} tag: Audit-*` (the YouTrack workflow tags the daily audit parent and every per-target Epic `Audit-<Type>`), `youtrack-public.yml` selects the public-repo projects outright, `project: SF, SFT and -Resolved AI Agent: Queued` (`repo_tracker_refs: false`, see below), and `youtrack.yml` selects the exact complement of both, `(project: -{{audit_project}} or tag: -Audit-*) and project: -SF, -SFT and -Resolved AI Agent: Queued`. Two syntax rules: YouTrack rejects `-project: AUDIT` as a parse error, so the negation goes on the value, and a parenthesized group must be followed by an explicit `and` (`#Unresolved (a or b)` is rejected). |
-| `youtrack.custom_field` | `AI Agent`                         | Custom field holding the AI Agent state machine.                                                    |
-| `youtrack.audit_project` | `AUDIT`                           | Short name of the audit project. Substituted for every `{{audit_project}}` placeholder in `query`. The shipped `audit-run.yml` and `youtrack.yml` both carry this field set to the same value; changing the audit project's short name means editing it in both files instead of hand-editing the literal project key inside each query string, and `shipped_youtrack_actions_partition_audit_issues` in `src/action.rs` proves the exact-complement property for the default and for one non-default key. Omitted on serialize when `AUDIT`. Editable in the structured web form ("Audit project"). |
-| `youtrack.audit_target_type` | `Epic`                        | Type that identifies a per-target audit run in the `audit` prompt preset's S1 step, substituted for every `{{audit_target_type}}` placeholder in the prompt. A deployment that reserves `Epic` for some other purpose sets this to `Story` instead; the daily parent run's own `Type: Task` check is unaffected. Omitted on serialize when `Epic`. Editable in the structured web form ("Audit target type"). |
-| `youtrack.assignee`     | none                               | Optional Assignee set on the issue during pickup. A literal `yt` assignee argument: a login, `me`, or `unassigned`. When unset (default), the Assignee is never touched. An assignee write failure aborts pickup before the clone. Editable in the structured web form. |
-| `youtrack.prompt`       | none                               | Full-replacement agent prompt override. Resolution order: this text when set, otherwise the built-in preset named by `prompt_preset`. When set, the text fully replaces the preset (so the operator owns the runner contract: the commit body used as the PR description (the runner joins any hard-wrapped prose lines back together before posting it), ending with the bare `#<KEY>` line alone, the `.claude-run-needs-review` / `.claude-run-skip-attempt` blocker markers, the `.claude-run-no-code-change` no-code marker, no push / no PR, no history rewriting on the feature branch (no `reset` / `--amend` / `rebase` / `filter-branch` / force push, since the checkpoint-push watcher above may already have published a commit), and whichever tracker writes the operator chooses to permit), and it no longer changes when the binary's preset improves. Editable in the structured web form, which shows the prompt source (`override` or `builtin:<preset>`) and stores no override when the text equals the action's preset. See the placeholders below. |
-| `youtrack.prompt_preset` | `default`                         | Built-in prompt used when `prompt` is unset. `default` is the engineering prompt (`default_youtrack_prompt`, `src/native/youtrack.rs`); `audit` is the scheduled-audit prompt (`default_audit_prompt`, `src/native/audit_prompt.rs`), selected by `actions/audit-run.yml`. Preset text is compiled into the binary, so an upgrade updates it. Omitted on serialize when `default`. Any other value is rejected at load, naming `native.youtrack.prompt_preset`. No structured-form UI; the value is carried forward across form saves. `claude-run action show <name>` prints `prompt_source` (`override`, `builtin:default`, `builtin:audit`) and `prompt_preset` read from the YAML. |
-| `youtrack.write_projects` | empty                            | Projects the agent may create issues in for a descoped piece of the triggering issue, and the fallback for an out-of-scope bug when no project or more than one project binds the buggy repo; rendered into the prompt as `{{write_projects}}`. Empty (the default) resolves to the **triggering issue's own project**, so filing a deferred item satisfies the `No orphan notes` rule with no site-specific configuration and none is baked into the binary. The list is a prompt instruction, not an enforced grant: the hard boundary is the YouTrack token's own permissions. Exposed in the structured editor as a comma-separated "Write projects" field. |
-| `youtrack.states.*`     | see above                          | Labels the handler reads/writes for each AI Agent / State value. `done` is unused except as the fallback default for `states.no_code`; the runner writes no `State` or `AI Agent` on merge, whether by automerge or otherwise, whether through the webhook or the reconciler (a YouTrack workflow resolves the issue instead). |
-| `youtrack.states.state_done` | `Done`                        | **Deprecated and ignored:** the runner no longer writes `State` on merge; a YouTrack workflow resolves the issue instead. Still parsed (an action file setting it still loads) but otherwise ignored, with one deprecation warning at load when it is set away from its default. Saving the action's structured form resets it to the default; absent from the structured web editor. |
-| `youtrack.states.no_code` | the `done` label                 | AI Agent label set when a successful run deliberately produced no commits and left `.claude-run-no-code-change`. Defaults to whatever `states.done` is, because there is no PR for a human to review. `State` is left untouched, so the issue stays In Progress until a human closes it. Exposed in the structured editor as the "No-code label" field, blank meaning inherit the Done label. |
-| `youtrack.automerge.enabled` | `false`                       | Master switch for CI-gated automerge. When `false`, the PR is never merged by the runner (unchanged behavior). When `true`, `finalize` still stops at Code Review immediately; the merge happens later, normally driven by a `success`/`recover` Action-run webhook event and, if that event is missed, by the reconciler's own periodic pass - the webhook is a low-latency trigger, not the only one. |
-| `youtrack.automerge.finalize_status_timeout_secs` | `10`     | when automerge is enabled, `finalize` makes ONE PR status read right after promoting a successful run's PR, bounded by this many seconds, and merges the PR in the same tick when its checks are already `success`, its branch is not behind base and it is mergeable. Any other answer, a read error, or a read slower than this leaves the PR at Code Review for the webhook and reconciler. `0` skips the read. Not a structured-form input; a form save keeps the value on disk. |
-| `youtrack.automerge.branch_up_to_date` | `match_forge`     | Whether a green, mergeable, behind-base PR must update from base before automerging. `match_forge` (default) asks the forge's own branch-protection rule for the PR's base branch (Forgejo: `block_on_outdated_branch`; GitHub always answers "no rule", so this behaves like `dont_require` there) and treats "no rule" or a backend with no answer as `dont_require`. `require` always updates the branch from base first (the pre-setting behavior). `dont_require` always merges a green, mergeable PR directly, even behind base. Applied identically by `finalize`'s own merge, the webhook decision, and the reconciler. A forge read failure leaves the PR at Code Review rather than guessing. Editable in the structured web form ("Branch must be up to date before automerging"). |
-| `youtrack.automerge.wait_seconds` | `1800`                   | **Deprecated:** the runner no longer polls, so this is parsed (an action file setting it still loads) but otherwise ignored; setting it away from its default logs one deprecation warning at load. Saving the action's structured form resets it to the default. |
-| `youtrack.automerge.check_interval_seconds` | `30`           | **Deprecated:** same as `wait_seconds`.                                                  |
-| `youtrack.dependencies.enabled` | `true`                    | Master switch for the pre-clone dependency gate. When `true`, a queued issue with any unmet dependency is left Queued (not cloned, no claude spend) and re-evaluated after `recheck_timeout`. When `false`, the gate is a no-op and pickup proceeds exactly as before. See [Pre-clone dependency gate](#pre-clone-dependency-gate). Editable in the structured web form. |
-| `youtrack.dependencies.recheck_timeout` | `5m`              | Humantime backoff before a blocked issue is re-evaluated. While the window is open the issue stays Queued with no `yt` read and no comment (no per-poll spam). Validated at action load, and by the structured web form on save. |
-| `youtrack.dependencies.block_on` | `["depends on", "parent for"]` | Direction-resolved link verbs that block. A queued issue is blocked when it has any link whose `verb` is listed here and whose target is unresolved. The defaults block `depends on` (Depend INWARD, an open blocker) and `parent for` (Subtask OUTWARD, an open child); the reverse verbs `is required for` and `subtask of` never block. Editable in the structured web form as a comma-separated list. |
-| `youtrack.dependencies.block_cross_project` | `true`        | When `false`, a link to an issue in a different project (compared by key prefix: `ALPHA` in `ALPHA-12`) never blocks, whatever its verb. `actions/audit-run.yml` sets it: an audit Epic in `AUDIT` is `parent for` the findings it filed into other projects, and must not wait on them. Editable in the structured web form. |
-| `youtrack.tags.needs_info` | `Needs-Info`                  | Tag attached (`yt issue tag add <key> <tag> --create`) alongside the `Needs Review` AI Agent value, when the agent itself parked the issue via `.claude-run-needs-review` and when a split-only attempt produced under two pieces or a piece over the session timeout (`SPEC-3.12.8`). The attempt-cap park and the in-run claude timeout/cancel park also set `Needs Review`, but never write this tag; neither does a normal or no-code completion. Empty disables the tag write. A failed tag write is logged and does not block the `AI Agent` write. Editable in the structured web form as "Needs-Info tag". |
-| `youtrack.install_hooks` | `true`                        | Install the repo's own git hooks (`just install-hooks`, when the clone has that recipe) during `run_pre`. `false` skips the install and logs the skip at `info`, naming the action and the issue key. Disabling this skips `just install-hooks` on the clone: the agent's commits are then not checked locally by the repo's pre-commit and pre-push hooks, so a failing check is only caught by the post-run verification gate or CI, after the attempt has already spent its time and cost. The `SPEC-3.3.20` through `SPEC-3.3.25` verification gate is unaffected either way. Omitted on serialize when `true`. Editable in the structured web form as "Git hooks". |
-| `youtrack.repo_tracker_refs` | `true`                    | Allow a bare tracker key (`[A-Z][A-Z0-9]*-[0-9]+`) into this repo's branch name, commit messages, or PR title/body. `true` (default) is today's behavior, unchanged. Set `false` for an action whose target repo is public: before every checkpoint push and before the final PR open, the handler scans the branch name, every commit on the branch ahead of base, and the PR title/body for a bare tracker key; a hit aborts the run, pushes nothing further, opens no PR, and parks the issue Needs Review naming the offending text and where it was found, instead of publishing it. The triggering issue still gets its PR link through the runner's own YouTrack comment (never repo text), and CI-fix escalation still finds the owning issue through the `agent_pull_requests.issue_key` column populated directly, so neither needs the key to appear in the repo. The shipped `actions/youtrack-public.yml` sets this `false` for the `SF`/`SFT` projects. Omitted on serialize when `true`. No structured-form UI; a form save keeps the value on disk. |
-| `forgejo.base_url`      | per-issue VCS host                 | Forgejo base URL.                                                                                   |
-| `forgejo.token_ref`     | none                               | Name of an encrypted secret holding the Forgejo API token. `None` uses host `fj` auth. The token must carry the **`write:repository`** and **`write:issue`** scopes (see [Forgejo token scopes](#forgejo-token-scopes)). |
-| `forgejo.pr_strategy`   | `branch`                           | PR-creation strategy. `branch`: resolve the feature branch by name (independent of the current `HEAD`), push it as `git push --set-upstream origin <branch>:<branch>`, and open the PR over the API with an explicit `--head`, so the PR stays mergeable and updatable. `agit`: `fj pr create -aA`, a branchless PR whose head lives only at `refs/pull/<N>/head` and loses its merge button if it falls behind an up-to-date base. The selected strategy is authoritative (no silent cross-strategy fallback). Both strategies are gated by the same pre-dispatch ahead check: PR creation is attempted only when exactly one local branch has commits ahead of the base, so a run that produced no commits fails loudly instead of opening an empty PR. |
-| `github.hosts`          | empty                              | Extra GitHub host(s) beyond `github.com` to treat as GitHub (e.g. GitHub Enterprise). Bare hosts.   |
-| `github.mcp_endpoint`   | `https://api.githubcopilot.com/mcp/` | Remote GitHub MCP endpoint used to open the PR (no local server to install).                      |
-| `github.token_ref`      | none                               | Name of an encrypted secret holding the GitHub PAT. `None` falls back to the daemon's own GitHub service login, resolved lazily via `gh auth token --hostname <host>`. A fine-grained PAT is enough for this field, but GitHub automerge never reads it (see "CI-gated automerge"). |
+| Key                                               | Default                              | Meaning                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            |
+| ------------------------------------------------- | ------------------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `youtrack.base_url`                               | host-configured `yt`                 | YouTrack base URL. Required when `token_ref` is set (the injected `yt` config needs a `url`).                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                      |
+| `youtrack.token_ref`                              | none                                 | Name of an encrypted secret holding the YouTrack API token. `None` uses host `yt` auth.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            |
+| `youtrack.query`                                  | `-Resolved AI Agent: Queued`         | Issue query selecting the jobs this action picks up. May contain the literal placeholder `{{audit_project}}`, substituted with `audit_project` by [`YoutrackSource::resolved_query`] before the query reaches `yt`; `query` itself keeps the placeholder on disk, so saving the action never freezes in a resolved literal. Two youtrack actions must never both match one issue: they poll on the same interval, so the winner is a race and the loser's repo or prompt is the wrong one. The shipped set partitions on project plus tag: `audit-run.yml` selects `-Resolved AI Agent: Queued project: {{audit_project}} tag: Audit-*` (the YouTrack workflow tags the daily audit parent and every per-target Epic `Audit-<Type>`), `youtrack-public.yml` selects the public-repo projects outright, `project: SF, SFT and -Resolved AI Agent: Queued` (`repo_tracker_refs: false`, see below), and `youtrack.yml` selects the exact complement of both, `(project: -{{audit_project}} or tag: -Audit-*) and project: -SF, -SFT and -Resolved AI Agent: Queued`. Two syntax rules: YouTrack rejects `-project: AUDIT` as a parse error, so the negation goes on the value, and a parenthesized group must be followed by an explicit `and` (`#Unresolved (a or b)` is rejected). |
+| `youtrack.custom_field`                           | `AI Agent`                           | Custom field holding the AI Agent state machine.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                   |
+| `youtrack.audit_project`                          | `AUDIT`                              | Short name of the audit project. Substituted for every `{{audit_project}}` placeholder in `query`. The shipped `audit-run.yml` and `youtrack.yml` both carry this field set to the same value; changing the audit project's short name means editing it in both files instead of hand-editing the literal project key inside each query string, and `shipped_youtrack_actions_partition_audit_issues` in `src/action.rs` proves the exact-complement property for the default and for one non-default key. Omitted on serialize when `AUDIT`. Editable in the structured web form ("Audit project").                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                               |
+| `youtrack.audit_target_type`                      | `Epic`                               | Type that identifies a per-target audit run in the `audit` prompt preset's S1 step, substituted for every `{{audit_target_type}}` placeholder in the prompt. A deployment that reserves `Epic` for some other purpose sets this to `Story` instead; the daily parent run's own `Type: Task` check is unaffected. Omitted on serialize when `Epic`. Editable in the structured web form ("Audit target type").                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                      |
+| `youtrack.assignee`                               | none                                 | Optional Assignee set on the issue during pickup. A literal `yt` assignee argument: a login, `me`, or `unassigned`. When unset (default), the Assignee is never touched. An assignee write failure aborts pickup before the clone. Editable in the structured web form.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            |
+| `youtrack.prompt`                                 | none                                 | Full-replacement agent prompt override. Resolution order: this text when set, otherwise the built-in preset named by `prompt_preset`. When set, the text fully replaces the preset (so the operator owns the runner contract: the commit body used as the PR description (the runner joins any hard-wrapped prose lines back together before posting it), ending with the bare `#<KEY>` line alone, the `.claude-run-needs-review` / `.claude-run-skip-attempt` blocker markers, the `.claude-run-no-code-change` no-code marker, no push / no PR, no history rewriting on the feature branch (no `reset` / `--amend` / `rebase` / `filter-branch` / force push, since the checkpoint-push watcher above may already have published a commit), and whichever tracker writes the operator chooses to permit), and it no longer changes when the binary's preset improves. Editable in the structured web form, which shows the prompt source (`override` or `builtin:<preset>`) and stores no override when the text equals the action's preset. See the placeholders below.                                                                                                                                                                                                        |
+| `youtrack.prompt_preset`                          | `default`                            | Built-in prompt used when `prompt` is unset. `default` is the engineering prompt (`default_youtrack_prompt`, `src/native/youtrack.rs`); `audit` is the scheduled-audit prompt (`default_audit_prompt`, `src/native/audit_prompt.rs`), selected by `actions/audit-run.yml`. Preset text is compiled into the binary, so an upgrade updates it. Omitted on serialize when `default`. Any other value is rejected at load, naming `native.youtrack.prompt_preset`. No structured-form UI; the value is carried forward across form saves. `claude-run action show <name>` prints `prompt_source` (`override`, `builtin:default`, `builtin:audit`) and `prompt_preset` read from the YAML.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                             |
+| `youtrack.write_projects`                         | empty                                | Projects the agent may create issues in for a descoped piece of the triggering issue, and the fallback for an out-of-scope bug when no project or more than one project binds the buggy repo; rendered into the prompt as `{{write_projects}}`. Empty (the default) resolves to the **triggering issue's own project**, so filing a deferred item satisfies the `No orphan notes` rule with no site-specific configuration and none is baked into the binary. The list is a prompt instruction, not an enforced grant: the hard boundary is the YouTrack token's own permissions. Exposed in the structured editor as a comma-separated "Write projects" field.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    |
+| `youtrack.states.*`                               | see above                            | Labels the handler reads/writes for each AI Agent / State value. `done` is unused except as the fallback default for `states.no_code`; the runner writes no `State` or `AI Agent` on merge, whether by automerge or otherwise, whether through the webhook or the reconciler (a YouTrack workflow resolves the issue instead).                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                     |
+| `youtrack.states.state_done`                      | `Done`                               | **Deprecated and ignored:** the runner no longer writes `State` on merge; a YouTrack workflow resolves the issue instead. Still parsed (an action file setting it still loads) but otherwise ignored, with one deprecation warning at load when it is set away from its default. Saving the action's structured form resets it to the default; absent from the structured web editor.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                              |
+| `youtrack.states.no_code`                         | the `done` label                     | AI Agent label set when a successful run deliberately produced no commits and left `.claude-run-no-code-change`. Defaults to whatever `states.done` is, because there is no PR for a human to review. `State` is left untouched, so the issue stays In Progress until a human closes it. Exposed in the structured editor as the "No-code label" field, blank meaning inherit the Done label.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                      |
+| `youtrack.automerge.enabled`                      | `false`                              | Master switch for CI-gated automerge. When `false`, the PR is never merged by the runner (unchanged behavior). When `true`, `finalize` still stops at Code Review immediately; the merge happens later, normally driven by a `success`/`recover` Action-run webhook event and, if that event is missed, by the reconciler's own periodic pass - the webhook is a low-latency trigger, not the only one.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            |
+| `youtrack.automerge.finalize_status_timeout_secs` | `10`                                 | when automerge is enabled, `finalize` makes ONE PR status read right after promoting a successful run's PR, bounded by this many seconds, and merges the PR in the same tick when its checks are already `success`, its branch is not behind base and it is mergeable. Any other answer, a read error, or a read slower than this leaves the PR at Code Review for the webhook and reconciler. `0` skips the read. Not a structured-form input; a form save keeps the value on disk.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                               |
+| `youtrack.automerge.branch_up_to_date`            | `match_forge`                        | Whether a green, mergeable, behind-base PR must update from base before automerging. `match_forge` (default) asks the forge's own branch-protection rule for the PR's base branch (Forgejo: `block_on_outdated_branch`; GitHub always answers "no rule", so this behaves like `dont_require` there) and treats "no rule" or a backend with no answer as `dont_require`. `require` always updates the branch from base first (the pre-setting behavior). `dont_require` always merges a green, mergeable PR directly, even behind base. Applied identically by `finalize`'s own merge, the webhook decision, and the reconciler. A forge read failure leaves the PR at Code Review rather than guessing. Editable in the structured web form ("Branch must be up to date before automerging").                                                                                                                                                                                                                                                                                                                                                                                                                                                                                      |
+| `youtrack.automerge.wait_seconds`                 | `1800`                               | **Deprecated:** the runner no longer polls, so this is parsed (an action file setting it still loads) but otherwise ignored; setting it away from its default logs one deprecation warning at load. Saving the action's structured form resets it to the default.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  |
+| `youtrack.automerge.check_interval_seconds`       | `30`                                 | **Deprecated:** same as `wait_seconds`.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            |
+| `youtrack.dependencies.enabled`                   | `true`                               | Master switch for the pre-clone dependency gate. When `true`, a queued issue with any unmet dependency is left Queued (not cloned, no claude spend) and re-evaluated after `recheck_timeout`. When `false`, the gate is a no-op and pickup proceeds exactly as before. See [Pre-clone dependency gate](#pre-clone-dependency-gate). Editable in the structured web form.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                           |
+| `youtrack.dependencies.recheck_timeout`           | `5m`                                 | Humantime backoff before a blocked issue is re-evaluated. While the window is open the issue stays Queued with no `yt` read and no comment (no per-poll spam). Validated at action load, and by the structured web form on save.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                   |
+| `youtrack.dependencies.block_on`                  | `["depends on", "parent for"]`       | Direction-resolved link verbs that block. A queued issue is blocked when it has any link whose `verb` is listed here and whose target is unresolved. The defaults block `depends on` (Depend INWARD, an open blocker) and `parent for` (Subtask OUTWARD, an open child); the reverse verbs `is required for` and `subtask of` never block. Editable in the structured web form as a comma-separated list.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                          |
+| `youtrack.dependencies.block_cross_project`       | `true`                               | When `false`, a link to an issue in a different project (compared by key prefix: `ALPHA` in `ALPHA-12`) never blocks, whatever its verb. `actions/audit-run.yml` sets it: an audit Epic in `AUDIT` is `parent for` the findings it filed into other projects, and must not wait on them. Editable in the structured web form.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                      |
+| `youtrack.dependencies.settle_parked`             | `false`                              | SPEC-3.3.2: when `true`, an unresolved blocker whose custom field (default `AI Agent`) holds this action's `states.needs_review` or `states.failed` value counts as settled and does not block. A blocker whose field cannot be read keeps blocking. When the gate proceeds past parked blockers, the runner appends a note naming them to the agent's prompt so the run reports them as parked. `actions/audit-run.yml` sets it, so a daily parent run is not held forever by a parked per-target subtask. Editable in the structured web form.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                   |
+| `youtrack.tags.needs_info`                        | `Needs-Info`                         | Tag attached (`yt issue tag add <key> <tag> --create`) alongside the `Needs Review` AI Agent value, when the agent itself parked the issue via `.claude-run-needs-review` and when a split-only attempt produced under two pieces or a piece over the session timeout (`SPEC-3.12.8`). The attempt-cap park and the in-run claude timeout/cancel park also set `Needs Review`, but never write this tag; neither does a normal or no-code completion. Empty disables the tag write. A failed tag write is logged and does not block the `AI Agent` write. Editable in the structured web form as "Needs-Info tag".                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                 |
+| `youtrack.install_hooks`                          | `true`                               | Install the repo's own git hooks (`just install-hooks`, when the clone has that recipe) during `run_pre`. `false` skips the install and logs the skip at `info`, naming the action and the issue key. Disabling this skips `just install-hooks` on the clone: the agent's commits are then not checked locally by the repo's pre-commit and pre-push hooks, so a failing check is only caught by the post-run verification gate or CI, after the attempt has already spent its time and cost. The `SPEC-3.3.20` through `SPEC-3.3.25` verification gate is unaffected either way. Omitted on serialize when `true`. Editable in the structured web form as "Git hooks".                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            |
+| `youtrack.repo_tracker_refs`                      | `true`                               | Allow a bare tracker key (`[A-Z][A-Z0-9]*-[0-9]+`) into this repo's branch name, commit messages, or PR title/body. `true` (default) is today's behavior, unchanged. Set `false` for an action whose target repo is public: before every checkpoint push and before the final PR open, the handler scans the branch name, every commit on the branch ahead of base, and the PR title/body for a bare tracker key; a hit aborts the run, pushes nothing further, opens no PR, and parks the issue Needs Review naming the offending text and where it was found, instead of publishing it. The triggering issue still gets its PR link through the runner's own YouTrack comment (never repo text), and CI-fix escalation still finds the owning issue through the `agent_pull_requests.issue_key` column populated directly, so neither needs the key to appear in the repo. The shipped `actions/youtrack-public.yml` sets this `false` for the `SF`/`SFT` projects. Omitted on serialize when `true`. No structured-form UI; a form save keeps the value on disk.                                                                                                                                                                                                                |
+| `forgejo.base_url`                                | per-issue VCS host                   | Forgejo base URL.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  |
+| `forgejo.token_ref`                               | none                                 | Name of an encrypted secret holding the Forgejo API token. `None` uses host `fj` auth. The token must carry the **`write:repository`** and **`write:issue`** scopes (see [Forgejo token scopes](#forgejo-token-scopes)).                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                           |
+| `forgejo.pr_strategy`                             | `branch`                             | PR-creation strategy. `branch`: resolve the feature branch by name (independent of the current `HEAD`), push it as `git push --set-upstream origin <branch>:<branch>`, and open the PR over the API with an explicit `--head`, so the PR stays mergeable and updatable. `agit`: `fj pr create -aA`, a branchless PR whose head lives only at `refs/pull/<N>/head` and loses its merge button if it falls behind an up-to-date base. The selected strategy is authoritative (no silent cross-strategy fallback). Both strategies are gated by the same pre-dispatch ahead check: PR creation is attempted only when exactly one local branch has commits ahead of the base, so a run that produced no commits fails loudly instead of opening an empty PR.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                          |
+| `github.hosts`                                    | empty                                | Extra GitHub host(s) beyond `github.com` to treat as GitHub (e.g. GitHub Enterprise). Bare hosts.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  |
+| `github.mcp_endpoint`                             | `https://api.githubcopilot.com/mcp/` | Remote GitHub MCP endpoint used to open the PR (no local server to install).                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                       |
+| `github.token_ref`                                | none                                 | Name of an encrypted secret holding the GitHub PAT. `None` falls back to the daemon's own GitHub service login, resolved lazily via `gh auth token --hostname <host>`. A fine-grained PAT is enough for this field, but GitHub automerge never reads it (see "CI-gated automerge").                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                |
 
 ##### Prompt placeholders
 
@@ -241,21 +243,21 @@ The prompt is a template, whether it comes from a `youtrack.prompt` override or 
 `{{...}}` placeholders are substituted with each job's values before the prompt is sent to the agent; an unknown
 placeholder (or an unterminated `{{`) is left literal and logged at warn:
 
-| Placeholder              | Substituted with                                                              |
-|--------------------------|-------------------------------------------------------------------------------|
-| `{{key}}`                | Issue id (`idReadable`, e.g. `MX-16`).                                         |
-| `{{summary}}`            | Issue summary.                                                                 |
-| `{{clone_url}}`          | Full clone URL of the resolved repo.                                          |
-| `{{workdir}}`            | Absolute path of the per-job working directory (the repo is cloned here).     |
-| `{{timeout_minutes}}`    | The action's effective `claude_timeout_seconds` divided by 60, rounded down. |
-| `{{deadline_utc}}`       | The invocation time plus the action's effective `claude_timeout_seconds`, as an RFC 3339 UTC timestamp to the second. |
-| `{{needs_review_marker}}`| The `.claude-run-needs-review` marker filename.                               |
-| `{{skip_attempt_marker}}`| The `.claude-run-skip-attempt` marker filename.                               |
-| `{{no_code_marker}}`     | The `.claude-run-no-code-change` marker filename.                |
-| `{{write_projects}}`     | Comma-separated `youtrack.write_projects`, or the triggering issue's own project when that list is empty. Scopes a descoped piece of the triggering issue, and is the fallback project for an out-of-scope bug whose repo no project or more than one project binds. |
-| `{{existing_pr_url}}`    | Empty on a fresh pickup. On a re-queue with an open recorded PR, the URL of that PR. |
-| `{{existing_branch}}`    | Empty on a fresh pickup. On a re-queue with an open recorded PR, that PR's head branch, already checked out in `{{workdir}}`. |
-| `{{audit_target_type}}`  | `youtrack.audit_target_type`, the Type that identifies a per-target audit run in the `audit` preset's S1 step. |
+| Placeholder               | Substituted with                                                                                                                                                                                                                                                     |
+| ------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `{{key}}`                 | Issue id (`idReadable`, e.g. `MX-16`).                                                                                                                                                                                                                               |
+| `{{summary}}`             | Issue summary.                                                                                                                                                                                                                                                       |
+| `{{clone_url}}`           | Full clone URL of the resolved repo.                                                                                                                                                                                                                                 |
+| `{{workdir}}`             | Absolute path of the per-job working directory (the repo is cloned here).                                                                                                                                                                                            |
+| `{{timeout_minutes}}`     | The action's effective `claude_timeout_seconds` divided by 60, rounded down.                                                                                                                                                                                         |
+| `{{deadline_utc}}`        | The invocation time plus the action's effective `claude_timeout_seconds`, as an RFC 3339 UTC timestamp to the second.                                                                                                                                                |
+| `{{needs_review_marker}}` | The `.claude-run-needs-review` marker filename.                                                                                                                                                                                                                      |
+| `{{skip_attempt_marker}}` | The `.claude-run-skip-attempt` marker filename.                                                                                                                                                                                                                      |
+| `{{no_code_marker}}`      | The `.claude-run-no-code-change` marker filename.                                                                                                                                                                                                                    |
+| `{{write_projects}}`      | Comma-separated `youtrack.write_projects`, or the triggering issue's own project when that list is empty. Scopes a descoped piece of the triggering issue, and is the fallback project for an out-of-scope bug whose repo no project or more than one project binds. |
+| `{{existing_pr_url}}`     | Empty on a fresh pickup. On a re-queue with an open recorded PR, the URL of that PR.                                                                                                                                                                                 |
+| `{{existing_branch}}`     | Empty on a fresh pickup. On a re-queue with an open recorded PR, that PR's head branch, already checked out in `{{workdir}}`.                                                                                                                                        |
+| `{{audit_target_type}}`   | `youtrack.audit_target_type`, the Type that identifies a per-target audit run in the `audit` preset's S1 step.                                                                                                                                                       |
 
 ##### Audit prompt: filing from disk, not from a compacted context
 
@@ -318,8 +320,8 @@ pr_number)`:
 - **An `open` row (the agent's own PR):** below `config.webhook.agent_pr_fix_attempts` (default 3), the failure
   comments the recorded issue (run link, failing tests, analysis), bumps `fix_attempts`, and sets `AI Agent = Queued`
   - the exact write that re-queues the `youtrack` action's own pickup above, so the SAME branch gets fixed instead of
-  a second issue being filed. At the ceiling, `AI Agent = Needs Review` instead, with a comment listing every fix
-  attempt's run.
+    a second issue being filed. At the ceiling, `AI Agent = Needs Review` instead, with a comment listing every fix
+    attempt's run.
 - **No row, or one not `open` (a human's PR):** the failure is never the agent's to fix. It is analyzed and commented
   on the PR only when `webhook.pr_analysis` is true (default false), and never mints an issue; see "Webhook (Forgejo
   or GitHub)" in `docs/webhooks.md` for the cases (shares an `open` failure / shares a `pr_only` failure / no match at
@@ -410,7 +412,7 @@ The token named by `forgejo.token_ref` (or the host `keys.json` entry `fj` falls
 Forgejo `16.0.0+gitea-1.22.0`, `models/auth/access_token_scope.go`). Forgejo scopes API endpoints by category, not by
 `fj` command name, and the runner's PR path crosses two categories: `fj pr search` and `fj pr comment` are backed by the
 **issues** API even though they name a PR. A repository-only token can still `fj pr create` and fails the
- open-PR lookup with `403 Forbidden`; the gather-time preflight exercises one read per
+open-PR lookup with `403 Forbidden`; the gather-time preflight exercises one read per
 category, so such a token is rejected before any Claude spend (see
 [Forge repo-access preflight](#forge-repo-access-preflight)). Should the lookup fail anyway
 (a permission change mid-run, or a transient forge error), the runner degrades it rather than discarding the run: on
@@ -421,20 +423,20 @@ Every `fj` command the runner issues, the fj-source call it makes, and the categ
 (`routers/api/v1/api.go`: the repository group, and the separate `/repos` group carrying
 `tokenRequiresScopes(...CategoryIssue)`):
 
-| `fj` command (`src/provider/cli.rs`)             | fj source call                                             | Forgejo endpoint                                     | Scope category    |
-|--------------------------------------------------|-------------------------------------------------------------|--------------------------------------------------------|--------------------|
-| `repo view <repo> --json` (`repo_access`)        | `fj_core::repo::get` -> `repo_get`                          | `GET /repos/{o}/{r}`                                   | repository (read)  |
-| `pr create <title> --body-file .. --head <b> --json` (`create_pr_branch`) | `fj_core::prs::create` -> `repo_create_pull_request` | `POST /repos/{o}/{r}/pulls`                            | repository (write) |
-| `pr create -aA --json` (AGit, `create_pr_agit`)  | same as above                                                | `POST /repos/{o}/{r}/pulls`                            | repository (write) |
-| `pr search --repo <r> --state open --json` (`list_open_prs`) | `fj_core::issues::list_page` -> `issue_list_issues` (`type=pulls`), then one `prs::get` per hit | `GET /repos/{o}/{r}/issues?type=pulls`, `GET /repos/{o}/{r}/pulls/{i}` | **issue (read)** + repository (read) |
-| `pr status <id> --json` (`pr_status`)            | `prs::get` + `prs::get_commit_statuses`                      | `GET /repos/{o}/{r}/pulls/{i}`, `GET /repos/{o}/{r}/commits/{sha}/status` | repository (read)  |
-| `pr merge <id> --method merge --delete` (`merge_pr`) | `repo::get` + `prs::get` + `prs::merge` -> `repo_merge_pull_request` | `POST /repos/{o}/{r}/pulls/{i}/merge`          | repository (write) |
-| `pr update <id> --style merge` (`update_pr_branch`) | `fj_core::prs::update_branch` -> `repo_update_pull_request` | `POST /repos/{o}/{r}/pulls/{i}/update` | repository (write) |
-| `pr comment <id> --body-file <f>` (`pr_comment`) | `fj_core::issues::create_comment` -> `issue_create_comment`  | `POST /repos/{o}/{r}/issues/{i}/comments`              | **issue (write)**  |
-| `issue comment <repo>#<n> --body-file <f>` (`issue_comment`) | `fj_core::issues::create_comment` -> `issue_create_comment` | `POST /repos/{o}/{r}/issues/{i}/comments` | **issue (write)** |
-| `pr edit <id> labels --add <label>` (`pr_add_labels`) | `fj_core::issues::edit_labels` -> `issue_list_labels` + `issue_add_label` | `GET /repos/{o}/{r}/labels`, `POST /repos/{o}/{r}/issues/{i}/labels` | **issue (write)**  |
-| `pr view <id> --json` (`pr_referenced_issues`)   | `prs::get` + `prs::list_files` + `repo::get`                 | `GET /repos/{o}/{r}/pulls/{i}`, `.../files`            | repository (read)  |
-| `repo collaborator <repo> permission <user> --format json` (`repo_permission`) | `fj_core::repo::collaborator_permission` | `GET /repos/{o}/{r}/collaborators/{user}/permission` | repository (read); caller must be a site admin, a repo admin, or the queried user |
+| `fj` command (`src/provider/cli.rs`)                                           | fj source call                                                                                  | Forgejo endpoint                                                          | Scope category                                                                    |
+| ------------------------------------------------------------------------------ | ----------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------- | --------------------------------------------------------------------------------- |
+| `repo view <repo> --json` (`repo_access`)                                      | `fj_core::repo::get` -> `repo_get`                                                              | `GET /repos/{o}/{r}`                                                      | repository (read)                                                                 |
+| `pr create <title> --body-file .. --head <b> --json` (`create_pr_branch`)      | `fj_core::prs::create` -> `repo_create_pull_request`                                            | `POST /repos/{o}/{r}/pulls`                                               | repository (write)                                                                |
+| `pr create -aA --json` (AGit, `create_pr_agit`)                                | same as above                                                                                   | `POST /repos/{o}/{r}/pulls`                                               | repository (write)                                                                |
+| `pr search --repo <r> --state open --json` (`list_open_prs`)                   | `fj_core::issues::list_page` -> `issue_list_issues` (`type=pulls`), then one `prs::get` per hit | `GET /repos/{o}/{r}/issues?type=pulls`, `GET /repos/{o}/{r}/pulls/{i}`    | **issue (read)** + repository (read)                                              |
+| `pr status <id> --json` (`pr_status`)                                          | `prs::get` + `prs::get_commit_statuses`                                                         | `GET /repos/{o}/{r}/pulls/{i}`, `GET /repos/{o}/{r}/commits/{sha}/status` | repository (read)                                                                 |
+| `pr merge <id> --method merge --delete` (`merge_pr`)                           | `repo::get` + `prs::get` + `prs::merge` -> `repo_merge_pull_request`                            | `POST /repos/{o}/{r}/pulls/{i}/merge`                                     | repository (write)                                                                |
+| `pr update <id> --style merge` (`update_pr_branch`)                            | `fj_core::prs::update_branch` -> `repo_update_pull_request`                                     | `POST /repos/{o}/{r}/pulls/{i}/update`                                    | repository (write)                                                                |
+| `pr comment <id> --body-file <f>` (`pr_comment`)                               | `fj_core::issues::create_comment` -> `issue_create_comment`                                     | `POST /repos/{o}/{r}/issues/{i}/comments`                                 | **issue (write)**                                                                 |
+| `issue comment <repo>#<n> --body-file <f>` (`issue_comment`)                   | `fj_core::issues::create_comment` -> `issue_create_comment`                                     | `POST /repos/{o}/{r}/issues/{i}/comments`                                 | **issue (write)**                                                                 |
+| `pr edit <id> labels --add <label>` (`pr_add_labels`)                          | `fj_core::issues::edit_labels` -> `issue_list_labels` + `issue_add_label`                       | `GET /repos/{o}/{r}/labels`, `POST /repos/{o}/{r}/issues/{i}/labels`      | **issue (write)**                                                                 |
+| `pr view <id> --json` (`pr_referenced_issues`)                                 | `prs::get` + `prs::list_files` + `repo::get`                                                    | `GET /repos/{o}/{r}/pulls/{i}`, `.../files`                               | repository (read)                                                                 |
+| `repo collaborator <repo> permission <user> --format json` (`repo_permission`) | `fj_core::repo::collaborator_permission`                                                        | `GET /repos/{o}/{r}/collaborators/{user}/permission`                      | repository (read); caller must be a site admin, a repo admin, or the queried user |
 
 The comment-command listener uses a THIRD credential, the `write_token_ref` on a `webhook_comment` source, distinct from `forgejo.token_ref` and from the read-only `log_token_ref`. It issues `repo collaborator ... permission` (the authorization read), `pr search` (resolving the PR's head branch), `pr comment` (every PR reply), and `issue comment` (every plain-issue reply), and it authenticates the branch push, so it needs `write:repository` plus `write:issue` by the same table above. Forgejo answers the permission read only for a site admin, a repo admin, or the user being queried (`GetRepoPermissions`, `routers/api/v1/repo/collaborators.go`), so the bot account that owns this token needs the **Admin** role on every allowed repository; without it every command fails closed with a "could not verify permission" reply rather than running unauthorized work.
 
@@ -514,7 +516,7 @@ and dispatches on `behind_base` first, since Forgejo's `mergeable` never reflect
   AI Agent moves to `states.delivery_blocked` (Needs Review when unset).
 - **Green, `behind_base: false`, and mergeable:** the PR is merged as a **merge-commit** (never squash/rebase, so the
   single commit's bare `#<KEY>` reference survives in history), and a "runner merged" comment is posted. The runner no longer makes the
- `State`/`AI Agent` write that used to follow the merge here: a YouTrack workflow
+  `State`/`AI Agent` write that used to follow the merge here: a YouTrack workflow
   (`docs/yt-workflow-resolve-on-pr-merge.js`) resolves the issue once it observes the merge, not the runner. A merge
   failure here comments the failure and fails the run.
 - **Anything else** (checks not `success`): no action. A later `success` event on the same PR is what retries; a real
@@ -558,7 +560,7 @@ When issues are mass-assigned to the runner (AI Agent = Queued), an issue whose 
 
 The gate (and the live AI-Agent re-read) run at **gather time**, before the daemon-wide concurrency KeyGate is acquired, so a blocked or no-longer-Queued issue is dropped from the candidate set and never competes for its project's single per-poll work slot. Previously the gate ran only after an issue won the KeyGate, so a blocked issue could win the shared project key each poll, hit the gate, and consume the slot that a genuinely-workable same-project sibling needed, starving the sibling indefinitely. The gate is re-run once more after the winning issue takes the key (the authoritative pre-clone re-check for the cross-run TOCTOU); its `blocked_until` backoff and idempotent side effects make the second read cheap.
 
-A link blocks when its direction-resolved `verb` is listed in `dependencies.block_on` and its target is unresolved (`resolved` is null/absent). The defaults are `depends on` (Depend INWARD: an open blocker gates this issue) and `parent for` (Subtask OUTWARD: an open child gates this parent). The reverse verbs never block: `is required for` (Depend OUTWARD, issues this one blocks) and `subtask of` (Subtask INWARD, this issue's parent). A blocker or child counts as **met** iff its `resolved` timestamp is non-null. With `block_cross_project: false`, a link whose target sits in another project (by key prefix) never blocks, whatever its verb.
+A link blocks when its direction-resolved `verb` is listed in `dependencies.block_on` and its target is unresolved (`resolved` is null/absent). The defaults are `depends on` (Depend INWARD: an open blocker gates this issue) and `parent for` (Subtask OUTWARD: an open child gates this parent). The reverse verbs never block: `is required for` (Depend OUTWARD, issues this one blocks) and `subtask of` (Subtask INWARD, this issue's parent). A blocker or child counts as **met** iff its `resolved` timestamp is non-null. With `block_cross_project: false`, a link whose target sits in another project (by key prefix) never blocks, whatever its verb. With `settle_parked: true`, an unmet blocker whose custom field is at the action's needs-review or failed value is treated as settled, and the run's prompt names it as parked.
 
 When blocked:
 
@@ -580,10 +582,10 @@ The runner uses two identities against the same forge host: `fj` / `gh` authenti
 
 At gather time, once per repo per poll (not once per issue), the runner asks the forge whether the token can do the PR path on the resolved repo. Forgejo scopes its API by endpoint category and the PR path crosses two of them, so the preflight is **two** reads, one per category, and both must pass:
 
-| Backend | Repository-category probe                        | Issue / pull-request-category probe                            |
-|---------|--------------------------------------------------|-----------------------------------------------------------------|
-| Forgejo | `fj --host <host> repo view <owner/repo> --json`  | `fj --host <host> pr search --repo <owner/repo> --state open --json` |
-| GitHub  | `gh repo view <owner/repo> --json nameWithOwner`  | `gh pr list --repo <owner/repo> --state open --limit 1 --json number` |
+| Backend | Repository-category probe                        | Issue / pull-request-category probe                                   |
+| ------- | ------------------------------------------------ | --------------------------------------------------------------------- |
+| Forgejo | `fj --host <host> repo view <owner/repo> --json` | `fj --host <host> pr search --repo <owner/repo> --state open --json`  |
+| GitHub  | `gh repo view <owner/repo> --json nameWithOwner` | `gh pr list --repo <owner/repo> --state open --limit 1 --json number` |
 
 The second probe is the exact call the PR path makes first (the open-PR lookup), so a token carrying the repository category alone now fails at gather instead of 403-ing mid-run with the Claude session already paid for. An empty result is a pass; only a non-zero exit is a failure. The repository probe is still needed because an invisible repo and a repo with no open PRs both search as an empty array with exit 0. A GitHub fine-grained PAT scopes pull requests separately from repo metadata, so the same asymmetry exists there and is probed the same way. **Deployment prerequisite:** the runner's `fj` must expose `repo view --json` and `pr search --json`.
 
@@ -593,7 +595,7 @@ When either probe fails, every issue of that repo is dropped for the poll and on
 
 The same failure also raises a banner on the Dashboard for 24 hours, linking to the `/access` page, so the silent skip is announced rather than waiting to be found on the action page. When a later poll's preflight passes for that repo, the runner records a one-off `forge repo-access preflight passed` info event, which supersedes the open failure and clears the banner; it is written only on that fail -> pass transition, so a healthy poll adds nothing to the event log. `/access` (and `claude-run access check`) runs this exact probe on demand against a named repo, so the check and the preflight can never disagree; see "Access check" in `docs/usage.md`.
 
-The probe is skipped entirely when the action sets no forge `token_ref`, and skipped per host when the action carries no token for that host's forge: `fj` / `gh` then read the operator's own credential store, so the probe would test the wrong identity. A permission change *after* gather still fails at `pr create`, so that error is also restated with the repo, the host, and the possible-permission cause instead of the bare CLI text. A permission change that costs only the open-PR lookup is handled by the degradation below.
+The probe is skipped entirely when the action sets no forge `token_ref`, and skipped per host when the action carries no token for that host's forge: `fj` / `gh` then read the operator's own credential store, so the probe would test the wrong identity. A permission change _after_ gather still fails at `pr create`, so that error is also restated with the repo, the host, and the possible-permission cause instead of the bare CLI text. A permission change that costs only the open-PR lookup is handled by the degradation below.
 
 ##### Open-PR lookup degradation
 
@@ -651,34 +653,37 @@ shorter than the window files one report per window rather than one per poll.
 ```yaml
 kind: closed-issue-summary
 native:
-  enabled: true                       # master toggle (default true)
-  parents: [PROJ-100]                 # issues to hang each report off; never field-written
-  query: ""                           # optional dynamic parent query; MUST NOT collide with the worker's AI Agent value
-  custom_field: "AI Agent"            # advanced on a query-selected parent once its report is filed
+  enabled: true # master toggle (default true)
+  parents: [PROJ-100] # issues to hang each report off; never field-written
+  query: "" # optional dynamic parent query; MUST NOT collide with the worker's AI Agent value
+  custom_field: "AI Agent" # advanced on a query-selected parent once its report is filed
   done_label: Done
   failed_label: Failed
-  projects: [CLAUDE, DELTA]              # project short names the report counts closed issues across
-  window_days: 7                      # rolling window, ending today inclusive
-  report_project: RPT                 # omit to create the report in the parent's own project
-  link_type: "subtask of"             # applied as `<report> subtask of <parent>`
+  projects: [
+    CLAUDE,
+    DELTA,
+  ] # project short names the report counts closed issues across
+  window_days: 7 # rolling window, ending today inclusive
+  report_project: RPT # omit to create the report in the parent's own project
+  link_type: "subtask of" # applied as `<report> subtask of <parent>`
   summary_template: "Closed-issue summary: {start} .. {end}"
-  max_listed_per_project: 100         # caps the listing only; counts stay exact
+  max_listed_per_project: 100 # caps the listing only; counts stay exact
 ```
 
-| Key                      | Default                                     | Meaning                                                                                 |
-|--------------------------|---------------------------------------------|-----------------------------------------------------------------------------------------|
-| `enabled`                | `true`                                      | Master toggle. While false the handler no-ops.                                          |
-| `parents`                | `[]`                                        | Issue ids each report hangs off, typically the milestone being reported against. Never field-written. |
-| `query`                  | `""`                                        | Optional tracker query selecting further parents. Empty runs no query. MUST select a `custom_field` value the worker action does not. |
-| `custom_field`           | `AI Agent`                                  | Field advanced on a query-selected parent once its report is filed.                      |
-| `done_label`             | `Done`                                      | Value written to `custom_field` after a query-selected parent's report is filed.          |
-| `failed_label`           | `Failed`                                    | Value written to `custom_field` when a query-selected parent's report could not be filed. |
-| `projects`               | `[]`                                        | Project short names the report counts closed issues across. Empty reports nothing.        |
-| `window_days`            | `7`                                         | Rolling window length in days, ending today inclusive.                                    |
-| `report_project`         | (the parent's project)                      | Project the report issue is created in.                                                   |
-| `link_type`              | `subtask of`                                | Link type attaching the report to its parent.                                             |
-| `summary_template`       | `Closed-issue summary: {start} .. {end}`    | Summary line of the report issue; `{start}` / `{end}` / `{days}` / `{total}` / `{parent}` are substituted. |
-| `max_listed_per_project` | `100`                                       | Cap on how many issues are LISTED per project. Counts stay exact; a capped section prints an "and N more" line. |
+| Key                      | Default                                  | Meaning                                                                                                                               |
+| ------------------------ | ---------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------- |
+| `enabled`                | `true`                                   | Master toggle. While false the handler no-ops.                                                                                        |
+| `parents`                | `[]`                                     | Issue ids each report hangs off, typically the milestone being reported against. Never field-written.                                 |
+| `query`                  | `""`                                     | Optional tracker query selecting further parents. Empty runs no query. MUST select a `custom_field` value the worker action does not. |
+| `custom_field`           | `AI Agent`                               | Field advanced on a query-selected parent once its report is filed.                                                                   |
+| `done_label`             | `Done`                                   | Value written to `custom_field` after a query-selected parent's report is filed.                                                      |
+| `failed_label`           | `Failed`                                 | Value written to `custom_field` when a query-selected parent's report could not be filed.                                             |
+| `projects`               | `[]`                                     | Project short names the report counts closed issues across. Empty reports nothing.                                                    |
+| `window_days`            | `7`                                      | Rolling window length in days, ending today inclusive.                                                                                |
+| `report_project`         | (the parent's project)                   | Project the report issue is created in.                                                                                               |
+| `link_type`              | `subtask of`                             | Link type attaching the report to its parent.                                                                                         |
+| `summary_template`       | `Closed-issue summary: {start} .. {end}` | Summary line of the report issue; `{start}` / `{end}` / `{days}` / `{total}` / `{parent}` are substituted.                            |
+| `max_listed_per_project` | `100`                                    | Cap on how many issues are LISTED per project. Counts stay exact; a capped section prints an "and N more" line.                       |
 
 `window_days` is the distinctive key that disambiguates this variant from the other native configs under the untagged
 `native:` block. It is a number, so it never prunes away on save, and the structured form always writes it.
@@ -698,8 +703,8 @@ per-action isolation on disk for cleanup or quota reasons.
 The value is a literal path. `~`, `$VAR` and `${VAR}` are expanded; no nu evaluation happens.
 
 ```yaml
-workdir_base: /data/workdirs-large               # literal, absolute
-workdir_base: ${CLAUDE_RUN_DATA_DIR}/workdirs    # literal, ${VAR} expanded
+workdir_base: /data/workdirs-large # literal, absolute
+workdir_base: ${CLAUDE_RUN_DATA_DIR}/workdirs # literal, ${VAR} expanded
 ```
 
 A path outside `/data` is not on the volume the Docker sidecar shares, so bind mounts from the workdir will not
@@ -711,9 +716,9 @@ Environment for this action's snippets, so a scripted action can be set up from 
 
 ```yaml
 env:
-  SITE_URL: https://news.example.com      # plain value, overrides the runner's environment
+  SITE_URL: https://news.example.com # plain value, overrides the runner's environment
 secrets:
-  SITE_API_TOKEN: site-api-token          # the NAME of a secret on the Secrets page, never its value
+  SITE_API_TOKEN: site-api-token # the NAME of a secret on the Secrets page, never its value
 ```
 
 `secrets` are decrypted when the run starts. An unknown name stops the run there, naming it, before any job is gathered or attempt counted. Values reach the snippet process as environment variables only: not the YAML, not the snippet or binding files, and not the `claude` child. A secret value printed by a snippet comes back as `[REDACTED]`, on stdout (so also a prompt or `input` JSON) and stderr. Anyone who can edit an action can run code as the runner, so this protects the value from logs and from the agent, not from an action's author.
@@ -768,13 +773,13 @@ prompt: |
 
 Tuning for the `claude` CLI call. All keys are optional.
 
-| Key               | Default                          | Meaning                                                 |
-|-------------------|----------------------------------|---------------------------------------------------------|
-| `cwd`             | per-job `$workdir`               | Working directory for the claude process. Plain string. |
-| `allowed_tools`   | `Read,Edit,Write,Bash,Glob,Grep` | Passed as `--allowed-tools`.                            |
-| `permission_mode` | `acceptEdits`                    | Passed as `--permission-mode`.                          |
-| `model`           | `config.claude.model`, else the `claude` CLI's own default | Passed as `--model`, verbatim. |
-| `effort`          | `config.claude.effort`, else the `claude` CLI's own default | Passed as `--effort`, verbatim: `low`, `medium`, `high`, `xhigh`, `max`. |
+| Key               | Default                                                     | Meaning                                                                            |
+| ----------------- | ----------------------------------------------------------- | ---------------------------------------------------------------------------------- |
+| `cwd`             | per-job `$workdir`                                          | Working directory for the claude process. Plain string.                            |
+| `allowed_tools`   | `Read,Edit,Write,Bash,Glob,Grep`                            | Passed as `--allowed-tools`.                                                       |
+| `permission_mode` | `acceptEdits`                                               | Passed as `--permission-mode`.                                                     |
+| `model`           | `config.claude.model`, else the `claude` CLI's own default  | Passed as `--model`, verbatim.                                                     |
+| `effort`          | `config.claude.effort`, else the `claude` CLI's own default | Passed as `--effort`, verbatim: `low`, `medium`, `high`, `xhigh`, `max`.           |
 | `autocompact`     | `config.claude.autocompact`, else `200000`                  | Passed as `--autocompact`, verbatim: `auto`, or a window of 100000-1000000 tokens. |
 
 **Model selection.** The effective model is resolved per invocation in this order: this action's `model`, else the global default in the `Claude invocation` settings section (DB key `config.claude`, field `model`, edited on `/settings` or via `GET` / `PUT /api/settings/claude`), else nothing at all - no `--model` flag is passed and the `claude` CLI applies its own default. The runner never validates the value at any layer: it is handed to `--model` untouched, and the CLI is the source of truth for which models exist, so new aliases and dated ids (`sonnet`, `opus`, `claude-sonnet-4-5-20250929`, ...) work without a runner change. Like every DB-backed section, `config.claude` is DB-only from birth (never a `config.toml` key) and applies to the next invocation, with no daemon restart.
@@ -927,16 +932,16 @@ run detail page. The file is bounded by size, never by age: see [State + lock la
 
 Per-action overrides for the runner-wide defaults. Any subset of:
 
-| Key                      | Default |
-|--------------------------|---------|
-| `max_attempts_per_key`   | `3`     |
-| `max_runs_per_day`       | `20`    |
-| `claude_timeout_seconds` | `600`   |
-| `review_timeout_seconds` | `1800`  |
-| `daily_budget_usd`       | `5.00`  |
+| Key                      | Default                          |
+| ------------------------ | -------------------------------- |
+| `max_attempts_per_key`   | `3`                              |
+| `max_runs_per_day`       | `20`                             |
+| `claude_timeout_seconds` | `600`                            |
+| `review_timeout_seconds` | `1800`                           |
+| `daily_budget_usd`       | `5.00`                           |
 | `run_budget_usd`         | the effective `daily_budget_usd` |
-| `budget_warn_fraction`   | `0.80`  |
-| `max_issues_per_run`     | `25`    |
+| `budget_warn_fraction`   | `0.80`                           |
+| `max_issues_per_run`     | `25`                             |
 
 The defaults are the built-in `RunnerDefaults::default()` (`src/job.rs`); the Rust runner reads no `CLAUDE_RUN_MAX_*` environment variable for them, so an action's YAML is the only override.
 
@@ -1030,16 +1035,16 @@ never run at once.
 
 ```yaml
 concurrency:
-  max_parallel: 4                  # up to 4 distinct-key jobs at a time
-  key: [ project, repo, workflow ]   # default; the per-job concurrency key
-  max_ci_in_flight_per_repo: 3       # default; 0 disables the CI in-flight cap
+  max_parallel: 4 # up to 4 distinct-key jobs at a time
+  key: [project, repo, workflow] # default; the per-job concurrency key
+  max_ci_in_flight_per_repo: 3 # default; 0 disables the CI in-flight cap
 ```
 
-| Key            | Default                     | Meaning                                                   |
-|----------------|-----------------------------|-----------------------------------------------------------|
-| `max_parallel` | `1`                         | Maximum distinct-key jobs in flight at once for this action, enforced daemon-wide. |
-| `key`          | `[project, repo, workflow]` | Job fields whose values compose the concurrency key.      |
-| `max_ci_in_flight_per_repo` | `3`            | `youtrack` only: the most runner PRs on one repo that may have CI pending at once; `0` disables the cap. |
+| Key                         | Default                     | Meaning                                                                                                  |
+| --------------------------- | --------------------------- | -------------------------------------------------------------------------------------------------------- |
+| `max_parallel`              | `1`                         | Maximum distinct-key jobs in flight at once for this action, enforced daemon-wide.                       |
+| `key`                       | `[project, repo, workflow]` | Job fields whose values compose the concurrency key.                                                     |
+| `max_ci_in_flight_per_repo` | `3`                         | `youtrack` only: the most runner PRs on one repo that may have CI pending at once; `0` disables the cap. |
 
 Semantics:
 
@@ -1125,7 +1130,7 @@ starts no run, so a due action keeps checking every `regather_interval` until on
 ```yaml
 schedule:
   kind: interval
-  spec: 2h          # fire ~2h after each run starts
+  spec: 2h # fire ~2h after each run starts
 ```
 
 #### `kind: cron`
@@ -1139,13 +1144,13 @@ that finds no work starts no run, so the action stays due and keeps checking eve
 ```yaml
 schedule:
   kind: cron
-  spec: "*/30 * * * *"   # every 30 minutes, on the minute
+  spec: "*/30 * * * *" # every 30 minutes, on the minute
 ```
 
 ```yaml
 schedule:
   kind: cron
-  spec: "15 9 * * 1-5"   # 09:15 Mon-Fri
+  spec: "15 9 * * 1-5" # 09:15 Mon-Fri
 ```
 
 #### `kind: manual`
@@ -1179,14 +1184,14 @@ These are the variables an ACTION author meets. Each one below is read by the Ru
 `grep -rn CLAUDE_RUN_ src/`. The daemon-level variables (`CLAUDE_RUN_DATABASE_URL`, `CLAUDE_RUN_DATABASE_URL_FILE`,
 `CLAUDE_RUN_SECRETS_KEY_FILE`, `CLAUDE_RUN_LOG`) are the operator's and are documented in `docs/configuration.md` and `docs/auth.md`, not repeated here.
 
-| Variable                  | Default                          | Purpose                                                                                          |
-|---------------------------|----------------------------------|--------------------------------------------------------------------------------------------------|
-| `CLAUDE_RUN_CONFIG_DIR`   | `$XDG_CONFIG_HOME/claude-run`    | `config.toml` and `actions/*.yml`.                                                               |
-| `CLAUDE_RUN_DATA_DIR`     | `$XDG_DATA_HOME/claude-run`      | `state.db` (SQLite backend only) and `workdirs/`.                                                |
+| Variable                  | Default                          | Purpose                                                                                                                 |
+| ------------------------- | -------------------------------- | ----------------------------------------------------------------------------------------------------------------------- |
+| `CLAUDE_RUN_CONFIG_DIR`   | `$XDG_CONFIG_HOME/claude-run`    | `config.toml` and `actions/*.yml`.                                                                                      |
+| `CLAUDE_RUN_DATA_DIR`     | `$XDG_DATA_HOME/claude-run`      | `state.db` (SQLite backend only) and `workdirs/`.                                                                       |
 | `CLAUDE_RUN_STATE_DIR`    | `$XDG_STATE_HOME/claude-run`     | `logs/`: `daemon.log`, per-action `output.file`, and the per-attempt stream logs. Also `snippets/` and `webhook-logs/`. |
-| `CLAUDE_RUN_RUNTIME_DIR`  | `$XDG_RUNTIME_DIR/claude-run`    | `daemon.pid`, `daemon.sock`, and `locks/<name>.lock`.                                            |
-| `CLAUDE_RUN_ACTIONS_DIR`  | `$CLAUDE_RUN_CONFIG_DIR/actions` | Resolves bare action names to YAML files (same as `--actions-dir`).                              |
-| `CLAUDE_RUN_WORKDIR_BASE` | `$CLAUDE_RUN_DATA_DIR/workdirs`  | Per-job workdir root. Final path = `<base>/<name>/<key>`. The action's `workdir_base` field wins. |
+| `CLAUDE_RUN_RUNTIME_DIR`  | `$XDG_RUNTIME_DIR/claude-run`    | `daemon.pid`, `daemon.sock`, and `locks/<name>.lock`.                                                                   |
+| `CLAUDE_RUN_ACTIONS_DIR`  | `$CLAUDE_RUN_CONFIG_DIR/actions` | Resolves bare action names to YAML files (same as `--actions-dir`).                                                     |
+| `CLAUDE_RUN_WORKDIR_BASE` | `$CLAUDE_RUN_DATA_DIR/workdirs`  | Per-job workdir root. Final path = `<base>/<name>/<key>`. The action's `workdir_base` field wins.                       |
 
 There is no environment variable for any `limits` key. The table above used to carry
 `CLAUDE_RUN_MAX_RUNS_PER_DAY`, `CLAUDE_RUN_MAX_ATTEMPTS_PER_KEY`, `CLAUDE_RUN_CLAUDE_TIMEOUT_SECONDS`,
@@ -1275,18 +1280,18 @@ The index is self-healing: `scan_actions` prunes any `actions` row whose backing
 
 ## Exit codes
 
-| Code | Meaning                                                                   |
-|------|---------------------------------------------------------------------------|
-| 0    | Run completed (with or without finding work).                             |
-| 1    | Paused. Returned by `run` when a pause is already set at start, and recorded on the `runs` row of a run the global pause stopped mid-flight. |
-| 2    | Lock contention (previous run still going).                               |
-| 3    | Config error (action YAML missing, malformed, or missing required field). |
-| 4    | Daily cap reached (`max_runs_per_day`).                                   |
-| 5    | Unexpected error (see logs).                                              |
+| Code | Meaning                                                                                                                                                         |
+| ---- | --------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| 0    | Run completed (with or without finding work).                                                                                                                   |
+| 1    | Paused. Returned by `run` when a pause is already set at start, and recorded on the `runs` row of a run the global pause stopped mid-flight.                    |
+| 2    | Lock contention (previous run still going).                                                                                                                     |
+| 3    | Config error (action YAML missing, malformed, or missing required field).                                                                                       |
+| 4    | Daily cap reached (`max_runs_per_day`).                                                                                                                         |
+| 5    | Unexpected error (see logs).                                                                                                                                    |
 | 6    | Over budget: the daily budget (`daily_budget_usd`) was already spent when the run started, or the run reached its own ceiling (`run_budget_usd`) while working. |
-| 7    | Conflict: a mutating command was refused (e.g. `action delete` while a run for that action is in flight). |
-| 8    | Login required: the run stopped picking up new jobs because the Claude login needs renewing. |
-| 130  | Run cancelled in flight (operator cancel via the API / web UI / CLI).     |
+| 7    | Conflict: a mutating command was refused (e.g. `action delete` while a run for that action is in flight).                                                       |
+| 8    | Login required: the run stopped picking up new jobs because the Claude login needs renewing.                                                                    |
+| 130  | Run cancelled in flight (operator cancel via the API / web UI / CLI).                                                                                           |
 
 Exit code 130 is recorded on the `runs` row, not returned by the `run` subcommand; the web UI and CLI render it as a
 distinct "canceled" badge. Exit code 1 is likewise recorded on the `runs` row of a run that stopped picking
@@ -1309,7 +1314,7 @@ Bindings available to snippets (the `$`-prefixed nu names below; under a non-nu 
 variables holding compact JSON):
 
 | Binding          | `input.command` | `filter` | `pre` | `prompt` | `post` |
-|------------------|:---------------:|:--------:|:-----:|:--------:|:------:|
+| ---------------- | :-------------: | :------: | :---: | :------: | :----: |
 | `$env`           |       yes       |   yes    |  yes  |   yes    |  yes   |
 | `$job`           |        -        |   yes    |  yes  |   yes    |  yes   |
 | `$workdir`       |        -        |   yes    |  yes  |   yes    |  yes   |

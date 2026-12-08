@@ -129,7 +129,6 @@ and `regather_interval_secs` (default `60`, must be `>= 1`). Both apply on the n
 > `claude-run run <action>` path still takes it as a cross-process guard; running standalone `run` for an action the
 > daemon also schedules is unsupported concurrent use.
 
-
 ## Global pause and the restart-safety workflow
 
 Applying an update does not restart the service, and restarting while jobs are running kills them mid-flight. The

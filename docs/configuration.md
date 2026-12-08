@@ -4,12 +4,12 @@
 
 The image sets each root with its env var; [self-hosting.md](self-hosting.md) maps them to volumes.
 
-| Container path      | Env var                  | What                                                                                            |
-|---------------------|--------------------------|-------------------------------------------------------------------------------------------------|
-| `/config`           | `CLAUDE_RUN_CONFIG_DIR`  | `config.toml`, `actions/*.yml`, `secrets.key`, `mcp-master.key`, `mcp-session.key`  |
-| `/data`             | `CLAUDE_RUN_DATA_DIR`    | `state.db` (SQLite backend only; see "State store backend"), `workdirs/`, `mcp-web.db` |
-| `/state`            | `CLAUDE_RUN_STATE_DIR`   | `logs/daemon.log`, `logs/<action>/<output.file>`, `logs/<action>/streams/<key>-attempt-<n>.jsonl`, `snippets/`, `webhook-logs/` |
-| `/run/claude-run`   | `CLAUDE_RUN_RUNTIME_DIR` | `daemon.pid`, `locks/<action>.lock` (no `daemon.sock`: the image runs `serve --no-socket`)      |
+| Container path    | Env var                  | What                                                                                                                            |
+| ----------------- | ------------------------ | ------------------------------------------------------------------------------------------------------------------------------- |
+| `/config`         | `CLAUDE_RUN_CONFIG_DIR`  | `config.toml`, `actions/*.yml`, `secrets.key`, `mcp-master.key`, `mcp-session.key`                                              |
+| `/data`           | `CLAUDE_RUN_DATA_DIR`    | `state.db` (SQLite backend only; see "State store backend"), `workdirs/`, `mcp-web.db`                                          |
+| `/state`          | `CLAUDE_RUN_STATE_DIR`   | `logs/daemon.log`, `logs/<action>/<output.file>`, `logs/<action>/streams/<key>-attempt-<n>.jsonl`, `snippets/`, `webhook-logs/` |
+| `/run/claude-run` | `CLAUDE_RUN_RUNTIME_DIR` | `daemon.pid`, `locks/<action>.lock` (no `daemon.sock`: the image runs `serve --no-socket`)                                      |
 
 `workdir_base` (action YAML field or `CLAUDE_RUN_WORKDIR_BASE` env) overrides where per-job workdirs live; defaults to
 `$CLAUDE_RUN_DATA_DIR/workdirs` (`/data/workdirs` in the container). Supports `~`, `$VAR`, `${VAR}` expansion.
@@ -24,11 +24,11 @@ runner changes with the choice.
 **Three inputs, highest precedence first.** The backend has to be known before the DB is open, so this is a bootstrap
 setting, never one of the DB-backed Settings sections:
 
-| Input | Form |
-|---|---|
-| `CLAUDE_RUN_DATABASE_URL_FILE` | path to a file whose contents are the URL |
-| `CLAUDE_RUN_DATABASE_URL` | the URL itself |
-| `[database] url` in `config.toml` | the URL itself |
+| Input                             | Form                                      |
+| --------------------------------- | ----------------------------------------- |
+| `CLAUDE_RUN_DATABASE_URL_FILE`    | path to a file whose contents are the URL |
+| `CLAUDE_RUN_DATABASE_URL`         | the URL itself                            |
+| `[database] url` in `config.toml` | the URL itself                            |
 
 All three unset means SQLite at `<CLAUDE_RUN_DATA_DIR>/state.db`, exactly as before this existed: an existing install
 needs no config edit, moves no data, and re-runs no migration. A `postgres://` or `postgresql://` URL selects
@@ -182,6 +182,10 @@ effective non-secret values in a read-only grid, with the password shown only as
 DB-backed `config.email` row from an earlier version is retired automatically on the first start after upgrading: the
 daemon logs one warning naming the key and the old host/from (never the password) and deletes both the row and its
 `email-smtp-password` secret.
+
+## Claude sign-in code wait
+
+`CLAUDE_RUN_LOGIN_CODE_TIMEOUT_SECONDS` sets how long the Settings -> Auth sign-in waits for `claude auth login` to exit or answer after the operator pastes the code (SPEC-7.5.4). It is a whole number of seconds from `1` to `900`, default `45`, read once when the daemon starts. A value that is not a whole number in that range stops startup with an error naming the variable and the value. The `30s` wait for the authorize link is not configurable.
 
 ## Run comment footer
 

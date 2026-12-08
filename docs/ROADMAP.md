@@ -117,16 +117,16 @@ not as a silent no-op.
 
 ### What changes
 
-| Today                                                                                   | Proposed                                                                                               |
-|-----------------------------------------------------------------------------------------|--------------------------------------------------------------------------------------------------------|
-| Tool-less classifier at ingest, then `ci-failure-analysis` comments every 60s poll        | One analysis at ingest, only for a new fingerprint; its verdict routes the failure                      |
-| Dedupe by YouTrack full-text search on branch-scoped markers                              | Fingerprint table in the runner's database, branch-agnostic, exact and immediate                        |
-| A failure matching a resolved issue is dropped silently                                   | The issue is reopened as a regression                                                                   |
-| The queuing setting off drops code failures; the open-PR check drops them silently       | Every code defect gets an issue; a human's PR gets the analysis as a PR comment                          |
-| `ci-failure-reconcile` collapses duplicates and polls for green on `main`                 | Removed: duplicates cannot form; a YouTrack workflow resolves an issue when its own PR merges |
-| `forgejo-ci-fix` iterates on the bot's PRs, matched by login string                       | Removed: a failure on an agent PR goes back to its source issue, identified by the runner's own PR record |
-| Automerge polls for 300s                                                                  | A "run succeeded" event triggers automerge                                                              |
-| A PR merged before its CI finished leaves the failure on a dead branch                    | A failure with no open PR belongs to `main`, and the fix branches from `main`                           |
+| Today                                                                              | Proposed                                                                                                  |
+| ---------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------- |
+| Tool-less classifier at ingest, then `ci-failure-analysis` comments every 60s poll | One analysis at ingest, only for a new fingerprint; its verdict routes the failure                        |
+| Dedupe by YouTrack full-text search on branch-scoped markers                       | Fingerprint table in the runner's database, branch-agnostic, exact and immediate                          |
+| A failure matching a resolved issue is dropped silently                            | The issue is reopened as a regression                                                                     |
+| The queuing setting off drops code failures; the open-PR check drops them silently | Every code defect gets an issue; a human's PR gets the analysis as a PR comment                           |
+| `ci-failure-reconcile` collapses duplicates and polls for green on `main`          | Removed: duplicates cannot form; a YouTrack workflow resolves an issue when its own PR merges             |
+| `forgejo-ci-fix` iterates on the bot's PRs, matched by login string                | Removed: a failure on an agent PR goes back to its source issue, identified by the runner's own PR record |
+| Automerge polls for 300s                                                           | A "run succeeded" event triggers automerge                                                                |
+| A PR merged before its CI finished leaves the failure on a dead branch             | A failure with no open PR belongs to `main`, and the fix branches from `main`                             |
 
 ### Walkthrough: the worked example under the proposal
 

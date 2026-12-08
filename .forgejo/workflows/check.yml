@@ -69,7 +69,7 @@ jobs:
 
       - name: Classify the diff
         id: classify
-        uses: https://dev.a8n.run/psa-systems/common/.forgejo/actions/classify-diff@main
+        uses: https://dev.a8n.run/psa-systems/common/.forgejo/actions/classify-diff@d59874dd7502a00a5e551449b532b6827d8d69a0 # main
 
   claude-md:
     # Runs on every push and PR, docs-only ones included, since
@@ -135,10 +135,10 @@ jobs:
       - name: Take build parallelism from the runner
         # Exports CARGO_BUILD_JOBS / NEXTEST_TEST_THREADS / CI_JOBS; warns and
         # falls back to a low CPU-derived value when the runner did not set them.
-        uses: https://dev.a8n.run/psa-systems/common/.forgejo/actions/build-parallelism@main
+        uses: https://dev.a8n.run/psa-systems/common/.forgejo/actions/build-parallelism@d59874dd7502a00a5e551449b532b6827d8d69a0 # main
 
       - name: Start job metrics sampler
-        uses: https://dev.a8n.run/psa-systems/common/.forgejo/actions/job-metrics-start@main
+        uses: https://dev.a8n.run/psa-systems/common/.forgejo/actions/job-metrics-start@d59874dd7502a00a5e551449b532b6827d8d69a0 # main
 
       - name: Start test profile sampler
         # PSPEC-2.7.1, PSPEC-2.1.3: samples host MemAvailable and this job's own
@@ -321,7 +321,7 @@ jobs:
       - name: Report job metrics
         # Last and always(), so a failing job still reports (composite actions have no post hook).
         if: always()
-        uses: https://dev.a8n.run/psa-systems/common/.forgejo/actions/job-metrics-report@main
+        uses: https://dev.a8n.run/psa-systems/common/.forgejo/actions/job-metrics-report@d59874dd7502a00a5e551449b532b6827d8d69a0 # main
 
   image:
     # Full checks only (SPEC-11.3.4): compiles the builder stage and pushes
@@ -343,7 +343,7 @@ jobs:
           submodules: true
 
       - name: Set up buildx builder
-        uses: https://dev.a8n.run/psa-systems/common/.forgejo/actions/setup-buildx@main
+        uses: https://dev.a8n.run/psa-systems/common/.forgejo/actions/setup-buildx@d59874dd7502a00a5e551449b532b6827d8d69a0 # main
         with:
           name: check-image
 
@@ -371,15 +371,11 @@ jobs:
           persist-credentials: false
 
       - name: Secrets scan
-        uses: https://dev.a8n.run/psa-systems/common/.forgejo/actions/check-secrets@main
+        uses: https://dev.a8n.run/psa-systems/common/.forgejo/actions/check-secrets@d59874dd7502a00a5e551449b532b6827d8d69a0 # main
         with:
-          # Placeholder credentials only, also present in git history: the CI
-          # former CI Postgres service password, the docs/configuration.md and compose.yml example
-          # URIs, the token-shaped remote URLs in src/ tests, the nu
-          # interpolation in the removed scripts/claude-run.nu, and the
-          # retry_git_network redaction test's placeholder URL (# still present in this branch's history even after the test
-          # itself moved to an already-allowlisted shape).
-          kingfisher_skip_regex: 'claude_run:(claude_run|secret|\(\$password\)|<that password>)@|^x-access-token$|oauth2:(secret|tok|tok-123|\(\$pat\))@|ghp_(secret|from_login|action)@|user:s3cr3t@'
+          # Placeholder credentials, also in git history; equals the justfile's secrets_kingfisher_skip_regex
+          # (PSTD-1.8.5), so it holds no backslash.
+          kingfisher_skip_regex: "claude_run:(claude_run|secret|[(][$]password[)]|<that password>)@|^x-access-token$|oauth2:(secret|tok|tok-123|[(][$]pat[)])@|ghp_(secret|from_login|action)@|user:s3cr3t@"
 
   specification:
     # SPEC-11.2.5, PSTD-1.1.8: runs on every pull request to `main`, including a
@@ -395,7 +391,25 @@ jobs:
           fetch-depth: 1
 
       - name: Check specification scope
-        uses: https://dev.a8n.run/psa-systems/common/.forgejo/actions/check-specification@main
+        uses: https://dev.a8n.run/psa-systems/common/.forgejo/actions/check-specification@d59874dd7502a00a5e551449b532b6827d8d69a0 # main
+
+  dprint:
+    # PSTD-1.3.7: runs on every pull request, with no continue-on-error and no
+    # `if:` that would skip it (PSTD-1.3.8) beyond the PSTD-1.1.14 title/label-only
+    # re-run, including a `specification` head branch (PSTD-1.1.9).
+    if: github.event.action != 'edited' && github.event.action != 'labeled' && github.event.action != 'unlabeled'
+    name: dprint check
+    runs-on: ${{ vars.RUNS_ON_OPENSUSE_MEDIUM }}
+    steps:
+      - name: Clone the repository
+        uses: https://code.forgejo.org/actions/checkout@v7
+        with:
+          fetch-depth: 1
+          # The justfile imports common/common.just and dprint.json extends common/dprint-base.json.
+          submodules: true
+
+      - name: Check dprint
+        run: just check-dprint
 
   spelling:
     # PSTD-1.3.3: runs on every pull request, with no continue-on-error and no
@@ -412,7 +426,7 @@ jobs:
           fetch-depth: 1
 
       - name: Check spelling
-        uses: https://dev.a8n.run/psa-systems/common/.forgejo/actions/check-spelling@main
+        uses: https://dev.a8n.run/psa-systems/common/.forgejo/actions/check-spelling@d59874dd7502a00a5e551449b532b6827d8d69a0 # main
         with:
           # PSTD-1.3.3: pinned MAJOR.MINOR.PATCH, never a range or `latest` (SPEC-8.18.1).
           version: "10.5.2"

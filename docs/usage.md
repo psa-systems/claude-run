@@ -59,16 +59,16 @@ claude-run --version
 
 It exposes exactly eight tools, each read-only (no tool ever writes):
 
-| Tool | Purpose |
-|---|---|
-| `get_status` | the same blocks `claude-run status` prints, with `"source": "database"` in place of the CLI's `daemon` / `socket_expected_at` keys |
-| `list_runs` | recent runs, optionally filtered by action name or to failures only |
-| `get_run` | one run's row plus its job outcomes |
-| `get_attempts` | attempt-count history for one action/key pair |
-| `get_stream_log` | the tail of one job attempt's stream log (`tail_lines`, capped and reported as `truncated` when the log is longer) |
-| `get_gate_output` | the full stored output of one job attempt's failed SPEC-3.3.20 through SPEC-3.3.25 verification gate |
-| `list_ci_failures` | recent CI-failure records, optionally filtered by state |
-| `get_ci_failure` | one CI-failure record by id |
+| Tool               | Purpose                                                                                                                            |
+| ------------------ | ---------------------------------------------------------------------------------------------------------------------------------- |
+| `get_status`       | the same blocks `claude-run status` prints, with `"source": "database"` in place of the CLI's `daemon` / `socket_expected_at` keys |
+| `list_runs`        | recent runs, optionally filtered by action name or to failures only                                                                |
+| `get_run`          | one run's row plus its job outcomes                                                                                                |
+| `get_attempts`     | attempt-count history for one action/key pair                                                                                      |
+| `get_stream_log`   | the tail of one job attempt's stream log (`tail_lines`, capped and reported as `truncated` when the log is longer)                 |
+| `get_gate_output`  | the full stored output of one job attempt's failed SPEC-3.3.20 through SPEC-3.3.25 verification gate                               |
+| `list_ci_failures` | recent CI-failure records, optionally filtered by state                                                                            |
+| `get_ci_failure`   | one CI-failure record by id                                                                                                        |
 
 `limit` and `tail_lines` arguments error above their max rather than silently clamping. Example client config:
 
@@ -112,7 +112,7 @@ will want to know about:
   reachable in every gate state, including on `/login` and `/setup` while signed out. See `SPEC-4.3.38` through `SPEC-4.3.39`.
 - **Dashboard** (`/`) leads with the conditions that make work stop without anything failing: the global-pause card, the
   24h diagnostics banner (see "Access check"), the stale-dependency-gate banner,
-and the attempt-cap banner. The diagnostics banner is one line: how many `warn`/`error`
+  and the attempt-cap banner. The diagnostics banner is one line: how many `warn`/`error`
   events the last 24h holds, how many of those
   are still-open repo-access failures (whose remedy is the access check, so they are named separately), and a link to
   the Logs screen for the messages themselves. The
@@ -217,14 +217,14 @@ One service (`src/access.rs`) backs three surfaces, so they cannot drift:
 
 The probes, per enabled `youtrack` action:
 
-| Probe | Command | What it proves |
-|---|---|---|
-| Tracker identity | `yt auth verify` | the token is valid; the row names the authenticated login |
-| Project read | `yt project show <KEY>` | the project is readable by that token |
-| VCS binding | `yt project vcs list <KEY> --enabled-only` | an enabled binding exists, and which host / repo it resolves to |
-| Query | `yt list --query="<action query> project: <KEY>" --top 1` | the action's own query executes under that credential |
-| Forge identity | `fj whoami` (or the GitHub identity read) | which forge account the PR would be opened as |
-| Repo access | `Forge::repo_access` | both scope categories the PR path crosses, the same probe the poll-time preflight runs |
+| Probe            | Command                                                   | What it proves                                                                         |
+| ---------------- | --------------------------------------------------------- | -------------------------------------------------------------------------------------- |
+| Tracker identity | `yt auth verify`                                          | the token is valid; the row names the authenticated login                              |
+| Project read     | `yt project show <KEY>`                                   | the project is readable by that token                                                  |
+| VCS binding      | `yt project vcs list <KEY> --enabled-only`                | an enabled binding exists, and which host / repo it resolves to                        |
+| Query            | `yt list --query="<action query> project: <KEY>" --top 1` | the action's own query executes under that credential                                  |
+| Forge identity   | `fj whoami` (or the GitHub identity read)                 | which forge account the PR would be opened as                                          |
+| Repo access      | `Forge::repo_access`                                      | both scope categories the PR path crosses, the same probe the poll-time preflight runs |
 
 With no target named, the check resolves the projects the action's own query reaches (up to 10; a larger set says so in
 its own row rather than truncating silently) and the repos those projects bind to. Credentials are materialized exactly

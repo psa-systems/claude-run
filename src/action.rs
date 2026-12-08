@@ -430,6 +430,13 @@ pub struct Dependencies {
     /// `false` ignores links to issues in other projects: an audit
     /// Epic must not wait on the product-project findings it filed as subtasks.
     pub block_cross_project: bool,
+    /// SPEC-3.3.2: `true` treats an open blocker whose custom field holds this
+    /// action's needs-review or failed value as settled, so a parked blocker
+    /// no longer holds the issue Queued; the run is told which blockers were
+    /// parked so it can report them. `false` (the default) keeps the strict
+    /// gate. The shipped `audit-run` action sets it, so a daily parent run is
+    /// not held forever by a parked per-target subtask.
+    pub settle_parked: bool,
 }
 
 impl Default for Dependencies {
@@ -439,6 +446,7 @@ impl Default for Dependencies {
             recheck_timeout: default_recheck_timeout(),
             block_on: default_block_on(),
             block_cross_project: true,
+            settle_parked: false,
         }
     }
 }
@@ -1176,6 +1184,7 @@ post:
         assert_eq!(deps.recheck_timeout, "5m");
         assert_eq!(deps.block_on, vec!["depends on", "parent for"]);
         assert!(deps.block_cross_project);
+        assert!(!deps.settle_parked, "the strict gate is the default");
     }
 
     /// An untouched `dependencies` block round-trips out of the
@@ -1817,6 +1826,9 @@ native:
         // The parent gate is what makes the daily summary run last, so it must
         // not be disabled here.
         assert!(cfg.youtrack.dependencies.enabled);
+        // A parked per-target subtask must not hold the daily
+        // parent Queued forever.
+        assert!(cfg.youtrack.dependencies.settle_parked);
         // One audit at a time: the cost-control property.
         assert_eq!(action.concurrency.max_parallel, 1);
 

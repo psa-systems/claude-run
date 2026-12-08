@@ -49,6 +49,7 @@ Each line names one rule and links its full text. A new convention adds one inde
 - `actions/SCHEMA.md` is the authoritative action schema; a change updates runner and doc together ([details](docs/conventions/governance.md#action-schema))
 - `docs/specification.md` is normative: code cites `SPEC-<chapter>.<section>.<n>`, and every attempt with commits ends with a pushed branch ([details](docs/conventions/specification.md))
 - A `specification`-branch PR runs only three CI jobs ([details](docs/conventions/specification.md#the-specification-branch-flow))
+- A runner agent never edits a specification document and reports a gap instead of filing it ([details](docs/conventions/specification.md#agents-never-edit-the-specification))
 
 ### Web UI authentication
 
@@ -140,13 +141,13 @@ Each line names one rule and links its full text. A new convention adds one inde
 
 The Rust port is complete: all six phases are merged. The table is kept because code comments still cite these phase numbers.
 
-| Phase | Scope                                                                | Status                          |
-|-------|----------------------------------------------------------------------|---------------------------------|
-| 1     | `run` / `migrate`, all core modules, SQLite-backed state             | merged                          |
-| 2     | `serve [--detach]`, scheduler, unix-socket API, lock, pause-in-DB    | merged                          |
-| 3     | Web UI (axum templates + HTMX + SSE), TCP listener, log streaming    | merged                          |
-| 4     | Action edit / import / export through the API                        | merged               |
-| 5     | Token auth for non-loopback binds                                    | merged              |
+| Phase | Scope                                                                | Status |
+| ----- | -------------------------------------------------------------------- | ------ |
+| 1     | `run` / `migrate`, all core modules, SQLite-backed state             | merged |
+| 2     | `serve [--detach]`, scheduler, unix-socket API, lock, pause-in-DB    | merged |
+| 3     | Web UI (axum templates + HTMX + SSE), TCP listener, log streaming    | merged |
+| 4     | Action edit / import / export through the API                        | merged |
+| 5     | Token auth for non-loopback binds                                    | merged |
 | 6     | Retention policy enforcement on the unbounded history tables, polish | merged |
 
 Two unrelated numbering schemes both say "Phase N", and a bare `grep 'Phase 3'` returns hits from both. The roadmap phases in this table are one (e.g. `src/web/mod.rs` "Phase 3" = Web UI, `src/auth.rs` "Phase 5" = token auth). The separate native-actions epic is the other;

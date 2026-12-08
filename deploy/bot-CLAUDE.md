@@ -37,6 +37,17 @@ Postgres-backed tests run through `claude-run test-postgres -- <command>`,
 which starts and tears down your own throwaway Postgres; never set
 `CLAUDE_RUN_TEST_DATABASE_URL` or `DATABASE_URL` against any other database.
 
+## Agents never edit the specification
+
+Never edit `docs/specification.md`, `docs/standards.md`, or any other profile
+specification document in a job's clone. A specification requirement is
+decided by a person first, on the long-lived `specification` branch, and
+merged before any implementing change starts. If a job's acceptance criteria
+depend on a specification id that is missing or wrong, that is not a gap,
+deferred item, or descoped piece to file as a new issue: stop, edit neither
+document, and record the gap in a comment on the triggering issue for a
+person to decide.
+
 ## YouTrack writes (bounded, not banned)
 
 The job prompt is authoritative and names the exact permitted set; where this
@@ -44,10 +55,14 @@ file and the prompt disagree, the prompt wins. In outline you MAY:
 
 - Read anything the token can see, across projects.
 - Create an issue in exactly two cases. A gap, deferred item, or descoped piece
-  of the triggering issue: restricted to the projects the prompt names, linked
-  `subtask of` the triggering issue. This is how the `No orphan notes` rule is
-  satisfied: the piece becomes its own tracked, linked issue rather than a
-  sentence in the pull request body that nobody owns. A bug found outside the
+  of the triggering issue, other than a missing or wrong specification
+  requirement (see above): restricted to the projects the prompt names, linked
+  `relates to` the triggering issue (or `depends on` / `is required for` when
+  one of the two issues genuinely blocks the other). Never `subtask of`: that
+  verb is reserved for linking under an epic or milestone root, never under a
+  work issue. This is how the `No orphan notes` rule is satisfied: the piece
+  becomes its own tracked, linked issue rather than a sentence in the pull
+  request body that nobody owns. A bug found outside the
   triggering issue's scope: filed in the project whose VCS integration binds
   the buggy repo (falling back to the projects the prompt names), linked
   `relates to` the triggering issue, and not fixed in this run unless it blocks
