@@ -13231,10 +13231,10 @@ mod tests {
             );
         }
 
-        /// An Anthropic API key save clears login-required with no restart,
-        /// alongside a brokered sign-in and the status probe.
+        /// SPEC-3.7.5: an Anthropic API key save clears an API-key-sourced login-required
+        /// trip with no restart, and leaves a login-sourced one in place.
         #[tokio::test]
-        async fn saving_an_api_key_clears_login_required() {
+        async fn saving_an_api_key_clears_only_an_api_key_trip() {
             use age::secrecy::ExposeSecret;
             // The save encrypts through the process-global key env; without a
             // key of its own this fails with 422 wherever no operator key exists.
@@ -13253,21 +13253,35 @@ mod tests {
                 "invocation",
                 crate::readiness::CredentialSource::Login,
             );
-            assert!(gate.is_login_required());
             let s = web_state_with_readiness(tmp.path(), gate.clone()).await;
+            let save = |s: WebState| async move {
+                auth_save_claude(
+                    State(s),
+                    Form(AuthClaudeForm {
+                        api_key: "sk-ant-test-key".to_string(),
+                    }),
+                )
+                .await
+                .unwrap()
+            };
 
-            let resp = auth_save_claude(
-                State(s.clone()),
-                Form(AuthClaudeForm {
-                    api_key: "sk-ant-test-key".to_string(),
-                }),
-            )
-            .await
-            .unwrap();
+            let resp = save(s.clone()).await;
+            assert_eq!(resp.status(), StatusCode::SEE_OTHER);
+            assert!(
+                gate.is_login_required(),
+                "a key save must not clear a login-sourced trip"
+            );
+
+            gate.trip_login_required(
+                "Invalid API key",
+                "invocation",
+                crate::readiness::CredentialSource::ApiKey,
+            );
+            let resp = save(s.clone()).await;
             assert_eq!(resp.status(), StatusCode::SEE_OTHER);
             assert!(
                 !gate.is_login_required(),
-                "saving an API key must clear login-required"
+                "saving an API key must clear an API-key-sourced trip"
             );
 
             std::env::remove_var(crate::secrets::KEY_FILE_ENV);
