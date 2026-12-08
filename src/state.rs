@@ -1858,13 +1858,16 @@ pub async fn peer_cursor_record_error(
 pub const EXPECTED_WINDOW: usize = 20;
 /// SPEC-3.13.1 through SPEC-3.13.5: fewer completed attempts than this say "no history".
 pub const EXPECTED_MIN_ATTEMPTS: usize = 3;
+/// SPEC-3.13.1 through SPEC-3.13.5: attempts older than this many days are left out, so a
+/// slow period ages out of the estimate instead of lingering in a quiet action's last 20.
+pub const EXPECTED_MAX_AGE_DAYS: i64 = 7;
 
 /// SPEC-3.13.1 through SPEC-3.13.5: what a start notice says about how long the work should take.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ExpectedDuration {
     /// Fewer than [`EXPECTED_MIN_ATTEMPTS`] completed attempts of the action and stage.
     NoHistory,
-    /// The median of the last [`EXPECTED_WINDOW`] completed attempts.
+    /// The median of the last [`EXPECTED_WINDOW`] completed attempts within [`EXPECTED_MAX_AGE_DAYS`].
     Median(std::time::Duration),
     /// The history could not be read; the failure is logged where it happened.
     Unavailable,
@@ -1909,21 +1912,26 @@ pub fn median_duration(durations_ms: &[i64]) -> ExpectedDuration {
 }
 
 /// SPEC-3.13.1 through SPEC-3.13.5: the durations of the last [`EXPECTED_WINDOW`] completed attempts
-/// of `action` at `stage`, newest first. A row with no measured duration
-/// (`duration_ms = 0`, as the webhook runs record) is not a completed measurement.
+/// of `action` at `stage` that finished within [`EXPECTED_MAX_AGE_DAYS`], newest first. A row with
+/// no measured duration (`duration_ms = 0`, as the webhook runs record) is not a completed measurement.
 pub async fn recent_attempt_durations_ms(
     pool: &DbPool,
     action: &str,
     stage: &str,
 ) -> Result<Vec<i64>> {
+    // `ts` is RFC 3339 UTC at second precision, so a string comparison orders it.
+    let since = (Utc::now() - chrono::Duration::days(EXPECTED_MAX_AGE_DAYS))
+        .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
     let sql = format!(
         "SELECT duration_ms FROM job_outcomes WHERE action_name = ? AND stage = ? \
-         AND attempt_counted = 1 AND duration_ms > 0 ORDER BY ts DESC, id DESC LIMIT {EXPECTED_WINDOW}"
+         AND attempt_counted = 1 AND duration_ms > 0 AND ts >= ? \
+         ORDER BY ts DESC, id DESC LIMIT {EXPECTED_WINDOW}"
     );
     let rows: Vec<i64> =
         sqlx::query_scalar(sqlx::AssertSqlSafe(crate::db::q(pool, &sql).into_owned()))
             .bind(action)
             .bind(stage)
+            .bind(since)
             .fetch_all(pool)
             .await?;
     Ok(rows)
@@ -4026,6 +4034,67 @@ mod tests {
             .unwrap();
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].job_key, "deadbeef");
+    }
+
+    /// SPEC-3.13.1 through SPEC-3.13.5: attempts older than the age bound are left out, so old
+    /// slow rows neither count toward the median nor toward the 3-attempt minimum.
+    #[tokio::test]
+    async fn expected_duration_ignores_attempts_older_than_the_age_bound() {
+        let pool = crate::db::test_pool().await;
+        let run_id = run_begin(&pool, "yt", "cli").await.unwrap();
+        for (i, ms) in [600_000, 600_000, 600_000, 600_000, 5_000, 5_000]
+            .into_iter()
+            .enumerate()
+        {
+            job_outcome_insert(
+                &pool,
+                &JobOutcome {
+                    run_id,
+                    action_name: "yt",
+                    job_key: &format!("K-{i}"),
+                    attempt: 1,
+                    ok: true,
+                    claude_ran: true,
+                    claude_ok: true,
+                    claude_cost_usd: 0.0,
+                    attempt_counted: true,
+                    summary: None,
+                    stream_log_path: None,
+                    duration_ms: ms,
+                    timed_out: false,
+                    stage: "initial",
+                    outcome: "success",
+                },
+            )
+            .await
+            .unwrap();
+        }
+        // Age the four slow rows past the bound.
+        let old = (Utc::now() - chrono::Duration::days(EXPECTED_MAX_AGE_DAYS + 1))
+            .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        sqlx::query(sqlx::AssertSqlSafe(
+            crate::db::q(
+                &pool,
+                "UPDATE job_outcomes SET ts = ? WHERE duration_ms = 600000",
+            )
+            .into_owned(),
+        ))
+        .bind(&old)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        // Two recent rows: under the minimum, even with four old ones.
+        assert_eq!(
+            expected_duration(&pool, "yt", "initial").await,
+            ExpectedDuration::NoHistory
+        );
+        assert_eq!(
+            recent_attempt_durations_ms(&pool, "yt", "initial")
+                .await
+                .unwrap(),
+            vec![5_000, 5_000]
+        );
     }
 
     /// SPEC-3.13.1 through SPEC-3.13.5: the expected duration is the median of the last
