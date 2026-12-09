@@ -6646,6 +6646,7 @@ struct AuthCodeForm {
 /// arrives (see `crate::claude_login`).
 async fn auth_login_start(State(s): State<WebState>) -> Result<Response, WebError> {
     let Some(broker) = s.api.claude_login.clone() else {
+        tracing::error!("claude sign-in start failed: no broker is available in this process");
         return render_settings_with(
             &s,
             StatusCode::SERVICE_UNAVAILABLE,
@@ -6662,6 +6663,10 @@ async fn auth_login_start(State(s): State<WebState>) -> Result<Response, WebErro
     match started {
         Ok(_) => Ok(Redirect::to("/settings#section-auth").into_response()),
         Err(e) => {
+            tracing::error!(
+                cause = %crate::claude_login::redact_urls(&e.to_string()),
+                "claude sign-in start failed"
+            );
             render_settings_with(
                 &s,
                 StatusCode::UNPROCESSABLE_ENTITY,
@@ -6685,6 +6690,9 @@ async fn auth_login_code(
     Form(form): Form<AuthCodeForm>,
 ) -> Result<Response, WebError> {
     let Some(broker) = s.api.claude_login.clone() else {
+        tracing::error!(
+            "claude sign-in code submission failed: no broker is available in this process"
+        );
         return render_settings_with(
             &s,
             StatusCode::SERVICE_UNAVAILABLE,
@@ -6737,6 +6745,10 @@ async fn auth_login_code(
         // The CLI refused the code and is still waiting: show its wording and
         // leave the session open for another paste.
         Ok(crate::claude_login::CodeOutcome::Retry(msg)) => {
+            tracing::warn!(
+                cause = %crate::claude_login::redact_urls(&msg),
+                "claude sign-in code refused"
+            );
             render_settings_full(
                 &s,
                 StatusCode::UNPROCESSABLE_ENTITY,
@@ -6749,6 +6761,10 @@ async fn auth_login_code(
             .await
         }
         Err(e) => {
+            tracing::error!(
+                cause = %crate::claude_login::redact_urls(&e.to_string()),
+                "claude sign-in code submission failed"
+            );
             render_settings_full(
                 &s,
                 StatusCode::UNPROCESSABLE_ENTITY,
@@ -13792,6 +13808,120 @@ mod tests {
                 gate.is_login_required(),
                 "an unverified sign-in must not clear login-required"
             );
+        }
+
+        /// A broker that fails to start logs the cause, with any URL the CLI
+        /// printed redacted rather than repeated in the log line.
+        #[tokio::test]
+        async fn a_failed_sign_in_start_logs_the_cause_without_the_url() {
+            let tmp = tempfile::tempdir().unwrap();
+            let base = web_state(tmp.path()).await;
+            let stub = tmp.path().join("claude-stub");
+            // Prints a URL the broker does not recognize as the authorize URL (no
+            // "oauth" in it), so `start()` still times out waiting for one and
+            // its error carries this line in the buffered output it reports.
+            crate::testutil::write_stub(
+                &stub,
+                "#!/bin/sh\n\
+                 echo \"see https://example.com/secret?token=leak-me-12345\"\n\
+                 exit 0\n",
+            );
+            let s = WebState {
+                api: Arc::new(AppState {
+                    claude_login: Some(Arc::new(crate::claude_login::LoginBroker::new())),
+                    claude_binary: stub.to_str().unwrap().to_string(),
+                    agent_config_dir: Some(tmp.path().to_path_buf()),
+                    ..(*base.api).clone()
+                }),
+                ..base
+            };
+
+            let capture = crate::testutil::LogCapture::start();
+            let resp = auth_login_start(State(s)).await.unwrap();
+            let logs = capture.text();
+            drop(capture);
+            assert_eq!(resp.status(), StatusCode::UNPROCESSABLE_ENTITY);
+            assert!(logs.contains("claude sign-in start failed"), "{logs}");
+            assert!(!logs.contains("https://"), "{logs}");
+            assert!(!logs.contains("leak-me-12345"), "{logs}");
+            assert!(logs.contains("[redacted-url]"), "{logs}");
+        }
+
+        /// With no broker configured, both handlers log the failure instead of
+        /// leaving the operator with a page and nothing in the daemon log.
+        #[tokio::test]
+        async fn an_unavailable_broker_logs_on_both_handlers() {
+            let tmp = tempfile::tempdir().unwrap();
+            let s = web_state(tmp.path()).await;
+
+            let capture = crate::testutil::LogCapture::start();
+            let resp = auth_login_start(State(s.clone())).await.unwrap();
+            let logs = capture.text();
+            drop(capture);
+            assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+            assert!(logs.contains("claude sign-in start failed"), "{logs}");
+
+            let capture = crate::testutil::LogCapture::start();
+            let resp = auth_login_code(
+                State(s),
+                Form(AuthCodeForm {
+                    code: "any".to_string(),
+                }),
+            )
+            .await
+            .unwrap();
+            let logs = capture.text();
+            drop(capture);
+            assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+            assert!(
+                logs.contains("claude sign-in code submission failed"),
+                "{logs}"
+            );
+        }
+
+        /// A refused code logs a warning naming the step, with the authorize URL
+        /// from the same session redacted out of the line.
+        #[tokio::test]
+        async fn a_refused_code_logs_a_warning_without_the_url() {
+            let tmp = tempfile::tempdir().unwrap();
+            let base = web_state(tmp.path()).await;
+            let stub = tmp.path().join("claude-stub");
+            crate::testutil::write_stub(
+                &stub,
+                "#!/bin/sh\n\
+                 echo \"If the browser didn't open, visit: https://claude.com/cai/oauth/authorize?code=true&state=s\"\n\
+                 printf 'Paste code here if prompted > '\n\
+                 read code\n\
+                 echo 'Invalid code.' >&2\n\
+                 sleep 30\n",
+            );
+            let s = WebState {
+                api: Arc::new(AppState {
+                    claude_login: Some(Arc::new(crate::claude_login::LoginBroker::new())),
+                    claude_binary: stub.to_str().unwrap().to_string(),
+                    agent_config_dir: Some(tmp.path().to_path_buf()),
+                    ..(*base.api).clone()
+                }),
+                ..base
+            };
+
+            auth_login_start(State(s.clone())).await.unwrap();
+            let capture = crate::testutil::LogCapture::start();
+            let resp = auth_login_code(
+                State(s),
+                Form(AuthCodeForm {
+                    code: "wrong-code".to_string(),
+                }),
+            )
+            .await
+            .unwrap();
+            let logs = capture.text();
+            drop(capture);
+            assert_eq!(resp.status(), StatusCode::UNPROCESSABLE_ENTITY);
+            assert!(logs.contains("claude sign-in code refused"), "{logs}");
+            assert!(logs.contains("Invalid code"), "{logs}");
+            assert!(!logs.contains("https://"), "{logs}");
+            assert!(!logs.contains("state=s"), "{logs}");
         }
 
         /// The shared banner fragment renders nothing when ready, the

@@ -454,6 +454,24 @@ fn extract_url(line: &str) -> Option<String> {
     url.contains("oauth").then(|| url.to_string())
 }
 
+/// Strip any URL out of `s` before it reaches a log line. The CLI's own output
+/// (buffered into an error message or a refusal's wording) can carry the
+/// authorize URL, whose query string holds the PKCE state; a log line must
+/// never repeat it.
+pub fn redact_urls(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut rest = s;
+    while let Some(start) = rest.find("https://") {
+        out.push_str(&rest[..start]);
+        let after = &rest[start..];
+        let end = after.find(char::is_whitespace).unwrap_or(after.len());
+        out.push_str("[redacted-url]");
+        rest = &after[end..];
+    }
+    out.push_str(rest);
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -476,6 +494,24 @@ mod tests {
             None
         );
         assert_eq!(extract_url("Paste code here if prompted > "), None);
+    }
+
+    #[test]
+    fn redact_urls_strips_the_authorize_url_and_its_query_string() {
+        let msg = "`claude auth login` exited 1: If the browser didn't open, visit: https://claude.com/cai/oauth/authorize?code=true&client_id=abc&state=xyz and paste the code";
+        let redacted = redact_urls(msg);
+        assert!(!redacted.contains("https://"), "{redacted}");
+        assert!(!redacted.contains("state=xyz"), "{redacted}");
+        assert!(redacted.contains("[redacted-url]"), "{redacted}");
+        assert!(redacted.contains("and paste the code"), "{redacted}");
+    }
+
+    #[test]
+    fn redact_urls_leaves_plain_text_alone() {
+        assert_eq!(
+            redact_urls("Invalid code. Please try again."),
+            "Invalid code. Please try again."
+        );
     }
 
     #[test]
