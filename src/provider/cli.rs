@@ -2430,7 +2430,12 @@ impl Forge for CliBackend {
     ) -> Result<Option<PullRequest>> {
         let branch = match self.resolve_feature_branch(workdir) {
             Ok(b) => b,
-            Err(_) => return Ok(None),
+            // Only the deliberate "no branch is ahead of base" finding is
+            // "nothing to checkpoint"; a real git failure must propagate
+            // instead of silently stopping checkpoints for the rest of the
+            // run (same bug class as `final_push`, see `is_no_commits_ahead`).
+            Err(e) if is_no_commits_ahead(&e) => return Ok(None),
+            Err(e) => return Err(e),
         };
         let repo = self.origin_repo_path(workdir)?;
         let token_url = self.clone_url(host, &repo).ok();
@@ -2518,7 +2523,12 @@ impl Forge for CliBackend {
     fn scan_tracker_refs(&self, workdir: &Path, pr: Option<(&str, &str)>) -> Result<Vec<String>> {
         let branch = match self.resolve_feature_branch(workdir) {
             Ok(b) => b,
-            Err(_) => return Ok(Vec::new()),
+            // Only the deliberate "no branch is ahead of base" finding means
+            // nothing to scan yet; a real git failure must propagate instead
+            // of bypassing the fail-closed tracker-key safety gate (same bug
+            // class as `final_push`, see `is_no_commits_ahead`).
+            Err(e) if is_no_commits_ahead(&e) => return Ok(Vec::new()),
+            Err(e) => return Err(e),
         };
         let mut hits = crate::provider::scan_tracker_keys(&branch);
 
@@ -3552,6 +3562,48 @@ mod tests {
         let err = b
             .final_push(Path::new("/tmp/wd"), "dev.a8n.run")
             .unwrap_err();
+        assert!(format!("{err}").contains("not a git repository"));
+    }
+
+    /// Same bug class as `final_push_propagates_a_real_git_failure_instead_of_degrading_to_noop`:
+    /// a real git failure inside `resolve_feature_branch` must propagate as
+    /// `Err` from `checkpoint_push` instead of degrading to `Ok(None)`.
+    #[test]
+    fn checkpoint_push_propagates_a_real_git_failure_instead_of_degrading_to_noop() {
+        let runner = StubRunner::new().fail(
+            "git",
+            &["rev-parse", "--abbrev-ref", "origin/HEAD"],
+            128,
+            "fatal: not a git repository",
+        );
+        let b = backend(runner);
+        let err = b
+            .checkpoint_push(
+                Path::new("/tmp/wd"),
+                "dev.a8n.run",
+                None,
+                "MX-16",
+                None,
+                None,
+            )
+            .unwrap_err();
+        assert!(format!("{err}").contains("not a git repository"));
+    }
+
+    /// Same bug class as `final_push_propagates_a_real_git_failure_instead_of_degrading_to_noop`:
+    /// a real git failure inside `resolve_feature_branch` must propagate as
+    /// `Err` from `scan_tracker_refs` instead of degrading to `Ok(Vec::new())`,
+    /// bypassing the fail-closed tracker-key safety gate.
+    #[test]
+    fn scan_tracker_refs_propagates_a_real_git_failure_instead_of_degrading_to_empty() {
+        let runner = StubRunner::new().fail(
+            "git",
+            &["rev-parse", "--abbrev-ref", "origin/HEAD"],
+            128,
+            "fatal: not a git repository",
+        );
+        let b = backend(runner);
+        let err = b.scan_tracker_refs(Path::new("/tmp/wd"), None).unwrap_err();
         assert!(format!("{err}").contains("not a git repository"));
     }
 
