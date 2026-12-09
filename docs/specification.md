@@ -442,7 +442,7 @@ PR comment "/claude ..." -> webhook -> authorize -> claude session -> push withi
   The flag is cleared only when a later run for the issue ends in Code Review; a re-queue continues the same PR (SPEC-3.3.8 through SPEC-3.3.19)
   and does not clear it by itself. A person merging the PR by hand is unaffected.
 
-- **SPEC-3.3.18**: Targets: `forgejo` (`base_url`, `token_ref`, `pr_strategy`) and `github` (`hosts`, `mcp_endpoint`, `token_ref`). A job
+- **SPEC-3.3.18**: Targets: `forgejo` (`base_url`, `token_ref`, `token_kind`, `pr_strategy`) and `github` (`hosts`, `mcp_endpoint`, `token_ref`). A job
   whose repository host is `github.com` or listed in `github.hosts` uses the GitHub backend; any other host uses `fj`.
 
 - **SPEC-3.3.19**: Prompt: `prompt` overrides; otherwise `prompt_preset` is `default` or `audit`.
@@ -2178,7 +2178,7 @@ implementation.
 | `[mcp] enabled` / `bind` / `public_url` / `admin_email` / `allowed_hosts` | `false` / `127.0.0.1:7322` / unset / unset / empty | MCP HTTP listener; `public_url` is required when enabled                           |
 
 - **SPEC-6.2.1**: `[webhook.sources.<name>]`: `provider` (`forgejo` default, `github`), `secret_ref`, `allowed_repos` (exact `owner/repo`,
-  `owner/*` or `*`; empty denies all), `rate_limit_per_min`, `log_token_ref`, `write_token_ref`. Enabling the listener
+  `owner/*` or `*`; empty denies all), `rate_limit_per_min`, `log_token_ref`, `log_token_kind`, `write_token_ref`, `write_token_kind`. Enabling the listener
   requires `secret_ref` and `write_token_ref` on every source.
 
 ### 6.3 DB-backed settings sections
@@ -2293,22 +2293,34 @@ implementation.
   scoping every materialized plaintext to that job's lifetime; concurrent jobs each get their own directory and never
   share a credential file.
 
-- **SPEC-7.2.3**: The `fj` host entry written for a per-job or daemon-service credential clones the operator's own key-store entry
-  for that host when one exists, keeping every non-token field (`type`, `name`, and any future addition) verbatim and
-  substituting only the token, so claude-run never re-derives `fj`'s store schema by hand; with no operator entry for
-  that host it synthesizes a complete `{type: "Application", name: "claude-run", token}` entry, since `fj` requires
-  `type` and `name` and rejects a token-only entry. The operator's own token for that host, if any, is never carried
-  into the per-job or service store.
+- **SPEC-7.2.3**: The `fj` host entry written for a per-job, daemon-service or log-call (SPEC-7.2.4) credential of kind
+  `pat` clones the operator's own key-store entry for that host when one exists, keeping every non-token field (`type`,
+  `name`, and any future addition) verbatim and substituting only the token, so claude-run never re-derives `fj`'s
+  store schema by hand; with no operator entry for that host it synthesizes a complete `{type: "Application", name:
+  "claude-run", token}` entry, since `fj` requires `type` and `name` and rejects a token-only entry. A credential of
+  kind `integration` always gets a synthesized `{type: "Integration", name: "claude-run", token, expires_at}` entry
+  (`expires_at` from SPEC-7.2.6), never a clone, since an operator entry of another type carries no expiry. The
+  operator's own token for that host, if any, is never carried into the per-job or service store.
 
 - **SPEC-7.2.4**: A throwaway single-host `fj` key store (used for a decrypted `log_token_ref` around one `fj actions logs` call) lives
   under its own temp `XDG_DATA_HOME` directory and is removed when its guard drops, so that credential's plaintext
   lifetime is scoped to the one call that needs it.
 
+- **SPEC-7.2.5**: Each Forgejo credential declares its kind beside its secret name: `log_token_kind` and
+  `write_token_kind` for a webhook source (SPEC-6.2.1), `forgejo.token_kind` for an action (SPEC-3.3.18), and
+  `auth.forgejo_token_kind` for the daemon (SPEC-7.3.1). The kind is `pat` (the default when absent, so every existing
+  configuration keeps its meaning) or `integration` (the secret holds an Authorized Integration JWT); any other value
+  is rejected when the settings are parsed or saved, naming the field.
+
+- **SPEC-7.2.6**: An `integration` credential's expiry is the `exp` claim of the JWT its secret holds, read without
+  verifying the signature (Forgejo verifies it). A secret whose value is not a three-part JWT with a numeric `exp`
+  must fail materialization with an error naming the secret, never its value, and nothing is written for `fj`.
+
 ### 7.3 Daemon service logins
 
 - **SPEC-7.3.1**: At serve start the daemon materializes its own logins to Claude, YouTrack, Forgejo and GitHub from the `auth`
   settings document: for each of `anthropic_key_ref` / `youtrack_token_ref` (with `youtrack_base_url`) /
-  `forgejo_token_ref` (with `forgejo_host`) / `github_token_ref` (with `github_host`) that is fully configured, the
+  `forgejo_token_ref` (with `forgejo_host` and `forgejo_token_kind`) / `github_token_ref` (with `github_host`) that is fully configured, the
   named secret is resolved and the credential materialized; a secret that fails to resolve, or resolves to an empty
   value, is a `warn` naming it, and every other configured credential is still materialized. With none of the four
   configured, every file this step would otherwise touch is left alone, so a login entered by hand inside the
@@ -2699,6 +2711,13 @@ implementation.
   operator needs to add, distinguishing an HTTP 403 (visible but refused: a scope or unit-permission gap) from an
   HTTP 404 (not visible at all: a missing grant) from a status-less failure (most likely transient or the same gap
   as the 403 case), since `fj` and `gh` phrase these differently in their own stderr.
+
+- **SPEC-8.9.3**: A call that would use an `integration` credential whose expiry (SPEC-7.2.6) has passed is not made,
+  and an `fj` authentication failure on an `integration` credential at or after its expiry is classified the same way:
+  both are reported as an expired outcome naming the credential's setting and the expiry as an RFC 3339 UTC
+  timestamp, with the remediation to store a fresh token in that secret. It is never rendered as a denied probe
+  (SPEC-8.9.2) and never names a scope or grant to add. This applies to the preflight probe, the access check (4.6)
+  and the CI-log fetch (SPEC-3.5.2).
 
 ### 8.10 Open-PR lookup degradation
 
