@@ -1097,6 +1097,10 @@ pub async fn reconcile_stuck_working_with_peers(
                 error!(action = %action_name, key = %key, error = %e, "stuck-working sweep: correction write failed; key left on Working until the next tick");
                 continue;
             }
+            // SPEC-3.12.3 evidence: action name, RFC 3339 timestamp (or
+            // "none recorded"), and two counts, none of which can hold a
+            // credential, so this correction's warn line and run_events
+            // message are safe to leave unredacted.
             let changed_at_display = changed_at
                 .map(|t| t.to_rfc3339())
                 .unwrap_or_else(|| "none recorded".to_string());
