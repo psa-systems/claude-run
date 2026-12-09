@@ -685,6 +685,17 @@ struct RawLinkedIssue {
     resolved: Option<i64>,
 }
 
+/// True only for [`CliBackend::resolve_feature_branch`]'s deliberate "no
+/// branch has commits ahead of base" finding: the one case [`CliBackend::
+/// final_push`] treats as legitimately nothing to push. Any other error
+/// (a failed git command, or the "multiple candidates" ambiguity) is a real
+/// failure and must propagate instead of reading the same as a clean no-op.
+fn is_no_commits_ahead(e: &Error) -> bool {
+    matches!(e, Error::Other(_))
+        && e.to_string()
+            .starts_with("no feature branch with commits ahead of")
+}
+
 impl CliBackend {
     /// Backend with default binary names (`yt`, `fj`) and the default forge key
     /// store under the user's data dir.
@@ -2481,7 +2492,12 @@ impl Forge for CliBackend {
     ) -> Result<Option<crate::provider::FinalPushReport>> {
         let branch = match self.resolve_feature_branch(workdir) {
             Ok(b) => b,
-            Err(_) => return Ok(None),
+            // Only `resolve_feature_branch`'s deliberate "no branch is ahead
+            // of base" finding degrades to "nothing to push"; a real git
+            // failure (a lost clone, a missing `origin/HEAD`, ...) must
+            // propagate instead of reading the same as a clean no-op.
+            Err(e) if is_no_commits_ahead(&e) => return Ok(None),
+            Err(e) => return Err(e),
         };
         let repo = self.origin_repo_path(workdir)?;
         let token_url = self.clone_url(host, &repo).ok();
@@ -3519,6 +3535,44 @@ mod tests {
 
     fn backend(runner: StubRunner) -> CliBackend {
         CliBackend::new(Arc::new(runner))
+    }
+
+    /// A real git failure inside `resolve_feature_branch` (not the
+    /// deliberate "no branch ahead of base" finding) must propagate as
+    /// `Err` from `final_push` instead of degrading to `Ok(None)`: SPEC-3.3.10.
+    #[test]
+    fn final_push_propagates_a_real_git_failure_instead_of_degrading_to_noop() {
+        let runner = StubRunner::new().fail(
+            "git",
+            &["rev-parse", "--abbrev-ref", "origin/HEAD"],
+            128,
+            "fatal: not a git repository",
+        );
+        let b = backend(runner);
+        let err = b
+            .final_push(Path::new("/tmp/wd"), "dev.a8n.run")
+            .unwrap_err();
+        assert!(format!("{err}").contains("not a git repository"));
+    }
+
+    /// No local branch is ahead of base: `final_push` degrades to a clean
+    /// no-op without attempting a push.
+    #[test]
+    fn final_push_is_a_noop_when_no_branch_is_ahead_of_base() {
+        let runner = StubRunner::new()
+            .ok(
+                "git",
+                &["rev-parse", "--abbrev-ref", "origin/HEAD"],
+                "origin/main",
+            )
+            .ok(
+                "git",
+                &["for-each-ref", "--format=%(refname:short)", "refs/heads/"],
+                "main\n",
+            );
+        let b = backend(runner);
+        let report = b.final_push(Path::new("/tmp/wd"), "dev.a8n.run").unwrap();
+        assert!(report.is_none());
     }
 
     #[test]
