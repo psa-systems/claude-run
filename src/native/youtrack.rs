@@ -971,11 +971,9 @@ pub async fn reconcile_stuck_working_with_peers(
             continue;
         }
 
-        let inflight: std::collections::HashSet<String> = match state::action_inflight_keys(
-            pool,
-            action_name,
-        )
-        .await
+        // SPEC-3.12.3: the list above spans every action, so a run of ANY action backs an issue.
+        let inflight: std::collections::HashSet<String> = match state::open_inflight_keys(pool)
+            .await
         {
             Ok(keys) => keys.into_iter().collect(),
             Err(e) => {
@@ -993,7 +991,11 @@ pub async fn reconcile_stuck_working_with_peers(
                 info!(action = %action_name, key = %key, "stuck-working sweep: Working and backed by a live run; left alone");
                 continue;
             }
-            if let Some(peer) = peer_in_flight.get(&(action_name.to_string(), key.to_string())) {
+            // SPEC-3.17.7: a peer listing the key under any action backs it.
+            if let Some(peer) = peer_in_flight
+                .iter()
+                .find_map(|((_, k), peer)| (k == key).then_some(peer))
+            {
                 info!(action = %action_name, key = %key, peer = %peer, "stuck-working sweep: Working and listed in flight by a reachable peer; left alone");
                 continue;
             }
@@ -1014,7 +1016,7 @@ pub async fn reconcile_stuck_working_with_peers(
                     continue;
                 }
             }
-            match state::action_inflight_keys(pool, action_name).await {
+            match state::open_inflight_keys(pool).await {
                 Ok(keys) if keys.iter().any(|k| k == key) => {
                     info!(action = %action_name, key = %key, "stuck-working sweep: a run picked the issue up during the sweep; left alone");
                     continue;
@@ -21775,6 +21777,72 @@ mod tests {
         let calls = runner.calls.lock().unwrap();
         assert!(!calls.iter().any(|c| c.contains("set-field")), "{calls:?}");
         assert!(!calls.iter().any(|c| c.contains("comment")), "{calls:?}");
+    }
+
+    /// SPEC-3.12.3: an issue run by one action is not corrected by another action's sweep. Both
+    /// actions list the same `Working` issue; only `owner-action` has an open run holding it.
+    #[tokio::test]
+    async fn reconcile_stuck_working_leaves_another_actions_live_run_alone() {
+        let pool = mem_pool().await;
+        let dir = tempfile::tempdir().unwrap();
+        let paths = test_paths(dir.path());
+        write_youtrack_action(&paths, "sweeper-action");
+        write_youtrack_action(&paths, "owner-action");
+        crate::daemon::scan_actions(&pool, &paths.actions_dir())
+            .await
+            .unwrap();
+        let run_id = state::run_begin(&pool, "owner-action", "scheduler")
+            .await
+            .unwrap();
+        state::run_inflight_add(&pool, run_id, "MX-22", "MX")
+            .await
+            .unwrap();
+
+        let runner = Arc::new(StubRunner::new().ok(
+            "yt",
+            &["list", "--query=AI Agent: Working", "--json"],
+            r#"[{"idReadable":"MX-22"}]"#,
+        ));
+        let dyn_runner: Arc<dyn CommandRunner> = runner.clone();
+
+        reconcile_stuck_working(&pool, &paths, &dyn_runner).await;
+
+        let calls = runner.calls.lock().unwrap();
+        assert!(!calls.iter().any(|c| c.contains("set-field")), "{calls:?}");
+        assert!(!calls.iter().any(|c| c.contains("comment")), "{calls:?}");
+        assert!(!calls.iter().any(|c| c.contains("history")), "{calls:?}");
+        // Skipped before any live-field read: with the old per-action check this call is made.
+        assert!(!calls.iter().any(|c| c.contains("get-field")), "{calls:?}");
+    }
+
+    /// SPEC-3.17.7: a peer that lists the key under a different action still backs the issue.
+    #[tokio::test]
+    async fn reconcile_stuck_working_leaves_a_peer_listed_under_another_action_alone() {
+        let pool = mem_pool().await;
+        let dir = tempfile::tempdir().unwrap();
+        let paths = test_paths(dir.path());
+        write_youtrack_action(&paths, "yt-action");
+        crate::daemon::scan_actions(&pool, &paths.actions_dir())
+            .await
+            .unwrap();
+        let runner = Arc::new(StubRunner::new().ok(
+            "yt",
+            &["list", "--query=AI Agent: Working", "--json"],
+            r#"[{"idReadable":"MX-42"}]"#,
+        ));
+        let dyn_runner: Arc<dyn CommandRunner> = runner.clone();
+        let mut peers = std::collections::HashMap::new();
+        peers.insert(
+            ("some-other-action".to_string(), "MX-42".to_string()),
+            "peer-b".to_string(),
+        );
+
+        reconcile_stuck_working_with_peers(&pool, &paths, &dyn_runner, &peers).await;
+
+        let calls = runner.calls.lock().unwrap();
+        assert!(!calls.iter().any(|c| c.contains("set-field")), "{calls:?}");
+        assert!(!calls.iter().any(|c| c.contains("comment")), "{calls:?}");
+        assert!(!calls.iter().any(|c| c.contains("get-field")), "{calls:?}");
     }
 
     /// A tracker read failure (`yt list` erroring) is logged and changes
