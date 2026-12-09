@@ -1034,7 +1034,11 @@ pub async fn reconcile_stuck_working_with_peers(
             // see. Leave it alone until the window passes; a genuine stranded
             // issue is still corrected once it does, and a crash of THIS
             // daemon is still corrected immediately by the startup reconcile.
-            match backend.field_changed_at(key, &src.custom_field, &src.states.working) {
+            let changed_at = match backend.field_changed_at(
+                key,
+                &src.custom_field,
+                &src.states.working,
+            ) {
                 Ok(Some(changed_at)) => {
                     let age = chrono::Utc::now().signed_duration_since(changed_at);
                     let window =
@@ -1049,13 +1053,14 @@ pub async fn reconcile_stuck_working_with_peers(
                         );
                         continue;
                     }
+                    Some(changed_at)
                 }
-                Ok(None) => {}
+                Ok(None) => None,
                 Err(e) => {
                     error!(action = %action_name, key = %key, error = %e, "stuck-working sweep: reading the Working change time failed; key left on Working until the next tick");
                     continue;
                 }
-            }
+            };
 
             let attempts = match state::attempts_get(pool, action_name, key).await {
                 Ok(a) => a,
@@ -1094,12 +1099,31 @@ pub async fn reconcile_stuck_working_with_peers(
                 error!(action = %action_name, key = %key, error = %e, "stuck-working sweep: correction write failed; key left on Working until the next tick");
                 continue;
             }
-            warn!(action = %action_name, key = %key, target = %target, "stuck-working sweep: corrected an issue stranded on Working with no live run backing it");
+            // SPEC-3.12.3 evidence: action name, RFC 3339 timestamp (or
+            // "none recorded"), and two counts, none of which can hold a
+            // credential, so this correction's warn line and run_events
+            // message are safe to leave unredacted.
+            let changed_at_display = changed_at
+                .map(|t| t.to_rfc3339())
+                .unwrap_or_else(|| "none recorded".to_string());
+            let window_secs = owner_window.as_secs();
+            warn!(
+                action = %action_name,
+                key = %key,
+                target = %target,
+                changed_at = %changed_at_display,
+                window_secs = window_secs,
+                attempts = attempts,
+                max_attempts = max_attempts_per_key,
+                "stuck-working sweep: corrected an issue stranded on Working with no live run backing it"
+            );
 
             let event = state::InputEvent {
                 level: "warn".into(),
                 context: Some(STUCK_WORKING_SWEEP_CONTEXT.into()),
-                message: format!("{key}: moved off Working (no live run) to {target}"),
+                message: format!(
+                    "{key}: moved off Working (no live run) to {target} (swept by {action_name}; Working since {changed_at_display}; window {window_secs}s; attempt {attempts} of {max_attempts_per_key})"
+                ),
             };
             if let Err(e) =
                 state::run_events_record(pool, action_name, &state::now_iso(), &[event]).await
@@ -22274,6 +22298,150 @@ mod tests {
                 .iter()
                 .any(|c| c == "yt issue set-field MX-33 AI Agent Queued"),
             "{calls:?}"
+        );
+    }
+
+    /// SPEC-3.12.3: a correction with no recorded change to `Working` names
+    /// the sweeping action, "none recorded" for the change time, the owner
+    /// window and the attempt count, in both the `warn` log line and the
+    /// `run_events` message, and the message's existing prefix (asserted by
+    /// a web test on the dashboard) is unchanged.
+    #[tokio::test]
+    async fn reconcile_stuck_working_correction_records_evidence_with_no_recorded_change() {
+        let pool = mem_pool().await;
+        let dir = tempfile::tempdir().unwrap();
+        let paths = test_paths(dir.path());
+        write_youtrack_action(&paths, "yt-action");
+        crate::daemon::scan_actions(&pool, &paths.actions_dir())
+            .await
+            .unwrap();
+
+        let runner = Arc::new(
+            StubRunner::new()
+                .ok(
+                    "yt",
+                    &["list", "--query=AI Agent: Working", "--json"],
+                    r#"[{"idReadable":"MX-50"}]"#,
+                )
+                .ok(
+                    "yt",
+                    &["issue", "get-field", "MX-50", "AI Agent"],
+                    "Working\n",
+                )
+                .ok(
+                    "yt",
+                    &[
+                        "issue",
+                        "history",
+                        "MX-50",
+                        "--json",
+                        "--category",
+                        "CustomFieldCategory",
+                    ],
+                    "[]",
+                )
+                .ok_prefix("yt issue comment MX-50", "")
+                .ok(
+                    "yt",
+                    &["issue", "set-field", "MX-50", "AI Agent", "Queued"],
+                    "",
+                ),
+        );
+        let dyn_runner: Arc<dyn CommandRunner> = runner.clone();
+
+        let capture = crate::testutil::LogCapture::start();
+        reconcile_stuck_working(&pool, &paths, &dyn_runner).await;
+        let logs = capture.text();
+
+        let expected_suffix =
+            "(swept by yt-action; Working since none recorded; window 1200s; attempt 0 of 3)";
+        assert!(logs.contains("WARN"), "{logs}");
+        assert!(logs.contains("MX-50"), "{logs}");
+        assert!(logs.contains("changed_at=none recorded"), "{logs}");
+        assert!(logs.contains("window_secs=1200"), "{logs}");
+        assert!(logs.contains("attempts=0"), "{logs}");
+        assert!(logs.contains("max_attempts=3"), "{logs}");
+
+        let events = state::run_events_for_action(&pool, "yt-action", 10)
+            .await
+            .unwrap();
+        let event = events
+            .iter()
+            .find(|e| e.message.contains("MX-50"))
+            .expect("no run_events row for MX-50");
+        assert_eq!(
+            event.message,
+            format!("MX-50: moved off Working (no live run) to Queued {expected_suffix}")
+        );
+        assert!(event
+            .message
+            .starts_with("MX-50: moved off Working (no live run) to Queued"));
+    }
+
+    /// SPEC-3.12.3: a correction with a recorded `Working` change names the
+    /// RFC 3339 change time instead of "none recorded".
+    #[tokio::test]
+    async fn reconcile_stuck_working_correction_records_evidence_with_a_recorded_change() {
+        let pool = mem_pool().await;
+        let dir = tempfile::tempdir().unwrap();
+        let paths = test_paths(dir.path());
+        write_youtrack_action(&paths, "yt-action");
+        crate::daemon::scan_actions(&pool, &paths.actions_dir())
+            .await
+            .unwrap();
+
+        let old_ms = (chrono::Utc::now() - chrono::Duration::minutes(25)).timestamp_millis();
+        let changed_at = chrono::DateTime::<chrono::Utc>::from_timestamp_millis(old_ms)
+            .unwrap()
+            .to_rfc3339();
+
+        let runner = Arc::new(
+            StubRunner::new()
+                .ok(
+                    "yt",
+                    &["list", "--query=AI Agent: Working", "--json"],
+                    r#"[{"idReadable":"MX-51"}]"#,
+                )
+                .ok(
+                    "yt",
+                    &["issue", "get-field", "MX-51", "AI Agent"],
+                    "Working\n",
+                )
+                .ok(
+                    "yt",
+                    &[
+                        "issue",
+                        "history",
+                        "MX-51",
+                        "--json",
+                        "--category",
+                        "CustomFieldCategory",
+                    ],
+                    &working_history_json(old_ms),
+                )
+                .ok_prefix("yt issue comment MX-51", "")
+                .ok(
+                    "yt",
+                    &["issue", "set-field", "MX-51", "AI Agent", "Queued"],
+                    "",
+                ),
+        );
+        let dyn_runner: Arc<dyn CommandRunner> = runner.clone();
+
+        reconcile_stuck_working(&pool, &paths, &dyn_runner).await;
+
+        let events = state::run_events_for_action(&pool, "yt-action", 10)
+            .await
+            .unwrap();
+        let event = events
+            .iter()
+            .find(|e| e.message.contains("MX-51"))
+            .expect("no run_events row for MX-51");
+        assert_eq!(
+            event.message,
+            format!(
+                "MX-51: moved off Working (no live run) to Queued (swept by yt-action; Working since {changed_at}; window 1200s; attempt 0 of 3)"
+            )
         );
     }
 
