@@ -963,7 +963,8 @@ PR comment "/claude ..." -> webhook -> authorize -> claude session -> push withi
 
 - **SPEC-3.13.2**: The start comment names: the action, the attempt number and its stage (`SPEC-3.14.1` through `SPEC-3.14.9`), the run link, the session
   timeout, and an expected duration. The expected duration is the median of the last 20 completed attempts of the same
-  action and stage; with fewer than 3 such attempts it says "no history" instead of a number.
+  action and stage that finished within the last 7 days; with fewer than 3 such attempts it says "no history" instead
+  of a number.
 
 - **SPEC-3.13.3**: A comment-command start comment mentions the commenter by login and names the trigger (`/claude`) and the instruction
   length, so the person who typed it sees that it was picked up. Rejections (a missing permission, an over-long body, a
@@ -1297,6 +1298,34 @@ PR comment "/claude ..." -> webhook -> authorize -> claude session -> push withi
 
 21. **SPEC-3.17.22**: **Cancel stays local.** `cancel` stops only a run of this instance. A peer's run is shown but not
     cancellable from here, and the Status page names the instance on which it is cancelled.
+
+### 3.18 Notifications
+
+- **SPEC-3.18.1**: The daemon notifies web accounts (`SPEC-7.9.1`) of events that need a person, over two channels:
+  desktop and email. The events are the login events of `SPEC-3.18.5` and `SPEC-3.18.6`.
+
+- **SPEC-3.18.2**: Each account sets its own notification preferences on its user preferences page: desktop on or off,
+  email on or off, and the email address to send to. Every account, existing or new, starts with desktop on and email
+  off.
+
+- **SPEC-3.18.3**: A desktop notification is a browser notification shown while a signed-in claude-run tab is open, once
+  per event in each browser. No notification reaches a closed browser. The preferences page shows whether the browser
+  has granted, denied or not yet been asked for permission, or cannot show notifications, and lets the user grant it.
+
+- **SPEC-3.18.4**: Email is sent through the SMTP configuration of `SPEC-7.11.3`. A failed send, including an
+  unconfigured SMTP environment or an account with email on and no address, is logged at `error` naming the event, the
+  account and the cause. It does not stop delivery to other accounts. There is no separate notification test.
+
+- **SPEC-3.18.5**: **Login required.** Every `login_required` trip (`SPEC-3.7.5`), of either source, is one event, and
+  the message names the failing credential. No further event is raised for that source, including after a daemon
+  restart, until the trip has cleared and the gate trips again.
+
+- **SPEC-3.18.6**: **Login expiring.** When the credential in use is the `login` source and
+  `claudeAiOauth.refreshTokenExpiresAt` (`SPEC-7.4.2`) is 24 hours away or less, one event is raised for that expiry
+  time, naming it. A later sign-in with a new expiry time is eligible again.
+
+- **SPEC-3.18.7**: A notification names the instance and links to its Settings page when `CLAUDE_RUN_PUBLIC_URL` is set.
+  It carries no token, key or other credential value.
 
 ## 4. Interfaces
 
