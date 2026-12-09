@@ -7154,12 +7154,26 @@ fn finalize_with_steps(
         // since this path opens no PR of its own; a failed push is folded
         // into both the comment and `cause` rather than silently leaving the
         // commits unpushed.
-        let push_result = final_push(forge, job, workdir, steps);
+        //
+        // A pre-step failure (`run_pre` returning `Err` before or during
+        // `clone_repo`, synthesized by the caller with this exact sentinel
+        // error) never produced a cloned workdir for a push to run from:
+        // attempting one anyway reports a `not a git repository` push
+        // failure in place of the real pre-step cause. Skip it and keep that
+        // cause.
+        let never_cloned = claude_result.error == "pre step failed";
+        let push_result = if never_cloned {
+            info!(key = %job.key, "run never cloned; skipping the final push");
+            None
+        } else {
+            Some(final_push(forge, job, workdir, steps))
+        };
         let pushed = match &push_result {
-            Ok(()) => {
+            None => "The run never reached a successful clone, so there were no commits and the forge was never contacted.".to_string(),
+            Some(Ok(())) => {
                 "Any commits were pushed to the branch; no PR was opened for this run.".to_string()
             }
-            Err(e) => format!(
+            Some(Err(e)) => format!(
                 "The final push also failed (SPEC-3.3.8 through SPEC-3.3.19): {e}; the commits are preserved on \
                  the runner host only."
             ),
@@ -7169,8 +7183,8 @@ fn finalize_with_steps(
         let body = lifecycle_footer(&body, public_url.as_deref(), run, &job.key, "Failed");
         comment_then_field(backend, src, &job.key, &body, &src.states.failed)?;
         let (cause, pr_step) = match &push_result {
-            Err(e) => (format!("final push failed: {e}"), Some("push")),
-            Ok(()) => (claude_result.error.clone(), None),
+            Some(Err(e)) => (format!("final push failed: {e}"), Some("push")),
+            Some(Ok(())) | None => (claude_result.error.clone(), None),
         };
         Ok(Finalized::Failed {
             cause,
@@ -13418,7 +13432,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let wd = dir.path();
         std::fs::write(wd.join(NEEDS_REVIEW_MARKER), "need a decision on X").unwrap();
-        let runner = Arc::new(StubRunner::new().ok(
+        let runner = Arc::new(stub_runner_for_a_noop_final_push().ok(
             "yt",
             &["issue", "set-field", "MX-16", "AI Agent", "Needs Review"],
             "",
@@ -13455,6 +13469,26 @@ mod tests {
         );
         // No PR on the park path.
         assert!(!calls.iter().any(|c| c.starts_with("fj ")), "{calls:?}");
+    }
+
+    /// A `StubRunner` stubbed to answer the two `git` calls
+    /// `resolve_feature_branch` makes before it decides no local branch is
+    /// ahead of base: `final_push` reads that as its legitimate "nothing to
+    /// push" case (`Ok(None)`) rather than a real git failure, so it never
+    /// reaches a `push` call. Shared by the finalize-path tests below whose
+    /// workdir carries no agent commits to push.
+    fn stub_runner_for_a_noop_final_push() -> StubRunner {
+        StubRunner::new()
+            .ok(
+                "git",
+                &["rev-parse", "--abbrev-ref", "origin/HEAD"],
+                "origin/main",
+            )
+            .ok(
+                "git",
+                &["for-each-ref", "--format=%(refname:short)", "refs/heads/"],
+                "main\n",
+            )
     }
 
     /// A `StubRunner` stubbed to answer every `git` call `final_push` (and
@@ -13736,7 +13770,7 @@ mod tests {
         let wd = dir.path();
         std::fs::write(wd.join(NEEDS_REVIEW_MARKER), "need a decision on X").unwrap();
         let backend = FakeTracker::new("Working");
-        let forge = CliBackend::new(Arc::new(StubRunner::new()));
+        let forge = CliBackend::new(Arc::new(stub_runner_for_a_noop_final_push()));
         let res = finalize(
             &backend,
             &forge,
@@ -13952,7 +13986,7 @@ mod tests {
         let wd = dir.path();
         std::fs::write(wd.join(NEEDS_REVIEW_MARKER), "need a decision on X").unwrap();
         let runner = Arc::new(
-            StubRunner::new()
+            stub_runner_for_a_noop_final_push()
                 .ok(
                     "yt",
                     &["issue", "comment", "MX-16", "need a decision on X"],
@@ -14014,7 +14048,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let wd = dir.path();
         std::fs::write(wd.join(NEEDS_REVIEW_MARKER), "need a decision on X").unwrap();
-        let runner = Arc::new(StubRunner::new().ok(
+        let runner = Arc::new(stub_runner_for_a_noop_final_push().ok(
             "yt",
             &["issue", "set-field", "MX-16", "AI Agent", "Needs Review"],
             "",
@@ -14062,7 +14096,7 @@ mod tests {
         let wd = dir.path();
         std::fs::write(wd.join(NEEDS_REVIEW_MARKER), "need a decision on X").unwrap();
         let runner = Arc::new(
-            StubRunner::new()
+            stub_runner_for_a_noop_final_push()
                 .fail(
                     "yt",
                     &["issue", "tag", "add", "MX-16", "Needs-Info", "--create"],
@@ -14115,7 +14149,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let wd = dir.path();
         std::fs::write(wd.join(NO_CODE_MARKER), "Filed MX-99 for the gap.\n").unwrap();
-        let runner = Arc::new(StubRunner::new().ok(
+        let runner = Arc::new(stub_runner_for_a_noop_final_push().ok(
             "yt",
             &["issue", "set-field", "MX-16", "AI Agent", "Done"],
             "",
@@ -14183,7 +14217,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let wd = dir.path();
         std::fs::write(wd.join(NO_CODE_MARKER), "report only").unwrap();
-        let runner = Arc::new(StubRunner::new().ok(
+        let runner = Arc::new(stub_runner_for_a_noop_final_push().ok(
             "yt",
             &["issue", "set-field", "MX-16", "AI Agent", "Reported"],
             "",
@@ -14229,7 +14263,7 @@ mod tests {
         let wd = dir.path();
         std::fs::write(wd.join(NEEDS_REVIEW_MARKER), "need a decision on X").unwrap();
         std::fs::write(wd.join(NO_CODE_MARKER), "filed nothing").unwrap();
-        let runner = Arc::new(StubRunner::new().ok(
+        let runner = Arc::new(stub_runner_for_a_noop_final_push().ok(
             "yt",
             &["issue", "set-field", "MX-16", "AI Agent", "Needs Review"],
             "",
@@ -17135,7 +17169,7 @@ mod tests {
     #[test]
     fn finalize_claude_error_sets_failed_without_pr() {
         let dir = tempfile::tempdir().unwrap();
-        let runner = Arc::new(StubRunner::new().ok(
+        let runner = Arc::new(stub_runner_for_a_noop_final_push().ok(
             "yt",
             &["issue", "set-field", "MX-16", "AI Agent", "Failed"],
             "",
@@ -17182,6 +17216,75 @@ mod tests {
             "{calls:?}"
         );
         assert!(!calls.iter().any(|c| c.starts_with("fj ")), "{calls:?}");
+    }
+
+    /// A pre-step failure (`run_pre` erroring before or during `clone_repo`,
+    /// surfaced here by `process_job`'s exact `ClaudeResult::synthesized("pre
+    /// step failed", ...)` sentinel) never produced a cloned workdir: this
+    /// must attempt no push at all, carry no push or preserved-commits
+    /// wording in the comment, and report the pre-step error as the cause,
+    /// rather than reading a `not a git repository` push failure as the
+    /// outcome.
+    #[test]
+    fn finalize_pre_step_failure_skips_the_final_push() {
+        let dir = tempfile::tempdir().unwrap();
+        let backend = FakeTracker::new("Working");
+        // Deliberately no git stubs at all: a real `final_push` call against
+        // this runner would fail with "no canned response", proving the
+        // push was never attempted.
+        let runner = Arc::new(StubRunner::new());
+        let forge = CliBackend::new(runner.clone());
+        let claude = ClaudeResult::synthesized("pre step failed", "git clone: fatal: ...");
+        let res = finalize(
+            &backend,
+            &forge,
+            &src(),
+            &job(),
+            dir.path(),
+            &claude,
+            PrStrategy::Branch,
+            None,
+            Duration::from_secs(1800),
+            false,
+            None,
+            test_comment_run(),
+            None,
+            None,
+            1,
+            1000,
+        )
+        .unwrap();
+        assert!(
+            matches!(
+                &res,
+                Finalized::Failed {
+                    ref cause,
+                    pr_step: None,
+                    requeued: false,
+                    ..
+                } if cause == "pre step failed"
+            ),
+            "{res:?}"
+        );
+        assert!(
+            runner.calls.lock().unwrap().is_empty(),
+            "a pre-step failure must attempt no git command at all: {:?}",
+            runner.calls.lock().unwrap()
+        );
+        let comments = backend.comments.lock().unwrap();
+        let body = comments.last().expect("a failure comment was posted");
+        // The static legend line below the step table names `pre-push` as a
+        // repo recipe; that is unrelated boilerplate, not push wording about
+        // this run, so the check targets the specific phrases a push attempt
+        // or a preserved-commits outcome would otherwise have left behind.
+        assert!(
+            !body.contains("was pushed") && !body.contains("push also failed"),
+            "the comment must carry no push-attempt wording: {body}"
+        );
+        assert!(
+            !body.contains("preserved"),
+            "the comment must carry no preserved-commits wording: {body}"
+        );
     }
 
     /// SPEC-3.3.8 through SPEC-3.3.19: the generic claude-failure arm (crash, empty prompt, pre

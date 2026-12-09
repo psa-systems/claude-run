@@ -1115,12 +1115,12 @@ impl Forge for GithubForge {
     ) -> Result<Option<crate::provider::FinalPushReport>> {
         let branch = self.git(workdir, &["rev-parse", "--abbrev-ref", "HEAD"])?;
         let base = self.detect_base(workdir);
-        let ahead = self
-            .git(
-                workdir,
-                &["rev-list", "--count", &format!("origin/{base}..HEAD")],
-            )
-            .unwrap_or_default();
+        // A failing `rev-list` (a lost clone, a missing `origin/<base>`, ...)
+        // must propagate as a real failure, never read as "0 commits ahead".
+        let ahead = self.git(
+            workdir,
+            &["rev-list", "--count", &format!("origin/{base}..HEAD")],
+        )?;
         if ahead.trim().parse::<u64>().unwrap_or(0) == 0 {
             return Ok(None);
         }
@@ -2722,6 +2722,35 @@ mod tests {
             .final_push(Path::new("/tmp/wd"), "github.com")
             .unwrap();
         assert!(report.is_none(), "{report:?}");
+        let calls = runner.calls.lock().unwrap();
+        assert!(
+            !calls.iter().any(|c| c.contains("push")),
+            "no push should be attempted: {calls:?}"
+        );
+    }
+
+    /// A failing `rev-list` (a lost clone, a missing `origin/<base>`, ...)
+    /// must propagate as `Err` from `final_push`, never degrade to a silent
+    /// "0 commits ahead" no-op: SPEC-3.3.10.
+    #[test]
+    fn final_push_propagates_a_failing_rev_list_instead_of_degrading_to_noop() {
+        let runner = Arc::new(with_git(StubRunner::new(), "feat/x", "origin").fail(
+            "git",
+            &["rev-list", "--count", "origin/main..HEAD"],
+            128,
+            "fatal: bad revision 'origin/main..HEAD'",
+        ));
+        let forge = GithubForge::with_transport(
+            runner.clone(),
+            Arc::new(StubTransport::new(false, json!({}))),
+            "https://api.githubcopilot.com/mcp/".into(),
+            None,
+        )
+        .with_git_retry_waits(NO_WAIT);
+        let err = forge
+            .final_push(Path::new("/tmp/wd"), "github.com")
+            .unwrap_err();
+        assert!(format!("{err}").contains("bad revision"));
         let calls = runner.calls.lock().unwrap();
         assert!(
             !calls.iter().any(|c| c.contains("push")),
