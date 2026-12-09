@@ -3,15 +3,23 @@
 ## What the agent may write to the tracker
 
 The agent never publishes code: no `git push`, no pull request. The runner's finalize step opens the PR from the local
-commits and owns every field it sets. What the agent *may* do to YouTrack used to be nothing at all; the built-in
+commits and owns every field it sets. What the agent _may_ do to YouTrack used to be nothing at all; the built-in
 prompt now permits a bounded set, because the `No orphan notes` rule requires a run that finds a gap to file it as a
 tracked issue rather than bury it in prose in a PR body.
 
 Permitted by the built-in default prompt (`prompt_preset: default`, `default_youtrack_prompt`, `src/native/youtrack.rs`):
 
+The same prompt also forbids editing a specification document: `docs/specification.md`, `docs/standards.md`, or
+any other profile specification document in the job's clone. A specification requirement is decided by a person
+first, on the long-lived `specification` branch, and merged before any implementing change starts. A missing or
+wrong specification requirement is therefore excluded from the gap/deferred/descoped-piece issue-creation case
+below: the agent stops, edits neither document, and records the gap in a comment on the triggering issue instead
+of filing a follow-up for it.
+
 - Read anything the token can see, across every project.
 - Create an issue with `yt issue create` in exactly two cases. A gap, deferred item, or descoped piece of the
-  triggering issue: restricted to `native.youtrack.write_projects` (defaulting to empty, which resolves to the
+  triggering issue, other than a missing or wrong specification requirement (see above): restricted to
+  `native.youtrack.write_projects` (defaulting to empty, which resolves to the
   **triggering issue's own project**, so the common case needs no configuration and no site specifics are baked into
   the binary), linked `yt issue link <new-issue> <KEY> --type "relates to"` (or `depends on` / `is required for` when
   one genuinely blocks the other), **never** `--type "subtask of"` (that verb is reserved for linking
@@ -41,11 +49,11 @@ prompt: it adds the audit write-back and lets the run set `AI Agent = Queued` on
 the one place a built-in prompt permits that field.
 
 **No-code completion path.** A run whose deliverable is tracker output rather than code makes no commits, and the
- ahead check fails such a run (`AI Agent = Failed`, no PR) so a silently-empty engineering run cannot look
+ahead check fails such a run (`AI Agent = Failed`, no PR) so a silently-empty engineering run cannot look
 successful. To finish deliberately with no commits, the agent writes its human-facing summary to
 `$workdir/.claude-run-no-code-change`. Finalize then skips the PR, posts that text verbatim as the issue comment, and
 sets `AI Agent` to `native.youtrack.states.no_code` (defaulting to the `done` label, since there is no PR to review).
-`State` is left untouched, so the issue stays In Progress until a human closes it. Without the marker the 
+`State` is left untouched, so the issue stays In Progress until a human closes it. Without the marker the
 guard is unchanged, and the marker is never an escape hatch for a code task the agent could not finish: that stays
 `.claude-run-needs-review`.
 
@@ -83,7 +91,9 @@ resolves after the rename, but it appears in no project listing and must not be 
 `audit-run.yml` sets `prompt_preset: audit`, which selects the audit prompt built into the binary
 (`src/native/audit_prompt.rs`) instead of the engineering default; it carries no YAML `prompt` override, so an image
 upgrade updates the audit prompt. `claude-run action show audit-run` prints `"prompt_source": "builtin:audit"`. The
-preset handles both run shapes (a per-target Epic and the daily parent) and permits the tracker writes the default
+preset handles three run shapes (a per-target Epic, the daily parent, and an `Audit review follow-up: <KEY> ...` Task
+the runner files after a failed post-success review, which verifies and files the hits that run's report missed under
+the same per-target issue and extends its report) and permits the tracker writes the default
 prompt forbids: one summary comment per target on the parent issue, a `## Result` block on the run's own issue
 description, the standing table on the anchor issue (daily parent run only), and filing the run's findings.
 Findings are
@@ -113,6 +123,9 @@ parent plus one Epic per target and queues all of them, and `parent for` keeps t
 resolves, so the run summary has something to summarize. Each finding is filed as a subtask of its Epic, which makes the
 Epic `parent for` open issues in other projects. `dependencies.block_cross_project: false` makes the gate ignore
 those, or an Epic retried after a transient failure would wait until every one of its findings was worked.
+`dependencies.settle_parked: true` (SPEC-3.3.2) lets the daily parent run when a per-target Epic is parked
+at Needs Review or Failed instead of resolved: the gate treats it as settled, names it in a `Parked blockers` note
+appended to the prompt, and the daily run reports that target as parked rather than waiting on it indefinitely.
 `concurrency.max_parallel: 1` keeps one audit in flight at a time; per-target caps and the coverage ledger, not
 serialization, are what keep a rotation affordable. `automerge.enabled: true` merges an audit pull request once its CI
 is green, which is what resolves its Epic and so releases the gated daily parent; the merge is normally event-driven,

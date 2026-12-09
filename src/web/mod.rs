@@ -196,6 +196,10 @@ pub fn router(api: Arc<AppState>, paths: Paths) -> Router {
             get(redirect_to_settings).post(auth_save_claude),
         )
         .route(
+            "/settings/auth/claude/remove-key",
+            get(redirect_to_settings).post(auth_remove_claude_key),
+        )
+        .route(
             "/settings/auth/claude/login",
             get(redirect_to_settings).post(auth_login_start),
         )
@@ -4066,6 +4070,10 @@ struct YoutrackEditForm {
     /// Whether a link to another project blocks pickup
     /// (`dependencies.block_cross_project`). Present ("on") when checked.
     deps_block_cross_project: Option<String>,
+    /// Whether a parked blocker (AI Agent at the needs-review or failed
+    /// label) counts as settled (`dependencies.settle_parked`, SPEC-3.3.2).
+    /// Present ("on") when checked.
+    deps_settle_parked: Option<String>,
     /// AI Agent label for a deliberate zero-commit run
     /// (`states.no_code`). Blank inherits the `done` label.
     state_no_code: String,
@@ -4102,6 +4110,11 @@ impl YoutrackEditForm {
     /// [`Self::is_enabled`], absence means the box was unchecked.
     fn is_deps_block_cross_project(&self) -> bool {
         self.deps_block_cross_project.is_some()
+    }
+
+    /// Whether the settle-parked checkbox was ticked; absence means unchecked.
+    fn is_deps_settle_parked(&self) -> bool {
+        self.deps_settle_parked.is_some()
     }
 
     /// Whether the install-hooks checkbox was ticked. Like
@@ -4143,6 +4156,7 @@ fn youtrack_form_defaults() -> YoutrackEditForm {
         deps_recheck_timeout: deps.recheck_timeout,
         deps_block_on: deps.block_on.join(", "),
         deps_block_cross_project: deps.block_cross_project.then(|| "on".to_string()),
+        deps_settle_parked: deps.settle_parked.then(|| "on".to_string()),
         tags_needs_info: c.youtrack.tags.needs_info,
         yt_install_hooks: c.youtrack.install_hooks.then(|| "on".to_string()),
         ..Default::default()
@@ -4237,6 +4251,11 @@ fn action_to_youtrack_form(a: &Action) -> Option<YoutrackEditForm> {
             .youtrack
             .dependencies
             .block_cross_project
+            .then(|| "on".to_string()),
+        deps_settle_parked: yt
+            .youtrack
+            .dependencies
+            .settle_parked
             .then(|| "on".to_string()),
         state_no_code: s(&yt.youtrack.states.no_code),
         tags_needs_info: yt.youtrack.tags.needs_info.clone(),
@@ -4439,6 +4458,7 @@ fn youtrack_form_to_yaml(
         recheck_timeout,
         block_on,
         block_cross_project: form.is_deps_block_cross_project(),
+        settle_parked: form.is_deps_settle_parked(),
     };
     // AI Agent label for a deliberate zero-commit run. Blank -> no
     // `no_code` key (resolves to the `done` label).
@@ -6233,13 +6253,22 @@ async fn save_auth_config(
     Ok(())
 }
 
-/// SPEC-4.3.26 through SPEC-4.3.30: "Saving the Claude auth card requires a non-empty API key;
-/// a successful save also clears any login-required gate with no restart,
-/// alongside a brokered sign-in and the status probe." The
-/// `/settings/auth/claude` handler.
+/// SPEC-4.3.26 through SPEC-4.3.30, SPEC-4.3.63: saving the Claude auth card requires a non-empty
+/// API key that passes a live check; a successful save also clears a login-required trip that
+/// blames the key (SPEC-3.7.5) with no restart. The `/settings/auth/claude` handler.
 async fn auth_save_claude(
     State(s): State<WebState>,
     Form(form): Form<AuthClaudeForm>,
+) -> Result<Response, WebError> {
+    auth_save_claude_checked(s, form, crate::service_auth::ANTHROPIC_API_BASE_URL).await
+}
+
+/// SPEC-4.3.63: [`auth_save_claude`] with the API origin as a parameter, so a test can point the
+/// key check at a local stub.
+async fn auth_save_claude_checked(
+    s: WebState,
+    form: AuthClaudeForm,
+    api_base_url: &str,
 ) -> Result<Response, WebError> {
     let key = form.api_key.trim().to_string();
     if key.is_empty() {
@@ -6253,6 +6282,32 @@ async fn auth_save_claude(
         .await;
     }
     let name = crate::config::ANTHROPIC_KEY_SECRET;
+    // SPEC-4.3.63: a key is never stored unchecked, and the three outcomes stay distinct.
+    match crate::service_auth::check_api_key(api_base_url, &key).await {
+        crate::service_auth::KeyCheck::Accepted => {}
+        crate::service_auth::KeyCheck::Rejected(reason) => {
+            tracing::info!(secret = name, reason = %reason, "Anthropic API key rejected by the key check; nothing stored");
+            return render_settings_with(
+                &s,
+                StatusCode::UNPROCESSABLE_ENTITY,
+                None,
+                None,
+                Some(format!("the Anthropic API key was rejected: {reason}")),
+            )
+            .await;
+        }
+        crate::service_auth::KeyCheck::Incomplete(cause) => {
+            tracing::warn!(secret = name, cause = %cause, "Anthropic API key check could not complete; nothing stored");
+            return render_settings_with(
+                &s,
+                StatusCode::BAD_GATEWAY,
+                None,
+                None,
+                Some(format!("could not check the key: {cause}")),
+            )
+            .await;
+        }
+    }
     if let Err(e) = put_secret(&s, name, &key).await {
         return render_settings_with(&s, StatusCode::UNPROCESSABLE_ENTITY, None, None, Some(e))
             .await;
@@ -6263,12 +6318,75 @@ async fn auth_save_claude(
         return render_settings_with(&s, StatusCode::UNPROCESSABLE_ENTITY, None, None, Some(e))
             .await;
     }
-    // An API key save is one of the ways login-required clears with no
-    // restart, alongside a brokered sign-in and the status probe.
+    // SPEC-3.7.5: a key save clears only a trip that blames the key.
     if let Some(gate) = &s.api.readiness {
-        gate.clear_login_required();
+        gate.clear_login_required_for(crate::readiness::CredentialSource::ApiKey);
     }
     Ok(Redirect::to("/settings?saved=Claude+auth").into_response())
+}
+
+/// SPEC-4.3.62: the `/settings/auth/claude/remove-key` handler. Deletes the stored key's secret,
+/// clears `anthropic_key_ref` (which re-materializes and empties the in-memory key handle), then
+/// clears an API-key-sourced login-required trip, all in the one request with no restart. A step
+/// that fails fails the request naming the step, and the key is never reported removed unless its
+/// secret is gone. With no key stored it is an error, not a no-op.
+async fn auth_remove_claude_key(State(s): State<WebState>) -> Result<Response, WebError> {
+    let name = crate::config::ANTHROPIC_KEY_SECRET;
+    let mut cfg = s.api.settings.auth_config().await;
+    if cfg.anthropic_key_ref.is_none() {
+        return render_settings_with(
+            &s,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            None,
+            None,
+            Some("no Anthropic API key is stored, so there is nothing to remove".to_string()),
+        )
+        .await;
+    }
+    match state::secret_delete(&s.api.pool, name).await {
+        Ok(true) => {}
+        // The reference pointed at a secret that is already gone; the removal still has to
+        // clear the reference, so carry on and say so.
+        Ok(false) => {
+            tracing::warn!(
+                secret = name,
+                "the Anthropic API key secret was already absent; clearing its reference"
+            );
+        }
+        Err(e) => {
+            tracing::error!(secret = name, error = %e, "removing the Anthropic API key failed at the secret delete step");
+            return render_settings_with(
+                &s,
+                StatusCode::INTERNAL_SERVER_ERROR,
+                None,
+                None,
+                Some(format!(
+                    "removing the API key failed at the secret delete step: {e}"
+                )),
+            )
+            .await;
+        }
+    }
+    cfg.anthropic_key_ref = None;
+    if let Err(e) = save_auth_config(&s, &cfg).await {
+        tracing::error!(secret = name, error = %e, "removing the Anthropic API key failed at the config save or materialize step; the secret is already deleted");
+        return render_settings_with(
+            &s,
+            StatusCode::INTERNAL_SERVER_ERROR,
+            None,
+            None,
+            Some(format!(
+                "the API key secret was deleted, but saving the auth config failed at the config save or materialize step: {e}"
+            )),
+        )
+        .await;
+    }
+    // SPEC-3.7.5: removing the key clears only a trip that blames the key.
+    if let Some(gate) = &s.api.readiness {
+        gate.clear_login_required_for(crate::readiness::CredentialSource::ApiKey);
+    }
+    tracing::info!(secret = name, "removed the stored Anthropic API key");
+    Ok(Redirect::to("/settings?saved=Claude+API+key+removed").into_response())
 }
 
 /// SPEC-4.3.26 through SPEC-4.3.30: "Saving the YouTrack auth card requires a non-empty base
@@ -6598,9 +6716,23 @@ async fn auth_login_code(
             // drop right away and the next scheduler tick dispatches
             // normally.
             if let Some(gate) = &s.api.readiness {
-                gate.clear_login_required();
+                gate.clear_login_required_for(crate::readiness::CredentialSource::Login);
             }
             Ok(Redirect::to("/settings?saved=Claude+sign-in").into_response())
+        }
+        // SPEC-7.5.5: the child exited 0 but left no usable credentials file. Show what was
+        // observed and leave the login-required gate as it was.
+        Ok(crate::claude_login::CodeOutcome::Failed(observed)) => {
+            render_settings_full(
+                &s,
+                StatusCode::UNPROCESSABLE_ENTITY,
+                None,
+                None,
+                None,
+                Some(observed),
+                None,
+            )
+            .await
         }
         // The CLI refused the code and is still waiting: show its wording and
         // leave the session open for another paste.
@@ -9941,7 +10073,7 @@ mod tests {
             action_create, action_delete, action_detail, action_durations, action_edit_page,
             action_edit_save, action_env_save, action_events_redirect, action_export,
             action_to_youtrack_form, auth_claude_banner, auth_login_code, auth_login_start,
-            auth_save_claude, dashboard, logs, redirect_to_action_edit,
+            auth_save_claude_checked, dashboard, logs, redirect_to_action_edit,
             redirect_to_actions_new_raw, settings_page, settings_save, youtrack_create,
             youtrack_edit_page, youtrack_edit_save, youtrack_form_to_yaml, youtrack_new_page,
             ActionDetailQuery, ActionForm, AuthClaudeForm, AuthCodeForm, DashboardQuery,
@@ -11703,6 +11835,7 @@ mod tests {
             f.deps_recheck_timeout = "10m".to_string();
             f.deps_block_on = "depends on".to_string();
             f.deps_block_cross_project = None;
+            f.deps_settle_parked = Some("on".to_string());
             let yaml = youtrack_form_to_yaml(empty_base(), &f).unwrap();
             let loaded = crate::action::validate_str(&yaml, "<test>").unwrap();
             let crate::action::NativeConfig::Youtrack(yt) = loaded.action.native.unwrap() else {
@@ -11716,6 +11849,7 @@ mod tests {
                 !deps.block_cross_project,
                 "unchecked block_cross_project must save false"
             );
+            assert!(deps.settle_parked, "checked settle_parked must save true");
         }
 
         #[test]
@@ -13192,7 +13326,11 @@ mod tests {
                 tempfile::tempdir().unwrap().path().to_path_buf(),
                 None,
             );
-            gate.trip_login_required("OAuth session expired", "invocation");
+            gate.trip_login_required(
+                "OAuth session expired",
+                "invocation",
+                crate::readiness::CredentialSource::Login,
+            );
             let s = web_state_with_readiness(tmp.path(), gate).await;
 
             let page = settings_page(
@@ -13210,10 +13348,282 @@ mod tests {
             );
         }
 
-        /// An Anthropic API key save clears login-required with no restart,
-        /// alongside a brokered sign-in and the status probe.
+        /// A stub of the Anthropic models route answering `status` with `body`; returns its origin.
+        async fn anthropic_models_stub(status: StatusCode, body: &'static str) -> String {
+            let app = axum::Router::new().route(
+                "/v1/models",
+                axum::routing::get(move || async move { (status, body) }),
+            );
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = format!("http://{}", listener.local_addr().unwrap());
+            tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+            addr
+        }
+
+        /// Whether the Claude key secret or its config reference exists.
+        async fn claude_key_stored(s: &WebState) -> bool {
+            let name = crate::config::ANTHROPIC_KEY_SECRET;
+            crate::state::secret_exists(&s.api.pool, name)
+                .await
+                .unwrap()
+                || s.api
+                    .settings
+                    .auth_config()
+                    .await
+                    .anthropic_key_ref
+                    .is_some()
+        }
+
+        async fn save_claude_key_against(s: &WebState, base: &str) -> Response {
+            auth_save_claude_checked(
+                s.clone(),
+                AuthClaudeForm {
+                    api_key: "sk-ant-test-key".to_string(),
+                },
+                base,
+            )
+            .await
+            .unwrap()
+        }
+
+        /// SPEC-4.3.63: a key the API rejects is not stored; the card re-renders with `422` and the
+        /// API's reason.
         #[tokio::test]
-        async fn saving_an_api_key_clears_login_required() {
+        async fn a_rejected_api_key_is_not_stored() {
+            let tmp = tempfile::tempdir().unwrap();
+            let s = web_state(tmp.path()).await;
+            let stub = anthropic_models_stub(
+                StatusCode::UNAUTHORIZED,
+                r#"{"error":{"message":"invalid x-api-key"}}"#,
+            )
+            .await;
+            let resp = save_claude_key_against(&s, &stub).await;
+            assert_eq!(resp.status(), StatusCode::UNPROCESSABLE_ENTITY);
+            let html = String::from_utf8(
+                axum::body::to_bytes(resp.into_body(), usize::MAX)
+                    .await
+                    .unwrap()
+                    .to_vec(),
+            )
+            .unwrap();
+            assert!(html.contains("invalid x-api-key"), "{html}");
+            assert!(
+                !claude_key_stored(&s).await,
+                "a rejected key must not be stored"
+            );
+        }
+
+        /// SPEC-4.3.63: a check that cannot complete (a 500, or a refused connection) stores nothing
+        /// and answers `502` with a message distinct from a rejection.
+        #[tokio::test]
+        async fn an_unverifiable_api_key_is_not_stored_and_says_so() {
+            let tmp = tempfile::tempdir().unwrap();
+            let s = web_state(tmp.path()).await;
+            let stub500 = anthropic_models_stub(StatusCode::INTERNAL_SERVER_ERROR, "boom").await;
+            let refused = {
+                let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                format!("http://{}", l.local_addr().unwrap())
+            };
+            for base in [stub500, refused] {
+                let resp = save_claude_key_against(&s, &base).await;
+                assert_eq!(resp.status(), StatusCode::BAD_GATEWAY, "{base}");
+                let html = String::from_utf8(
+                    axum::body::to_bytes(resp.into_body(), usize::MAX)
+                        .await
+                        .unwrap()
+                        .to_vec(),
+                )
+                .unwrap();
+                assert!(html.contains("could not check the key"), "{html}");
+                assert!(!html.contains("was rejected"), "{html}");
+                assert!(
+                    !claude_key_stored(&s).await,
+                    "{base}: nothing may be stored"
+                );
+            }
+        }
+
+        use super::super::{
+            auth_remove_claude_key, put_secret, render_settings_with, save_auth_config,
+        };
+
+        /// Store the Claude key as the save handler does, minus the network check.
+        async fn store_claude_key(s: &WebState) {
+            let name = crate::config::ANTHROPIC_KEY_SECRET;
+            put_secret(s, name, "sk-ant-test-key").await.unwrap();
+            let mut cfg = s.api.settings.auth_config().await;
+            cfg.anthropic_key_ref = Some(name.to_string());
+            save_auth_config(s, &cfg).await.unwrap();
+        }
+
+        /// SPEC-4.3.62: removing the stored key deletes the secret, clears the reference, empties
+        /// the in-memory key handle and clears an API-key-sourced trip, with no restart.
+        #[tokio::test]
+        async fn removing_the_api_key_deletes_it_and_clears_an_api_key_trip() {
+            use age::secrecy::ExposeSecret;
+            let _env = crate::secrets::key_file_env_lock().await;
+            let tmp = tempfile::tempdir().unwrap();
+            let key_path = tmp.path().join("key.txt");
+            let identity = age::x25519::Identity::generate();
+            std::fs::write(&key_path, identity.to_string().expose_secret()).unwrap();
+            std::env::set_var(crate::secrets::KEY_FILE_ENV, &key_path);
+            let gate = crate::readiness::ReadinessGate::new(
+                tempfile::tempdir().unwrap().path().to_path_buf(),
+                None,
+            );
+            let base = web_state_with_readiness(tmp.path(), gate.clone()).await;
+            let handle: crate::service_auth::ApiKeyHandle = Arc::new(std::sync::RwLock::new(None));
+            let s = WebState {
+                api: Arc::new(AppState {
+                    anthropic_key: Some(Arc::clone(&handle)),
+                    ..(*base.api).clone()
+                }),
+                ..base
+            };
+            store_claude_key(&s).await;
+            assert_eq!(
+                handle.read().unwrap().as_deref(),
+                Some("sk-ant-test-key"),
+                "the stored key is live before the removal"
+            );
+            gate.trip_login_required(
+                "Invalid API key",
+                "invocation",
+                crate::readiness::CredentialSource::ApiKey,
+            );
+
+            let resp = auth_remove_claude_key(State(s.clone())).await.unwrap();
+            assert_eq!(resp.status(), StatusCode::SEE_OTHER);
+            let name = crate::config::ANTHROPIC_KEY_SECRET;
+            assert!(!state::secret_exists(&s.api.pool, name).await.unwrap());
+            assert_eq!(s.api.settings.auth_config().await.anthropic_key_ref, None);
+            assert_eq!(
+                *handle.read().unwrap(),
+                None,
+                "the in-memory key is cleared"
+            );
+            assert!(
+                !gate.is_login_required(),
+                "an api_key trip clears on removal"
+            );
+
+            std::env::remove_var(crate::secrets::KEY_FILE_ENV);
+        }
+
+        /// SPEC-4.3.62, SPEC-3.7.5: removal clears only an API-key-sourced trip.
+        #[tokio::test]
+        async fn removing_the_api_key_leaves_a_login_trip_in_place() {
+            use age::secrecy::ExposeSecret;
+            let _env = crate::secrets::key_file_env_lock().await;
+            let tmp = tempfile::tempdir().unwrap();
+            let key_path = tmp.path().join("key.txt");
+            let identity = age::x25519::Identity::generate();
+            std::fs::write(&key_path, identity.to_string().expose_secret()).unwrap();
+            std::env::set_var(crate::secrets::KEY_FILE_ENV, &key_path);
+            let gate = crate::readiness::ReadinessGate::new(
+                tempfile::tempdir().unwrap().path().to_path_buf(),
+                None,
+            );
+            let s = web_state_with_readiness(tmp.path(), gate.clone()).await;
+            store_claude_key(&s).await;
+            gate.trip_login_required(
+                "OAuth session expired",
+                "invocation",
+                crate::readiness::CredentialSource::Login,
+            );
+
+            let resp = auth_remove_claude_key(State(s.clone())).await.unwrap();
+            assert_eq!(resp.status(), StatusCode::SEE_OTHER);
+            assert!(
+                gate.is_login_required(),
+                "a login trip is not the key's to clear"
+            );
+
+            std::env::remove_var(crate::secrets::KEY_FILE_ENV);
+        }
+
+        /// SPEC-4.3.62: removing with no key stored is an error that touches nothing.
+        #[tokio::test]
+        async fn removing_with_no_key_stored_is_an_error_and_touches_nothing() {
+            let tmp = tempfile::tempdir().unwrap();
+            let gate = crate::readiness::ReadinessGate::new(
+                tempfile::tempdir().unwrap().path().to_path_buf(),
+                None,
+            );
+            gate.trip_login_required(
+                "Invalid API key",
+                "invocation",
+                crate::readiness::CredentialSource::ApiKey,
+            );
+            let s = web_state_with_readiness(tmp.path(), gate.clone()).await;
+
+            let resp = auth_remove_claude_key(State(s.clone())).await.unwrap();
+            assert_eq!(resp.status(), StatusCode::UNPROCESSABLE_ENTITY);
+            let html = String::from_utf8(
+                axum::body::to_bytes(resp.into_body(), usize::MAX)
+                    .await
+                    .unwrap()
+                    .to_vec(),
+            )
+            .unwrap();
+            assert!(html.contains("nothing to remove"), "{html}");
+            assert!(gate.is_login_required(), "the gate is untouched");
+        }
+
+        /// SPEC-4.3.62: the Claude card shows the remove form only while a key is stored.
+        #[tokio::test]
+        async fn the_remove_key_form_shows_only_while_a_key_is_stored() {
+            use age::secrecy::ExposeSecret;
+            let _env = crate::secrets::key_file_env_lock().await;
+            let tmp = tempfile::tempdir().unwrap();
+            let key_path = tmp.path().join("key.txt");
+            let identity = age::x25519::Identity::generate();
+            std::fs::write(&key_path, identity.to_string().expose_secret()).unwrap();
+            std::env::set_var(crate::secrets::KEY_FILE_ENV, &key_path);
+            let s = web_state(tmp.path()).await;
+            let page = |s: WebState| async move {
+                let resp = render_settings_with(&s, StatusCode::OK, None, None, None)
+                    .await
+                    .unwrap();
+                String::from_utf8(
+                    axum::body::to_bytes(resp.into_body(), usize::MAX)
+                        .await
+                        .unwrap()
+                        .to_vec(),
+                )
+                .unwrap()
+            };
+            assert!(!page(s.clone()).await.contains("remove-key"));
+            store_claude_key(&s).await;
+            assert!(page(s.clone()).await.contains("remove-key"));
+            std::env::remove_var(crate::secrets::KEY_FILE_ENV);
+        }
+
+        /// SPEC-4.3.30: a GET of the remove route redirects to `/settings` and removes nothing.
+        #[tokio::test]
+        async fn a_get_of_the_remove_key_route_redirects_with_no_side_effect() {
+            use tower::ServiceExt;
+            let tmp = tempfile::tempdir().unwrap();
+            let s = web_state(tmp.path()).await;
+            let app = super::super::router(s.api.clone(), s.paths.clone());
+            let resp = app
+                .oneshot(
+                    axum::http::Request::builder()
+                        .method("GET")
+                        .uri("/settings/auth/claude/remove-key")
+                        .body(axum::body::Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::SEE_OTHER);
+            assert_eq!(resp.headers()["location"], "/settings");
+        }
+
+        /// SPEC-3.7.5: an Anthropic API key save clears an API-key-sourced login-required
+        /// trip with no restart, and leaves a login-sourced one in place.
+        #[tokio::test]
+        async fn saving_an_api_key_clears_only_an_api_key_trip() {
             use age::secrecy::ExposeSecret;
             // The save encrypts through the process-global key env; without a
             // key of its own this fails with 422 wherever no operator key exists.
@@ -13227,22 +13637,45 @@ mod tests {
                 tempfile::tempdir().unwrap().path().to_path_buf(),
                 None,
             );
-            gate.trip_login_required("OAuth session expired", "invocation");
-            assert!(gate.is_login_required());
+            gate.trip_login_required(
+                "OAuth session expired",
+                "invocation",
+                crate::readiness::CredentialSource::Login,
+            );
             let s = web_state_with_readiness(tmp.path(), gate.clone()).await;
+            let stub = anthropic_models_stub(StatusCode::OK, "{}").await;
+            let save = |s: WebState| {
+                let stub = stub.clone();
+                async move {
+                    auth_save_claude_checked(
+                        s,
+                        AuthClaudeForm {
+                            api_key: "sk-ant-test-key".to_string(),
+                        },
+                        &stub,
+                    )
+                    .await
+                    .unwrap()
+                }
+            };
 
-            let resp = auth_save_claude(
-                State(s.clone()),
-                Form(AuthClaudeForm {
-                    api_key: "sk-ant-test-key".to_string(),
-                }),
-            )
-            .await
-            .unwrap();
+            let resp = save(s.clone()).await;
+            assert_eq!(resp.status(), StatusCode::SEE_OTHER);
+            assert!(
+                gate.is_login_required(),
+                "a key save must not clear a login-sourced trip"
+            );
+
+            gate.trip_login_required(
+                "Invalid API key",
+                "invocation",
+                crate::readiness::CredentialSource::ApiKey,
+            );
+            let resp = save(s.clone()).await;
             assert_eq!(resp.status(), StatusCode::SEE_OTHER);
             assert!(
                 !gate.is_login_required(),
-                "saving an API key must clear login-required"
+                "saving an API key must clear an API-key-sourced trip"
             );
 
             std::env::remove_var(crate::secrets::KEY_FILE_ENV);
@@ -13257,7 +13690,11 @@ mod tests {
                 tempfile::tempdir().unwrap().path().to_path_buf(),
                 None,
             );
-            gate.trip_login_required("OAuth session expired", "invocation");
+            gate.trip_login_required(
+                "OAuth session expired",
+                "invocation",
+                crate::readiness::CredentialSource::Login,
+            );
             let base = web_state_with_readiness(tmp.path(), gate.clone()).await;
 
             let stub = tmp.path().join("claude-stub");
@@ -13267,7 +13704,10 @@ mod tests {
                  echo \"If the browser didn't open, visit: https://claude.com/cai/oauth/authorize?code=true&state=s\"\n\
                  printf 'Paste code here if prompted > '\n\
                  read code\n\
-                 if [ \"$code\" = \"good-code\" ]; then exit 0; fi\n\
+                 if [ \"$code\" = \"good-code\" ]; then\n\
+                 printf '{\"claudeAiOauth\":{\"expiresAt\":4102444800000}}' > \"$CLAUDE_CONFIG_DIR/.credentials.json\"\n\
+                 exit 0\n\
+                 fi\n\
                  echo 'Invalid code.' >&2\n\
                  sleep 30\n",
             );
@@ -13296,6 +13736,61 @@ mod tests {
             assert!(
                 !gate.is_login_required(),
                 "a completed sign-in must clear login-required"
+            );
+        }
+
+        /// SPEC-7.5.5: a child that exits 0 without leaving a usable credentials file renders a
+        /// `422` naming what was observed and leaves login-required tripped.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn a_sign_in_with_no_usable_credentials_file_keeps_login_required() {
+            let tmp = tempfile::tempdir().unwrap();
+            let gate = crate::readiness::ReadinessGate::new(
+                tempfile::tempdir().unwrap().path().to_path_buf(),
+                None,
+            );
+            gate.trip_login_required(
+                "OAuth session expired",
+                "invocation",
+                crate::readiness::CredentialSource::Login,
+            );
+            let base = web_state_with_readiness(tmp.path(), gate.clone()).await;
+            let stub = tmp.path().join("claude-stub");
+            crate::testutil::write_stub(
+                &stub,
+                "#!/bin/sh\n\
+                 echo \"If the browser didn't open, visit: https://claude.com/cai/oauth/authorize?code=true&state=s\"\n\
+                 printf 'Paste code here if prompted > '\n\
+                 read code\n\
+                 exit 0\n",
+            );
+            let s = WebState {
+                api: Arc::new(AppState {
+                    claude_login: Some(Arc::new(crate::claude_login::LoginBroker::new())),
+                    claude_binary: stub.to_str().unwrap().to_string(),
+                    agent_config_dir: Some(tmp.path().to_path_buf()),
+                    ..(*base.api).clone()
+                }),
+                ..base
+            };
+            auth_login_start(State(s.clone())).await.unwrap();
+            let resp = auth_login_code(
+                State(s.clone()),
+                Form(AuthCodeForm {
+                    code: "any".to_string(),
+                }),
+            )
+            .await
+            .unwrap();
+            assert_eq!(resp.status(), StatusCode::UNPROCESSABLE_ENTITY);
+            let html = body_string(resp).await;
+            assert!(
+                html.contains("did not leave a usable credentials file"),
+                "{html}"
+            );
+            assert!(html.contains("is missing"), "{html}");
+            assert!(
+                gate.is_login_required(),
+                "an unverified sign-in must not clear login-required"
             );
         }
 
@@ -13329,7 +13824,11 @@ mod tests {
                 tempfile::tempdir().unwrap().path().to_path_buf(),
                 None,
             );
-            login_gate.trip_login_required("OAuth session expired", "invocation");
+            login_gate.trip_login_required(
+                "OAuth session expired",
+                "invocation",
+                crate::readiness::CredentialSource::Login,
+            );
             let s = web_state_with_readiness(tmp.path(), login_gate).await;
             let html =
                 body_string(auth_claude_banner(State(s)).await.unwrap().into_response()).await;

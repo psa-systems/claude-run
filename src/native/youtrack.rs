@@ -1428,7 +1428,7 @@ async fn evaluate_eligibility(
     }
     // ---- dependency gate ----
     match dependency_gate(pool, backend, src, action, key, bypass_backoff, None).await {
-        Ok(GateDecision::Proceed) => Eligibility::Eligible,
+        Ok(GateDecision::Proceed { .. }) => Eligibility::Eligible,
         Ok(GateDecision::Blocked { blockers }) => {
             info!(
                 action = %action,
@@ -1605,6 +1605,7 @@ async fn process_job(
     // leave it Queued (auto-resumes when the dependency clears), consume no
     // attempt, and never clone or invoke claude. A disabled gate (or a met/absent
     // dependency set) returns `Proceed`.
+    let mut parked_blockers: Vec<String> = Vec::new();
     match dependency_gate(
         pool,
         backend,
@@ -1616,7 +1617,7 @@ async fn process_job(
     )
     .await
     {
-        Ok(GateDecision::Proceed) => {}
+        Ok(GateDecision::Proceed { parked }) => parked_blockers = parked,
         Ok(GateDecision::Blocked { blockers }) => {
             info!(
                 action = %action.name,
@@ -2023,7 +2024,7 @@ async fn process_job(
             )
         }
         Ok(()) => {
-            let prompt = match split_only {
+            let mut prompt = match split_only {
                 Some(minutes) => build_split_prompt(
                     src,
                     job,
@@ -2041,6 +2042,9 @@ async fn process_job(
                     resume.as_ref(),
                 ),
             };
+            if !parked_blockers.is_empty() {
+                prompt.push_str(&parked_blockers_note(&parked_blockers, &src.custom_field));
+            }
             let stream_log =
                 ClaudeInvoker::stream_log_path(&paths.logs_dir(), &action.name, key, attempts + 1);
             // SPEC-3.10.10: the run's start log line names the
@@ -3531,8 +3535,10 @@ impl Blocker {
 
 /// The pre-clone dependency gate's verdict.
 enum GateDecision {
-    /// No unmet dependency: pickup proceeds exactly as before.
-    Proceed,
+    /// No unmet dependency: pickup proceeds. `parked` names the open blockers
+    /// a `settle_parked` gate treated as settled (SPEC-3.3.2), rendered like
+    /// [`Blocker::display`]; empty otherwise.
+    Proceed { parked: Vec<String> },
     /// Blocked by unmet dependencies; the issue stays Queued.
     Blocked { blockers: Vec<String> },
 }
@@ -3635,7 +3641,7 @@ async fn dependency_gate(
     let deps = &src.dependencies;
     // Disabled: a no-op. No `yt` read, no DB touch; pickup proceeds as before.
     if !deps.enabled {
-        return Ok(GateDecision::Proceed);
+        return Ok(GateDecision::Proceed { parked: Vec::new() });
     }
     let prev = state::dependency_gate_get(pool, action, key).await?;
     let now_ms = state::now_epoch_ms();
@@ -3659,12 +3665,22 @@ async fn dependency_gate(
     let links = backend.issue_links(key)?;
     let own_project = (!deps.block_cross_project).then(|| project_key(key));
     let blockers = unmet_blockers(&links, &deps.block_on, own_project.as_deref());
+    let (blockers, parked) = if deps.settle_parked {
+        settle_parked_blockers(backend, src, action, key, blockers)
+    } else {
+        (blockers, Vec::new())
+    };
     if blockers.is_empty() {
         // Cleared (or never blocked): drop any persisted gate state, proceed.
         if prev.is_some() {
             state::dependency_gate_clear(pool, action, key).await?;
         }
-        return Ok(GateDecision::Proceed);
+        if !parked.is_empty() {
+            info!(action = %action, key = %key, parked = %blocker_signature(&parked), "dependency gate: only parked blockers remain; settled (settle_parked)");
+        }
+        return Ok(GateDecision::Proceed {
+            parked: parked.iter().map(Blocker::display).collect(),
+        });
     }
 
     let signature = blocker_signature(&blockers);
@@ -3704,6 +3720,48 @@ async fn dependency_gate(
     Ok(GateDecision::Blocked {
         blockers: blockers.iter().map(Blocker::display).collect(),
     })
+}
+
+/// SPEC-3.3.2: split `blockers` into those that still block and those a
+/// `settle_parked` gate treats as settled, because the blocker's custom field
+/// holds this action's needs-review or failed value. A blocker whose field
+/// cannot be read keeps blocking (logged at `warn`): an unknown state is never
+/// read as parked.
+fn settle_parked_blockers(
+    backend: &dyn IssueTracker,
+    src: &YoutrackSource,
+    action: &str,
+    key: &str,
+    blockers: Vec<Blocker>,
+) -> (Vec<Blocker>, Vec<Blocker>) {
+    let mut blocking = Vec::new();
+    let mut parked = Vec::new();
+    for b in blockers {
+        match backend.get_field(&b.id, &src.custom_field) {
+            Ok(value) if value == src.states.needs_review || value == src.states.failed => {
+                parked.push(b);
+            }
+            Ok(_) => blocking.push(b),
+            Err(e) => {
+                warn!(action = %action, key = %key, blocker = %b.id, error = %e, "dependency gate: reading a blocker's field failed; it keeps blocking");
+                blocking.push(b);
+            }
+        }
+    }
+    (blocking, parked)
+}
+
+/// The note appended to the agent's prompt when the gate let the run proceed
+/// past parked blockers (SPEC-3.3.2: "the run receives the keys of the parked
+/// blockers so its result can report them as parked").
+fn parked_blockers_note(parked: &[String], field: &str) -> String {
+    let mut s = format!(
+        "\n\nParked blockers: the dependency gate let this run proceed although these linked issues are still open, because their {field} field is at a needs-review or failed value (`dependencies.settle_parked`). Do not wait for them or treat their work as finished; report each one as parked, by key, in your result:\n"
+    );
+    for p in parked {
+        s.push_str(&format!("- {p}\n"));
+    }
+    s
 }
 
 /// Log how long the gate has held this issue, escalating to `warn`
@@ -4484,10 +4542,12 @@ pub(crate) fn default_youtrack_prompt() -> String {
         "",
         "Do ONLY local engineering work on code: do NOT push and do NOT open a PR. The runner finalizes the issue after you exit: it opens the PR from your local commits and sets the AI Agent field based on the run outcome.",
         "",
+        "Never edit a specification document: `docs/specification.md`, `docs/standards.md`, or any other profile specification document in this repo's clone. A specification requirement is decided by a person first, on the long-lived `specification` branch, and merged to the default branch before any implementing change starts. If an acceptance criterion depends on a specification id that is missing or wrong, that is not a gap, deferred item, or descoped piece you file as a new issue: stop, edit neither document, and record the gap in a comment on {{key}} for a person to decide.",
+        "",
         "YouTrack writes. You MAY do exactly the following, and nothing else:",
         "- Read anything the token can see, across every project: 'yt list --query=...', 'yt search', 'yt issue inspect <KEY>', 'yt project list' / 'yt project show' / 'yt project vcs list'.",
         "- Create an issue with 'yt issue create' in exactly two cases:",
-        "  1. A gap, deferred item, or descoped piece of {{key}} itself: create it ONLY in these projects: {{write_projects}}, then link it with 'yt issue link <new-issue> {{key}} --type \"relates to\"', or with 'depends on' / 'is required for' when one of the two issues genuinely blocks the other. Never link it 'subtask of' {{key}}: that verb is reserved for linking under an epic or milestone root (an issue that only groups), never under a work issue, because closing a child auto-closes its parent and the dependency gate treats a parent as blocked by its own children, so a work issue made the parent of its own follow-up can never close its own loop. This is how the CLAUDE.md 'No orphan notes' rule is satisfied: the piece becomes its own tracked issue instead of a sentence in the PR body that nobody owns. Never file an issue whose only purpose is to verify, after {{key}}'s PR exists, that infrastructure or configuration outside the PR (a secret, a grant, a runner label, a deployed service, a dispatched workflow) took effect; assume that change was made and is correct. Never file an issue that can only start once {{key}}'s own PR is open or merged, since the agent that would work it is just as local-only as this one and cannot push, dispatch workflows, or open a PR to unblock it either.",
+        "  1. A gap, deferred item, or descoped piece of {{key}} itself, other than a missing or wrong specification requirement (see the specification-document ban above): create it ONLY in these projects: {{write_projects}}, then link it with 'yt issue link <new-issue> {{key}} --type \"relates to\"', or with 'depends on' / 'is required for' when one of the two issues genuinely blocks the other. Never link it 'subtask of' {{key}}: that verb is reserved for linking under an epic or milestone root (an issue that only groups), never under a work issue, because closing a child auto-closes its parent and the dependency gate treats a parent as blocked by its own children, so a work issue made the parent of its own follow-up can never close its own loop. This is how the CLAUDE.md 'No orphan notes' rule is satisfied: the piece becomes its own tracked issue instead of a sentence in the PR body that nobody owns. Never file an issue whose only purpose is to verify, after {{key}}'s PR exists, that infrastructure or configuration outside the PR (a secret, a grant, a runner label, a deployed service, a dispatched workflow) took effect; assume that change was made and is correct. Never file an issue that can only start once {{key}}'s own PR is open or merged, since the agent that would work it is just as local-only as this one and cannot push, dispatch workflows, or open a PR to unblock it either.",
         "  2. A bug you find that is NOT part of {{key}}, in this repo or in any other repo (for example a defect in a server repo you hit while working on the app that calls it). If it blocks {{key}}'s acceptance criteria and lives in this repo, fix it as part of {{key}}'s change and file nothing. Otherwise do NOT fix it in this run; file it. First run 'yt search' for an open issue that already reports it; if one exists, file nothing and name that issue in your final summary. Create it in the project whose VCS integration binds the repo the bug lives in: find that project with 'yt project list' and 'yt project vcs list <PROJECT>', and if no project or more than one project binds that repo, create it in {{write_projects}}. Its description states what you observed, how to reproduce it, and the file:line or command output that shows it. Then link it with 'yt issue link <new-issue> {{key}} --type \"relates to\"'. If the bug blocks {{key}}'s acceptance criteria from another repo, also take the blocker path below and name the new issue in the reason.",
         "- Before creating any link above, check whether it would make a cycle: whether the target is already blocked, directly or through a chain of 'depends on' / 'is required for' links, by the issue you are about to link it to. If creating the link would produce a cycle, do not create it, and say so in your final summary instead.",
         "- Update, comment on, and link ONLY the issues you created during THIS run: 'yt issue update', 'yt issue comment', 'yt issue link'.",
@@ -4563,10 +4623,12 @@ pub(crate) fn default_youtrack_prompt_tracker_free() -> String {
         "",
         "Do ONLY local engineering work on code: do NOT push and do NOT open a PR. The runner finalizes the issue after you exit: it opens the PR from your local commits and sets the AI Agent field based on the run outcome.",
         "",
+        "Never edit a specification document: `docs/specification.md`, `docs/standards.md`, or any other profile specification document in this repo's clone. A specification requirement is decided by a person first, on the long-lived `specification` branch, and merged to the default branch before any implementing change starts. If an acceptance criterion depends on a specification id that is missing or wrong, that is not a gap, deferred item, or descoped piece you file as a new issue: stop, edit neither document, and record the gap in a comment on {{key}} for a person to decide.",
+        "",
         "YouTrack writes. You MAY do exactly the following, and nothing else:",
         "- Read anything the token can see, across every project: 'yt list --query=...', 'yt search', 'yt issue inspect <KEY>', 'yt project list' / 'yt project show' / 'yt project vcs list'.",
         "- Create an issue with 'yt issue create' in exactly two cases:",
-        "  1. A gap, deferred item, or descoped piece of {{key}} itself: create it ONLY in these projects: {{write_projects}}, then link it with 'yt issue link <new-issue> {{key}} --type \"relates to\"', or with 'depends on' / 'is required for' when one of the two issues genuinely blocks the other. Never link it 'subtask of' {{key}}: that verb is reserved for linking under an epic or milestone root (an issue that only groups), never under a work issue, because closing a child auto-closes its parent and the dependency gate treats a parent as blocked by its own children, so a work issue made the parent of its own follow-up can never close its own loop. This is how the CLAUDE.md 'No orphan notes' rule is satisfied: the piece becomes its own tracked issue instead of a sentence in the PR body that nobody owns. Never file an issue whose only purpose is to verify, after {{key}}'s PR exists, that infrastructure or configuration outside the PR (a secret, a grant, a runner label, a deployed service, a dispatched workflow) took effect; assume that change was made and is correct. Never file an issue that can only start once {{key}}'s own PR is open or merged, since the agent that would work it is just as local-only as this one and cannot push, dispatch workflows, or open a PR to unblock it either.",
+        "  1. A gap, deferred item, or descoped piece of {{key}} itself, other than a missing or wrong specification requirement (see the specification-document ban above): create it ONLY in these projects: {{write_projects}}, then link it with 'yt issue link <new-issue> {{key}} --type \"relates to\"', or with 'depends on' / 'is required for' when one of the two issues genuinely blocks the other. Never link it 'subtask of' {{key}}: that verb is reserved for linking under an epic or milestone root (an issue that only groups), never under a work issue, because closing a child auto-closes its parent and the dependency gate treats a parent as blocked by its own children, so a work issue made the parent of its own follow-up can never close its own loop. This is how the CLAUDE.md 'No orphan notes' rule is satisfied: the piece becomes its own tracked issue instead of a sentence in the PR body that nobody owns. Never file an issue whose only purpose is to verify, after {{key}}'s PR exists, that infrastructure or configuration outside the PR (a secret, a grant, a runner label, a deployed service, a dispatched workflow) took effect; assume that change was made and is correct. Never file an issue that can only start once {{key}}'s own PR is open or merged, since the agent that would work it is just as local-only as this one and cannot push, dispatch workflows, or open a PR to unblock it either.",
         "  2. A bug you find that is NOT part of {{key}}, in this repo or in any other repo (for example a defect in a server repo you hit while working on the app that calls it). If it blocks {{key}}'s acceptance criteria and lives in this repo, fix it as part of {{key}}'s change and file nothing. Otherwise do NOT fix it in this run; file it. First run 'yt search' for an open issue that already reports it; if one exists, file nothing and name that issue in your final summary. Create it in the project whose VCS integration binds the repo the bug lives in: find that project with 'yt project list' and 'yt project vcs list <PROJECT>', and if no project or more than one project binds that repo, create it in {{write_projects}}. Its description states what you observed, how to reproduce it, and the file:line or command output that shows it. Then link it with 'yt issue link <new-issue> {{key}} --type \"relates to\"'. If the bug blocks {{key}}'s acceptance criteria from another repo, also take the blocker path below and name the new issue in the reason.",
         "- Before creating any link above, check whether it would make a cycle: whether the target is already blocked, directly or through a chain of 'depends on' / 'is required for' links, by the issue you are about to link it to. If creating the link would produce a cycle, do not create it, and say so in your final summary instead.",
         "- Update, comment on, and link ONLY the issues you created during THIS run: 'yt issue update', 'yt issue comment', 'yt issue link'.",
@@ -8032,7 +8094,7 @@ fn review_findings_comment(
 /// The summary prefix the runner writes on an audit review
 /// follow-up issue and reads back as the loop guard: a follow-up's own review
 /// failure must not file another follow-up.
-const AUDIT_FOLLOWUP_SUMMARY_PREFIX: &str = "Audit review follow-up: ";
+pub(crate) const AUDIT_FOLLOWUP_SUMMARY_PREFIX: &str = "Audit review follow-up: ";
 
 /// What filing an audit review follow-up came to.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -9582,7 +9644,11 @@ mod tests {
             tempfile::tempdir().unwrap().path().to_path_buf(),
             None,
         );
-        readiness.trip_login_required("OAuth session expired", "test");
+        readiness.trip_login_required(
+            "OAuth session expired",
+            "test",
+            crate::readiness::CredentialSource::Login,
+        );
         let gate = crate::pause::PauseGate::new(pool.clone()).with_readiness(readiness);
         let pause = gate.for_action_run("yt");
 
@@ -10350,7 +10416,13 @@ mod tests {
         let tracker = FakeTracker::new("Queued");
         *tracker.on_set_field.lock().unwrap() = Some(Box::new({
             let readiness = readiness.clone();
-            move || readiness.trip_login_required("OAuth session expired", "test")
+            move || {
+                readiness.trip_login_required(
+                    "OAuth session expired",
+                    "test",
+                    crate::readiness::CredentialSource::Login,
+                )
+            }
         }));
         let forge = CliBackend::new(Arc::new(StubRunner::new()));
 
@@ -12600,6 +12672,33 @@ mod tests {
                 && p.contains("do not create it, and say so in your final summary instead"),
             "the prompt must require a cycle check before linking: {p}"
         );
+    }
+
+    /// Neither default prompt may tell the agent to edit a specification
+    /// document, and both must exclude a missing or wrong specification
+    /// requirement from the gap/deferred/descoped-piece issue-creation case,
+    /// routing it to a comment on the triggering issue instead.
+    #[test]
+    fn default_prompts_forbid_editing_specification_documents() {
+        for p in [
+            default_youtrack_prompt(),
+            default_youtrack_prompt_tracker_free(),
+        ] {
+            assert!(
+                p.contains("Never edit a specification document")
+                    && p.contains("docs/specification.md")
+                    && p.contains("docs/standards.md"),
+                "the prompt must forbid editing a specification document: {p}"
+            );
+            assert!(
+                p.contains("other than a missing or wrong specification requirement"),
+                "the prompt must exclude a missing or wrong specification requirement from issue-creation case 1: {p}"
+            );
+            assert!(
+                p.contains("record the gap in a comment on {{key}} for a person to decide"),
+                "the prompt must tell the agent to record a specification gap in a comment instead of filing it: {p}"
+            );
+        }
     }
 
     /// The "size note" permission (post one, keep working regardless) must not
@@ -19747,7 +19846,179 @@ mod tests {
         let d = dependency_gate(&pool, &backend, &s, "act", "AMBER-7", false, None)
             .await
             .unwrap();
-        assert!(matches!(d, GateDecision::Proceed), "scoped gate proceeds");
+        assert!(
+            matches!(d, GateDecision::Proceed { .. }),
+            "scoped gate proceeds"
+        );
+    }
+
+    /// Fixture: MX-16 is `parent for` TASK-40 and TASK-41, both
+    /// unresolved, with each child's `AI Agent` answering as given (`None`
+    /// makes the field read fail). Every comment is accepted.
+    fn parked_gate_backend(
+        task40: Option<&str>,
+        task41: Option<&str>,
+    ) -> (Arc<StubRunner>, CliBackend) {
+        let inspect = r#"{"links":[{"direction":"OUTWARD","verb":"parent for","issues":[{"idReadable":"TASK-40","summary":"x"},{"idReadable":"TASK-41","summary":"y"}]}]}"#;
+        let mut runner = StubRunner::new()
+            .ok("yt", &["issue", "inspect", "MX-16", "--json"], inspect)
+            .ok_prefix("yt issue comment MX-16 ", "");
+        for (key, value) in [("TASK-40", task40), ("TASK-41", task41)] {
+            let args = ["issue", "get-field", key, "AI Agent"];
+            runner = match value {
+                Some(v) => runner.ok("yt", &args, v),
+                None => runner.fail("yt", &args, 1, "field read failed"),
+            };
+        }
+        let runner = Arc::new(runner);
+        let backend = CliBackend::new(runner.clone()).with_git_retry_waits([Duration::ZERO; 3]);
+        (runner, backend)
+    }
+
+    fn settle_parked_src() -> YoutrackSource {
+        let mut s = src();
+        s.dependencies.settle_parked = true;
+        s
+    }
+
+    /// SPEC-3.3.2: with `settle_parked`, blockers parked at the
+    /// needs-review or failed label are settled, the gate proceeds, and the
+    /// parked keys come back for the prompt note.
+    #[tokio::test]
+    async fn settle_parked_proceeds_when_every_blocker_is_parked() {
+        let (_runner, backend) = parked_gate_backend(Some("Needs Review"), Some("Failed"));
+        let pool = mem_pool().await;
+        let d = dependency_gate(
+            &pool,
+            &backend,
+            &settle_parked_src(),
+            "act",
+            "MX-16",
+            false,
+            None,
+        )
+        .await
+        .unwrap();
+        match d {
+            GateDecision::Proceed { parked } => assert_eq!(
+                parked,
+                vec![
+                    "TASK-40 (parent for)".to_string(),
+                    "TASK-41 (parent for)".to_string()
+                ]
+            ),
+            GateDecision::Blocked { blockers } => {
+                panic!("expected Proceed, got Blocked {blockers:?}")
+            }
+        }
+        assert!(
+            state::dependency_gate_get(&pool, "act", "MX-16")
+                .await
+                .unwrap()
+                .is_none(),
+            "a settled gate persists no blocked state"
+        );
+    }
+
+    /// A blocker that is still being worked keeps blocking, and
+    /// the blocker comment names only it, not the parked one.
+    #[tokio::test]
+    async fn settle_parked_still_blocks_on_a_blocker_that_is_not_parked() {
+        let (runner, backend) = parked_gate_backend(Some("Needs Review"), Some("Working"));
+        let pool = mem_pool().await;
+        let d = dependency_gate(
+            &pool,
+            &backend,
+            &settle_parked_src(),
+            "act",
+            "MX-16",
+            false,
+            None,
+        )
+        .await
+        .unwrap();
+        match d {
+            GateDecision::Blocked { blockers } => {
+                assert_eq!(blockers, vec!["TASK-41 (parent for)".to_string()])
+            }
+            GateDecision::Proceed { .. } => panic!("a working blocker must still block"),
+        }
+        let comments: Vec<String> = runner
+            .calls
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|c| c.starts_with("yt issue comment MX-16"))
+            .cloned()
+            .collect();
+        assert_eq!(comments.len(), 1, "{comments:?}");
+        assert!(comments[0].contains("TASK-41"), "{comments:?}");
+        assert!(!comments[0].contains("TASK-40"), "{comments:?}");
+    }
+
+    /// A blocker whose field cannot be read is never read as
+    /// parked; it keeps blocking.
+    #[tokio::test]
+    async fn settle_parked_keeps_an_unreadable_blocker_blocking() {
+        let (_runner, backend) = parked_gate_backend(Some("Failed"), None);
+        let pool = mem_pool().await;
+        let d = dependency_gate(
+            &pool,
+            &backend,
+            &settle_parked_src(),
+            "act",
+            "MX-16",
+            false,
+            None,
+        )
+        .await
+        .unwrap();
+        match d {
+            GateDecision::Blocked { blockers } => {
+                assert_eq!(blockers, vec!["TASK-41 (parent for)".to_string()])
+            }
+            GateDecision::Proceed { .. } => panic!("an unreadable blocker must still block"),
+        }
+    }
+
+    /// The default (`settle_parked: false`) keeps the strict gate
+    /// and does not even read the blockers' fields.
+    #[tokio::test]
+    async fn default_gate_blocks_on_parked_blockers_without_reading_their_fields() {
+        let (runner, backend) = parked_gate_backend(Some("Needs Review"), Some("Failed"));
+        let pool = mem_pool().await;
+        let d = dependency_gate(&pool, &backend, &src(), "act", "MX-16", false, None)
+            .await
+            .unwrap();
+        assert!(
+            matches!(d, GateDecision::Blocked { .. }),
+            "strict gate blocks"
+        );
+        assert!(
+            !runner
+                .calls
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|c| c.contains("get-field")),
+            "the strict gate reads no blocker field"
+        );
+    }
+
+    /// The prompt note names every parked blocker and the field.
+    #[test]
+    fn parked_blockers_note_names_each_parked_blocker() {
+        let note = parked_blockers_note(
+            &[
+                "TASK-40 (parent for)".to_string(),
+                "TASK-41 (parent for)".to_string(),
+            ],
+            "AI Agent",
+        );
+        assert!(note.contains("Parked blockers:"), "{note}");
+        assert!(note.contains("AI Agent field"), "{note}");
+        assert!(note.contains("- TASK-40 (parent for)\n"), "{note}");
+        assert!(note.contains("- TASK-41 (parent for)\n"), "{note}");
     }
 
     /// A blocked issue is left Queued, a blocker comment is posted
@@ -19904,7 +20175,7 @@ mod tests {
         let d = dependency_gate(&pool, &backend, &s, "act", "MX-16", false, None)
             .await
             .unwrap();
-        assert!(matches!(d, GateDecision::Proceed));
+        assert!(matches!(d, GateDecision::Proceed { .. }));
         assert!(
             runner.calls.lock().unwrap().is_empty(),
             "disabled gate must not touch yt"
@@ -19934,7 +20205,7 @@ mod tests {
         let d = dependency_gate(&pool, &backend, &s, "act", "MX-16", false, None)
             .await
             .unwrap();
-        assert!(matches!(d, GateDecision::Proceed));
+        assert!(matches!(d, GateDecision::Proceed { .. }));
         assert!(
             state::dependency_gate_get(&pool, "act", "MX-16")
                 .await
@@ -19974,7 +20245,7 @@ mod tests {
             .await
             .unwrap();
         assert!(
-            matches!(d, GateDecision::Proceed),
+            matches!(d, GateDecision::Proceed { .. }),
             "manual trigger re-reads live and proceeds on the resolved blocker"
         );
         assert!(

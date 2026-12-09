@@ -82,7 +82,11 @@
 # checks): no git push and no PR. Since the checkpoint-push watcher above publishes the agent's commits while it is
 # still running, the agent is told never to rewrite that branch's history (no reset, --amend, rebase,
 # filter-branch, or force push) to fix a mistake; a new commit on top is the only way, so a checkpoint already on the
-# remote is never orphaned. It may also make bounded tracker writes, in two cases: a gap, deferred item, or descoped piece of the triggering issue is filed in
+# remote is never orphaned. The agent never edits docs/specification.md, docs/standards.md, or any other profile
+# specification document in the job's clone: a specification requirement is decided by a person first, on the
+# long-lived specification branch, and merged before any implementing change starts. It may also make bounded
+# tracker writes, in two cases: a gap, deferred item, or descoped piece of the triggering issue, other than a
+# missing or wrong specification requirement (recorded instead in a comment on the triggering issue), is filed in
 # native.youtrack.write_projects (defaulting to the triggering issue's own project) and linked relates to (or depends
 # on / is required for when one genuinely blocks the other), never subtask of, the triggering issue (
 # subtask of is reserved for linking under an epic or milestone root, since making a work issue the parent lets
@@ -170,8 +174,8 @@ native:
     # states: defaults to Queued / Working / Code Review / Needs Review / Failed and State=In Progress; override here
     #         only if the project renames these AI Agent values.
   forgejo: {}
-    # base_url / token_ref: omitted, so the host fj credentials are used and the forge host derives from
-    # each issue's resolved VCS integration.
+# base_url / token_ref: omitted, so the host fj credentials are used and the forge host derives from
+# each issue's resolved VCS integration.
 
 output:
   file: youtrack.jsonl

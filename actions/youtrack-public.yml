@@ -53,8 +53,8 @@ native:
     # states: defaults to Queued / Working / Code Review / Needs Review / Failed and State=In Progress; override here
     #         only if the project renames these AI Agent values.
   forgejo: {}
-    # base_url / token_ref: omitted, so the host fj credentials are used and the forge host derives from
-    # each issue's resolved VCS integration.
+# base_url / token_ref: omitted, so the host fj credentials are used and the forge host derives from
+# each issue's resolved VCS integration.
 
 output:
   file: youtrack-public.jsonl

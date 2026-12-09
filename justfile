@@ -59,23 +59,13 @@ dev_image := "dev.a8n.run/pandoras-box/rust-builder-musl:v1.2.0-rust1.98.1-alpin
 # extends.
 internal_names_exempt_paths := ".forgejo/workflows/ .gitmodules renovate.json Dockerfile* compose*.yml docs/self-hosting.md"
 
-# compose.yml carries a placeholder Postgres URI example that CI's own
-# kingfisher scan already allowlists by regex and that .noseyparker-ignore.txt
-# already exempts by path; the local commit-msg hook has no regex input for
-# kingfisher that survives this recipe's own shell quoting (a `\$` in
-# `{{ secrets_kingfisher_skip_regex }}` is unescaped by the recipe's double
-# quotes before kingfisher sees it), so exempt the same file by path instead,
-# matching the noseyparker ignore already in place for it.
-secrets_kingfisher_excludes := "compose.yml"
-
 # Same pin as the check-spelling action's `version` input in check.yml; the
 # pre-push spelling check for a push to `specification` fails without it.
 cspell_version := "10.5.2"
 
-# Placeholder credentials in redaction-test fixtures, the same ones CI's
-# kingfisher_skip_regex allowlists; the alternatives with a literal `$` or
-# backslash stay CI-only because they do not survive this recipe's quoting.
-secrets_kingfisher_skip_regex := "claude_run:(claude_run|secret)@|oauth2:(secret|tok|tok-123)@|ghp_(secret|from_login|action)@|user:s3cr3t@"
+# Same value as the check-secrets job's kingfisher_skip_regex in check.yml (PSTD-1.8.5). It uses bracket
+# classes, not backslashes, because the recipe's double quotes would unescape a backslash.
+secrets_kingfisher_skip_regex := "claude_run:(claude_run|secret|[(][$]password[)]|<that password>)@|^x-access-token$|oauth2:(secret|tok|tok-123|[(][$]pat[)])@|ghp_(secret|from_login|action)@|user:s3cr3t@"
 
 # -- Default (override) -------------------------------------------------------
 

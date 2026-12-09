@@ -31,6 +31,8 @@
 # `Audit-<Type>` tag, `relates to` the Epic, queued, summary prefix `Audit review follow-up: ` as the loop guard),
 # promotes the PR, and sets the Epic to Code Review, so the report merges and the Epic and the daily parent resolve. If
 # the follow-up cannot be filed, or the failing run is itself a follow-up, the draft-and-park disposition applies.
+# The audit preset works the follow-up as its own run shape: it re-verifies the missed hits, files them
+# `subtask of` the Epic, extends the Epic's report, and writes nothing on the Epic.
 #
 # Tag routing: the YouTrack workflow that files a day's audit tags the daily parent and every per-target Epic
 # `Audit-<Type>`, and that tag is what routes them here. This query selects `project: {{audit_project}} tag: Audit-*`;
@@ -92,12 +94,15 @@ native:
     # Left unset, findings file into the triggering issue's own project (the audit project).
     dependencies:
       block_cross_project: false
+      # SPEC-3.3.2: a per-target subtask parked at Needs Review or Failed no longer holds the daily
+      # parent Queued forever; the parent runs and reports that target as parked.
+      settle_parked: true
     # Merge the audit pull request once its CI is green, so the Epic resolves and the gated daily parent can run.
     automerge:
       enabled: true
   forgejo: {}
-    # base_url / token_ref omitted, as in youtrack.yml: host `fj` credentials, forge host derived from the audit
-    # project's VCS integration.
+# base_url / token_ref omitted, as in youtrack.yml: host `fj` credentials, forge host derived from the audit
+# project's VCS integration.
 
 output:
   file: audit-run.jsonl
