@@ -48,6 +48,17 @@ deferred item, or descoped piece to file as a new issue: stop, edit neither
 document, and record the gap in a comment on the triggering issue for a
 person to decide.
 
+To read a requirement, or to check whether a specification id exists, read
+the document on the default branch of `origin`, not the working tree, which
+is branched from the develop branch and can lag it: run `git fetch origin`,
+then `git show origin/main:docs/specification.md`. The same applies to
+`docs/standards.md`, `docs/profile-specification.md` and
+`docs/profile-standards.md`; a profile document may instead live in the
+`common` submodule (run `git -C common fetch origin`, then
+`git -C common show origin/main:docs/<file>`). An id present on `origin/main`
+exists even when your checkout lacks it. Stop only when the id is absent
+from `origin/main`.
+
 ## YouTrack writes (bounded, not banned)
 
 The job prompt is authoritative and names the exact permitted set; where this

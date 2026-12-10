@@ -4568,7 +4568,7 @@ pub(crate) fn default_youtrack_prompt() -> String {
         "",
         "Do ONLY local engineering work on code: do NOT push and do NOT open a PR. The runner finalizes the issue after you exit: it opens the PR from your local commits and sets the AI Agent field based on the run outcome.",
         "",
-        "Never edit a specification document: `docs/specification.md`, `docs/standards.md`, or any other profile specification document in this repo's clone. A specification requirement is decided by a person first, on the long-lived `specification` branch, and merged to the default branch before any implementing change starts. If an acceptance criterion depends on a specification id that is missing or wrong, that is not a gap, deferred item, or descoped piece you file as a new issue: stop, edit neither document, and record the gap in a comment on {{key}} for a person to decide.",
+        "Never edit a specification document: `docs/specification.md`, `docs/standards.md`, or any other profile specification document in this repo's clone. A specification requirement is decided by a person first, on the long-lived `specification` branch, and merged to the default branch before any implementing change starts. If an acceptance criterion depends on a specification id that is missing or wrong, that is not a gap, deferred item, or descoped piece you file as a new issue: stop, edit neither document, and record the gap in a comment on {{key}} for a person to decide. To read a requirement, or to check whether a specification id exists, read the document on the default branch of `origin`, not the working tree, which is branched from the develop branch and can lag it: run `git fetch origin`, then `git show origin/main:docs/specification.md`. The same applies to `docs/standards.md`, `docs/profile-specification.md` and `docs/profile-standards.md`; a profile document may instead live in the `common` submodule (run `git -C common fetch origin`, then `git -C common show origin/main:docs/<file>`). An id present on `origin/main` exists even when your checkout lacks it. Stop only when the id is absent from `origin/main`.",
         "",
         "YouTrack writes. You MAY do exactly the following, and nothing else:",
         "- Read anything the token can see, across every project: 'yt list --query=...', 'yt search', 'yt issue inspect <KEY>', 'yt project list' / 'yt project show' / 'yt project vcs list'.",
@@ -4649,7 +4649,7 @@ pub(crate) fn default_youtrack_prompt_tracker_free() -> String {
         "",
         "Do ONLY local engineering work on code: do NOT push and do NOT open a PR. The runner finalizes the issue after you exit: it opens the PR from your local commits and sets the AI Agent field based on the run outcome.",
         "",
-        "Never edit a specification document: `docs/specification.md`, `docs/standards.md`, or any other profile specification document in this repo's clone. A specification requirement is decided by a person first, on the long-lived `specification` branch, and merged to the default branch before any implementing change starts. If an acceptance criterion depends on a specification id that is missing or wrong, that is not a gap, deferred item, or descoped piece you file as a new issue: stop, edit neither document, and record the gap in a comment on {{key}} for a person to decide.",
+        "Never edit a specification document: `docs/specification.md`, `docs/standards.md`, or any other profile specification document in this repo's clone. A specification requirement is decided by a person first, on the long-lived `specification` branch, and merged to the default branch before any implementing change starts. If an acceptance criterion depends on a specification id that is missing or wrong, that is not a gap, deferred item, or descoped piece you file as a new issue: stop, edit neither document, and record the gap in a comment on {{key}} for a person to decide. To read a requirement, or to check whether a specification id exists, read the document on the default branch of `origin`, not the working tree, which is branched from the develop branch and can lag it: run `git fetch origin`, then `git show origin/main:docs/specification.md`. The same applies to `docs/standards.md`, `docs/profile-specification.md` and `docs/profile-standards.md`; a profile document may instead live in the `common` submodule (run `git -C common fetch origin`, then `git -C common show origin/main:docs/<file>`). An id present on `origin/main` exists even when your checkout lacks it. Stop only when the id is absent from `origin/main`.",
         "",
         "YouTrack writes. You MAY do exactly the following, and nothing else:",
         "- Read anything the token can see, across every project: 'yt list --query=...', 'yt search', 'yt issue inspect <KEY>', 'yt project list' / 'yt project show' / 'yt project vcs list'.",
@@ -12746,6 +12746,13 @@ mod tests {
             assert!(
                 p.contains("record the gap in a comment on {{key}} for a person to decide"),
                 "the prompt must tell the agent to record a specification gap in a comment instead of filing it: {p}"
+            );
+            assert!(
+                p.contains("git fetch origin")
+                    && p.contains("origin/main")
+                    && p.contains("docs/profile-standards.md")
+                    && p.contains("Stop only when the id is absent from"),
+                "the prompt must tell the agent where to read a specification id: {p}"
             );
         }
     }
