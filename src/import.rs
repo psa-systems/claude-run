@@ -51,6 +51,8 @@ pub const TABLES: &[&str] = &[
     "web_accounts",
     "web_account_recovery_codes",
     "web_invites",
+    "web_account_notification_prefs",
+    "notification_events",
     "runs",
     "job_outcomes",
     "attempt_steps",
@@ -86,6 +88,7 @@ const IDENTITY_COLUMNS: &[(&str, &str)] = &[
     ("web_accounts", "id"),
     ("web_account_recovery_codes", "id"),
     ("web_invites", "id"),
+    ("notification_events", "id"),
     ("run_events", "id"),
     ("ci_failures", "id"),
     ("ci_failure_runs", "id"),
@@ -679,6 +682,27 @@ mod tests {
         .bind(1i64)
         .bind("2026-09-01T00:00:00Z")
         .bind("2026-09-04T00:00:00Z")
+        .bind(None::<String>)
+        .execute(pool)
+        .await
+        .unwrap();
+        sqlx::query(sqlx::AssertSqlSafe(q(
+            "INSERT INTO web_account_notification_prefs (account_id, desktop_enabled, email_enabled, email_address) VALUES (?, ?, ?, ?)",
+        )))
+        .bind(1i64)
+        .bind(1i64)
+        .bind(0i64)
+        .bind(None::<String>)
+        .execute(pool)
+        .await
+        .unwrap();
+        sqlx::query(sqlx::AssertSqlSafe(q(
+            "INSERT INTO notification_events (kind, dedup_key, message, created_at, cleared_at) VALUES (?, ?, ?, ?, ?)",
+        )))
+        .bind("login_required")
+        .bind("login")
+        .bind("[instance] login required")
+        .bind("2026-09-01T00:00:00Z")
         .bind(None::<String>)
         .execute(pool)
         .await
