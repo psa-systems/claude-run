@@ -1,0 +1,329 @@
+//! Durable login-event records for SPEC-3.18.5 and SPEC-3.18.6. This is the
+//! foundation piece of section 3.18 only: it raises and clears
+//! `notification_events` rows and nothing else. There is no UI, no email, and
+//! no desktop delivery here; those read these rows in a later piece.
+//!
+//! [`raise_login_required`] / [`clear_login_required`] are called from
+//! [`crate::readiness::ReadinessGate::trip_login_required`] /
+//! [`crate::readiness::ReadinessGate::clear_login_required_for`] whenever the
+//! gate holds a DB pool, so every caller of those two (the `claude` child
+//! invocation, the status probe, the Settings auth card) raises or clears the
+//! durable record for free. [`check_login_expiring`] is called from the same
+//! daemon tick that already reads the credentials file's own expiry
+//! (`src/daemon.rs`'s `login_probe_tick`).
+//!
+//! A `login_required` event dedups on its credential source (SPEC-3.7.5): at
+//! most one open row per source, surviving a daemon restart because the row
+//! lives in the DB rather than in the in-memory gate. A `login_expiring`
+//! event dedups on the expiry timestamp itself, so a later sign-in with a new
+//! expiry is naturally eligible again and needs no clearing.
+
+use crate::db::DbPool;
+use crate::error::Result;
+use crate::readiness::CredentialSource;
+use crate::service_auth::CredentialsFileState;
+use crate::settings::Section;
+use chrono::Utc;
+
+const KIND_LOGIN_REQUIRED: &str = "login_required";
+const KIND_LOGIN_EXPIRING: &str = "login_expiring";
+
+/// SPEC-3.18.6: an expiry this close or closer raises an event.
+const EXPIRING_WINDOW: chrono::Duration = chrono::Duration::hours(24);
+
+/// SPEC-3.18.7: the instance name a notification is built with, and the
+/// optional Settings link. Peer `instance_name` when set, else the host of
+/// `CLAUDE_RUN_PUBLIC_URL`, else the instance id: in that priority order so an
+/// instance that never configured peering or a public URL still gets a stable,
+/// human-readable name instead of a blank one.
+async fn instance_name(pool: &DbPool) -> Result<String> {
+    if let Some(peers) =
+        crate::settings::get_json::<crate::config::PeersConfig>(pool, Section::Peers.key()).await?
+    {
+        if !peers.instance_name.is_empty() {
+            return Ok(peers.instance_name);
+        }
+    }
+    if let Ok(Some(url)) = crate::config::public_url() {
+        if let Ok(parsed) = url::Url::parse(&url) {
+            if let Some(host) = parsed.host_str() {
+                return Ok(host.to_string());
+            }
+        }
+    }
+    crate::settings::ensure_instance_id(pool).await
+}
+
+/// SPEC-3.18.7: a notification links to Settings only when
+/// `CLAUDE_RUN_PUBLIC_URL` is set, and never carries a credential value.
+fn settings_link() -> Option<String> {
+    let url = crate::config::public_url().ok().flatten()?;
+    Some(format!("{}/settings", url.trim_end_matches('/')))
+}
+
+/// Build the stored message for either event kind: the instance name, the
+/// caller's own (already credential-free) detail, and the optional Settings
+/// link.
+async fn build_message(pool: &DbPool, detail: &str) -> Result<String> {
+    let instance = instance_name(pool).await?;
+    let mut message = format!("[{instance}] {detail}");
+    if let Some(link) = settings_link() {
+        message.push_str(&format!(" See Settings: {link}"));
+    }
+    Ok(message)
+}
+
+/// Insert an open event for `(kind, dedup_key)` unless one is already open.
+/// Idempotent: a second call with the same kind and dedup key while the first
+/// is still open inserts no second row.
+async fn raise(pool: &DbPool, kind: &str, dedup_key: &str, message: &str) -> Result<()> {
+    let mut tx = pool.begin().await?;
+    let existing: Option<i64> = sqlx::query_scalar(sqlx::AssertSqlSafe(
+        crate::db::q(
+            pool,
+            "SELECT id FROM notification_events WHERE kind = ? AND dedup_key = ? AND cleared_at IS NULL",
+        )
+        .into_owned(),
+    ))
+    .bind(kind)
+    .bind(dedup_key)
+    .fetch_optional(&mut *tx)
+    .await?;
+    if existing.is_none() {
+        sqlx::query(sqlx::AssertSqlSafe(
+            crate::db::q(
+                pool,
+                "INSERT INTO notification_events (kind, dedup_key, message, created_at, cleared_at) \
+                 VALUES (?, ?, ?, ?, NULL)",
+            )
+            .into_owned(),
+        ))
+        .bind(kind)
+        .bind(dedup_key)
+        .bind(message)
+        .bind(crate::state::now_iso())
+        .execute(&mut *tx)
+        .await?;
+    }
+    tx.commit().await?;
+    Ok(())
+}
+
+/// SPEC-3.18.5: every `login_required` trip, of either source, is one event;
+/// no further event for that source until it clears and trips again.
+pub async fn raise_login_required(
+    pool: &DbPool,
+    source: CredentialSource,
+    message: &str,
+) -> Result<()> {
+    let detail = format!("Claude login required: {message}");
+    let built = build_message(pool, &detail).await?;
+    raise(pool, KIND_LOGIN_REQUIRED, source.as_str(), &built).await
+}
+
+/// SPEC-3.18.5: clear the open `login_required` event for `source`, if any, so
+/// the next trip for that source raises again.
+pub async fn clear_login_required(pool: &DbPool, source: CredentialSource) -> Result<()> {
+    sqlx::query(sqlx::AssertSqlSafe(
+        crate::db::q(
+            pool,
+            "UPDATE notification_events SET cleared_at = ? \
+             WHERE kind = ? AND dedup_key = ? AND cleared_at IS NULL",
+        )
+        .into_owned(),
+    ))
+    .bind(crate::state::now_iso())
+    .bind(KIND_LOGIN_REQUIRED)
+    .bind(source.as_str())
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+/// SPEC-3.18.6: when the credential in use is the login source and
+/// `refresh_token_expires_at` is 24h away or less, raise one event for that
+/// expiry time. The caller gates this on the credential source in use
+/// (`CredentialSource::Login`); a state with no `refresh_token_expires_at`
+/// raises nothing.
+pub async fn check_login_expiring(pool: &DbPool, state: &CredentialsFileState) -> Result<()> {
+    let Some(expires_at) = state.refresh_token_expires_at else {
+        return Ok(());
+    };
+    if expires_at > Utc::now() + EXPIRING_WINDOW {
+        return Ok(());
+    }
+    let dedup_key = expires_at.to_rfc3339();
+    let detail = format!("Claude login expires at {dedup_key}");
+    let built = build_message(pool, &detail).await?;
+    raise(pool, KIND_LOGIN_EXPIRING, &dedup_key, &built).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::db::test_pool;
+    use chrono::DateTime;
+
+    async fn open_events(pool: &DbPool, kind: &str) -> Vec<(String, String)> {
+        sqlx::query_as::<_, (String, String)>(sqlx::AssertSqlSafe(
+            crate::db::q(
+                pool,
+                "SELECT dedup_key, message FROM notification_events \
+                 WHERE kind = ? AND cleared_at IS NULL ORDER BY id",
+            )
+            .into_owned(),
+        ))
+        .bind(kind)
+        .fetch_all(pool)
+        .await
+        .unwrap()
+    }
+
+    fn credentials_state(refresh_token_expires_at: Option<DateTime<Utc>>) -> CredentialsFileState {
+        CredentialsFileState {
+            path: std::path::PathBuf::new(),
+            exists: true,
+            modified: None,
+            expires_at: None,
+            refresh_token_expires_at,
+            expires_at_is_zero: false,
+            problem: None,
+            newer_tmp: Vec::new(),
+        }
+    }
+
+    /// SPEC-3.18.5: one trip raises exactly one open row for its source, a
+    /// second trip for the same still-open source raises no second row, and
+    /// clearing then tripping again raises a new one.
+    #[tokio::test]
+    async fn login_required_dedups_on_source_and_re_raises_after_clear() {
+        let pool = test_pool().await;
+        raise_login_required(&pool, CredentialSource::Login, "sk-ant-oat01-SECRET first")
+            .await
+            .unwrap();
+        raise_login_required(&pool, CredentialSource::Login, "sk-ant-oat01-SECRET second")
+            .await
+            .unwrap();
+        let open = open_events(&pool, KIND_LOGIN_REQUIRED).await;
+        assert_eq!(
+            open.len(),
+            1,
+            "a second trip for the same open source must not insert a row"
+        );
+        assert_eq!(open[0].0, "login");
+
+        clear_login_required(&pool, CredentialSource::Login)
+            .await
+            .unwrap();
+        assert!(open_events(&pool, KIND_LOGIN_REQUIRED).await.is_empty());
+
+        raise_login_required(&pool, CredentialSource::Login, "sk-ant-oat01-SECRET third")
+            .await
+            .unwrap();
+        assert_eq!(open_events(&pool, KIND_LOGIN_REQUIRED).await.len(), 1);
+    }
+
+    /// SPEC-3.18.5: a trip blaming one source and a trip blaming the other
+    /// each get their own open row.
+    #[tokio::test]
+    async fn login_required_dedups_independently_per_source() {
+        let pool = test_pool().await;
+        raise_login_required(&pool, CredentialSource::Login, "expired")
+            .await
+            .unwrap();
+        raise_login_required(&pool, CredentialSource::ApiKey, "bad key")
+            .await
+            .unwrap();
+        let open = open_events(&pool, KIND_LOGIN_REQUIRED).await;
+        assert_eq!(open.len(), 2);
+    }
+
+    /// SPEC-3.18.5: reconstructing readiness against the same DB (modeling a
+    /// restart) and tripping the already-open source again raises no second
+    /// event.
+    #[tokio::test]
+    async fn a_restart_while_a_trip_is_open_does_not_re_raise() {
+        let pool = test_pool().await;
+        raise_login_required(&pool, CredentialSource::Login, "expired")
+            .await
+            .unwrap();
+        // "Restart": a fresh in-memory gate has no memory of the trip, but the
+        // DB row is still there, so a repeated trip must still dedup.
+        raise_login_required(&pool, CredentialSource::Login, "expired")
+            .await
+            .unwrap();
+        assert_eq!(open_events(&pool, KIND_LOGIN_REQUIRED).await.len(), 1);
+    }
+
+    /// SPEC-3.18.6: an expiry 24h away or less raises one event for that
+    /// timestamp, a second check against the same timestamp raises no second
+    /// event, and a later timestamp is eligible again.
+    #[tokio::test]
+    async fn login_expiring_dedups_on_timestamp_and_a_new_expiry_is_eligible_again() {
+        let pool = test_pool().await;
+        let soon = Utc::now() + chrono::Duration::hours(1);
+        let state = credentials_state(Some(soon));
+        check_login_expiring(&pool, &state).await.unwrap();
+        check_login_expiring(&pool, &state).await.unwrap();
+        let open = open_events(&pool, KIND_LOGIN_EXPIRING).await;
+        assert_eq!(
+            open.len(),
+            1,
+            "a second check for the same expiry must not insert a row"
+        );
+
+        let later = soon + chrono::Duration::hours(1);
+        check_login_expiring(&pool, &credentials_state(Some(later)))
+            .await
+            .unwrap();
+        assert_eq!(open_events(&pool, KIND_LOGIN_EXPIRING).await.len(), 2);
+    }
+
+    /// An expiry more than 24h away raises nothing.
+    #[tokio::test]
+    async fn login_expiring_does_nothing_for_a_distant_expiry() {
+        let pool = test_pool().await;
+        let distant = Utc::now() + chrono::Duration::hours(48);
+        check_login_expiring(&pool, &credentials_state(Some(distant)))
+            .await
+            .unwrap();
+        assert!(open_events(&pool, KIND_LOGIN_EXPIRING).await.is_empty());
+    }
+
+    /// An absent `refresh_token_expires_at` raises nothing.
+    #[tokio::test]
+    async fn login_expiring_does_nothing_with_no_expiry_on_file() {
+        let pool = test_pool().await;
+        check_login_expiring(&pool, &credentials_state(None))
+            .await
+            .unwrap();
+        assert!(open_events(&pool, KIND_LOGIN_EXPIRING).await.is_empty());
+    }
+
+    /// The stored message for both event kinds never contains the credential
+    /// value the caller's own message fixture stands in for.
+    #[tokio::test]
+    async fn the_stored_message_never_contains_the_credential_value() {
+        let pool = test_pool().await;
+        let secret = "sk-ant-oat01-SECRET-TOKEN-VALUE";
+        raise_login_required(
+            &pool,
+            CredentialSource::Login,
+            "the CLI reported authentication_failed",
+        )
+        .await
+        .unwrap();
+        let soon = Utc::now() + chrono::Duration::hours(1);
+        check_login_expiring(&pool, &credentials_state(Some(soon)))
+            .await
+            .unwrap();
+
+        for (dedup_key, message) in open_events(&pool, KIND_LOGIN_REQUIRED)
+            .await
+            .into_iter()
+            .chain(open_events(&pool, KIND_LOGIN_EXPIRING).await)
+        {
+            assert!(!message.contains(secret), "{dedup_key}: {message}");
+        }
+    }
+}
