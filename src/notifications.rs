@@ -326,4 +326,77 @@ mod tests {
             assert!(!message.contains(secret), "{dedup_key}: {message}");
         }
     }
+
+    /// The 0042 migration's backfill covers a `web_accounts` row that already
+    /// existed before it ran, not just a row inserted afterward. Applies every
+    /// migration up to (not including) 0042 by hand, inserts a `web_accounts`
+    /// row, then applies 0042 and asserts the backfilled preferences row.
+    /// SQLite only, same convention as
+    /// `peer::tests::the_backfill_covers_every_existing_outcome_in_time_order`:
+    /// the Postgres migration set is a squashed baseline with no equivalent
+    /// pre-0023 state to replay from.
+    #[tokio::test]
+    async fn the_0042_migration_backfills_a_preexisting_web_account() {
+        if std::env::var("CLAUDE_RUN_TEST_DATABASE_URL").is_ok() {
+            eprintln!("SKIP: the backfill is replayed on the SQLite chain only");
+            return;
+        }
+        sqlx::any::install_default_drivers();
+        let pool = sqlx::any::AnyPoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await
+            .unwrap();
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("migrations/sqlite");
+        let mut files: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .filter(|p| p.extension().is_some_and(|x| x == "sql"))
+            .collect();
+        files.sort();
+        let (before, after): (Vec<_>, Vec<_>) = files.into_iter().partition(|p| {
+            !p.file_name()
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .starts_with("0042_")
+        });
+        for f in &before {
+            sqlx::query(sqlx::AssertSqlSafe(std::fs::read_to_string(f).unwrap()))
+                .execute(&pool)
+                .await
+                .unwrap_or_else(|e| panic!("{}: {e}", f.display()));
+        }
+        sqlx::query(sqlx::AssertSqlSafe(
+            "INSERT INTO web_accounts (id, username, username_key, password_hash, session_key, \
+             created_at, updated_at) VALUES (1, 'admin', 'admin', 'hash', 'session', \
+             '2026-09-01T00:00:00Z', '2026-09-01T00:00:00Z')"
+                .to_string(),
+        ))
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        assert_eq!(after.len(), 1, "exactly one 0042 migration");
+        sqlx::query(sqlx::AssertSqlSafe(
+            std::fs::read_to_string(&after[0]).unwrap(),
+        ))
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let (desktop_enabled, email_enabled, email_address): (i64, i64, Option<String>) =
+            sqlx::query_as(sqlx::AssertSqlSafe(
+                "SELECT desktop_enabled, email_enabled, email_address \
+                 FROM web_account_notification_prefs WHERE account_id = 1"
+                    .to_string(),
+            ))
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(
+            (desktop_enabled, email_enabled, email_address),
+            (1, 0, None)
+        );
+    }
 }
