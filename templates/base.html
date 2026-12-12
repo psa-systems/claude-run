@@ -79,6 +79,7 @@ main#main{padding:24px 32px 48px;max-width:1240px;width:100%;outline:none}
   {% block head %}{% endblock %}
   <script src="/static/htmx.min.js"></script>
   <script src="/static/idiomorph-ext.min.js"></script>
+  {% if sh.signed_in && sh.account_id != 0 %}<script src="/static/notifications.js" defer></script>{% endif %}
 </head>
 <body hx-ext="morph">
 <a class="skip" href="#main">Skip to content</a>

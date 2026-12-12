@@ -94,6 +94,10 @@ Each line names one rule and links its full text. A new convention adds one inde
 - A periodic sweep corrects any `Working` issue with no live run ([details](docs/conventions/state.md#stuck-working-sweep))
 - Peers ask each other before a pickup or an event: work query, pickup claim, notices, cancel stays local ([details](docs/conventions/state.md#peer-work-exchange))
 
+### Notifications
+
+- Credential-loss events are rows in `notification_events`, deduplicated per kind and key; a signed-in tab polls them and shows each once ([details](docs/conventions/notifications.md))
+
 ### CI failures and webhooks
 
 - The CI-failure store: `ci_failures`, its tests and runs, and `agent_pull_requests` ([details](docs/conventions/ci-failures.md#ci-failure-store))
