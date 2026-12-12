@@ -56,6 +56,7 @@ pub const TABLES: &[&str] = &[
     "runs",
     "job_outcomes",
     "attempt_steps",
+    "attempt_failures",
     "run_events",
     "run_inflight_jobs",
     "ci_failures",
@@ -84,6 +85,7 @@ const IDENTITY_COLUMNS: &[(&str, &str)] = &[
     ("runs", "id"),
     ("job_outcomes", "id"),
     ("attempt_steps", "id"),
+    ("attempt_failures", "id"),
     ("secrets", "id"),
     ("api_keys", "id"),
     ("web_admin_recovery_codes", "id"),
@@ -720,6 +722,10 @@ mod tests {
             .bind(run_id).bind("youtrack").bind("PROJ-1").bind(1i64).bind(1i64).bind("initial")
             .bind("clone").bind("clone").bind("2026-09-01T00:00:00Z").bind("2026-09-01T00:00:10Z")
             .bind(1i64).bind(None::<String>)
+            .execute(pool).await.unwrap();
+        sqlx::query(sqlx::AssertSqlSafe(q("INSERT INTO attempt_failures (action_name, job_key, attempt, path, cause, tip_sha, recorded_at) VALUES (?, ?, ?, ?, ?, ?, ?)")))
+            .bind("youtrack").bind("PROJ-1").bind(1i64).bind("pr_create").bind("refused")
+            .bind("abc123").bind("2026-09-01T00:00:00Z")
             .execute(pool).await.unwrap();
         sqlx::query(sqlx::AssertSqlSafe(q("INSERT INTO run_events (run_id, action_name, ts, level, context, message) VALUES (?, ?, ?, ?, ?, ?)")))
             .bind(run_id).bind("youtrack").bind("2026-09-01T00:00:00Z").bind("info").bind(None::<String>).bind("started")

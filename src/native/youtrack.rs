@@ -2593,6 +2593,22 @@ async fn process_job(
     // needs-review marker, takes the ordinary closed outcome table.
     let split_finalize =
         split_only.filter(|_| claude_result.ok && !workdir_path.join(NEEDS_REVIEW_MARKER).exists());
+    // SPEC-3.12.11: a failed read is logged and this attempt's failure is then
+    // treated as not a repeat, which is the ordinary re-queue behaviour.
+    let previous_failure = match crate::attempt_failures::previous(
+        pool,
+        &action.name,
+        key,
+        attempts + 1,
+    )
+    .await
+    {
+        Ok(p) => p,
+        Err(e) => {
+            tracing::error!(key = %key, error = %e, "reading the previous attempt's failure record failed; this failure is treated as not a repeat");
+            None
+        }
+    };
     let finalize_res = crate::blocking::in_place(|| {
         if let Some(minutes) = split_finalize {
             return finalize_split(
@@ -2639,9 +2655,34 @@ async fn process_job(
             &gate_event_sink,
             precomputed_gate,
             &step_sink,
+            previous_failure.as_ref(),
         )
     });
     crate::progress_list::clear_context(key);
+    // SPEC-3.12.11: keep this attempt's push or PR-create failure for the next one.
+    if let Ok(
+        Finalized::Failed {
+            cause,
+            pr_step: Some(step),
+            ..
+        }
+        | Finalized::RepeatedFailure {
+            cause,
+            pr_step: step,
+            ..
+        },
+    ) = &finalize_res
+    {
+        let failure = crate::attempt_failures::AttemptFailure {
+            attempt: attempts + 1,
+            path: (*step).to_string(),
+            cause: cause.clone(),
+            tip_sha: crate::blocking::in_place(|| git_head_sha(&workdir_path)),
+        };
+        if let Err(e) = crate::attempt_failures::record(pool, &action.name, key, &failure).await {
+            tracing::error!(key = %key, error = %e, "recording this attempt's failure failed; the next attempt cannot match it as a repeat");
+        }
+    }
     // ---- record a newly opened PR against its issue ----
     // Only for a fresh PR (`resume` is `None`): a resumed job's PR is already
     // recorded, and re-inserting it would collide with the store's
@@ -5733,6 +5774,14 @@ enum Finalized {
         pr_number: Option<u64>,
         head_branch: Option<String>,
     },
+    /// SPEC-3.12.11: a push or PR-create failure that repeats the previous
+    /// attempt's path, cause text and tip commit. The issue is parked at Needs
+    /// Review instead of re-queued, since another run cannot change the outcome.
+    RepeatedFailure {
+        cause: String,
+        pr_step: &'static str,
+        previous_attempt: u32,
+    },
     /// Claude hit the wall-clock limit (exit 124). The work may be
     /// complete, partial, or absent, so the issue is NOT marked Failed: a
     /// timeout-specific comment is posted and the AI Agent field is advanced to
@@ -5864,6 +5913,7 @@ fn finalized_line(f: &Finalized, attempt: u32) -> String {
         Finalized::Failed {
             requeued: false, ..
         } => "Failed".to_string(),
+        Finalized::RepeatedFailure { .. } => "Needs Review".to_string(),
         Finalized::TimedOut { .. } => "Needs Review".to_string(),
         Finalized::ReviewFailed { requeued: true, .. } => retry(),
         Finalized::ReviewFailed {
@@ -5899,6 +5949,7 @@ impl Finalized {
             Finalized::Failed {
                 requeued: false, ..
             } => "Failed",
+            Finalized::RepeatedFailure { .. } => "Needs Review (repeat)",
             Finalized::TimedOut { .. } => "Timed Out",
             Finalized::ReviewFailed { requeued: true, .. } => "Queued (review)",
             Finalized::ReviewFailed {
@@ -5924,6 +5975,7 @@ fn attempt_outcome_of(finalize_res: &Result<Finalized>) -> crate::attempt_steps:
         Ok(Finalized::Failed {
             requeued: false, ..
         }) => Outcome::Failed,
+        Ok(Finalized::RepeatedFailure { .. }) => Outcome::NeedsReview,
         Ok(Finalized::TimedOut { .. }) => Outcome::NeedsReview,
         Ok(Finalized::ReviewFailed { requeued: true, .. }) => Outcome::Queued,
         Ok(Finalized::ReviewFailed {
@@ -6333,6 +6385,7 @@ fn finalize(
         &|_| {},
         None,
         &|_| {},
+        None,
     )
 }
 
@@ -6407,6 +6460,9 @@ fn finalize_with_steps(
     // SPEC-3.14.4: receives each `push`, `pr_create` and
     // `gate` span the moment it ends, so it is stored before the next comment.
     steps: crate::attempt_steps::StepSink<'_>,
+    // SPEC-3.12.11: the previous attempt's recorded finalize failure, if any. A
+    // push or PR-create failure that repeats it parks the issue instead of re-queuing.
+    previous_failure: Option<&crate::attempt_failures::AttemptFailure>,
 ) -> Result<Finalized> {
     let public_url = crate::run_footer::resolved_public_url();
     // Appended to whichever outcome body this call produces, right
@@ -7002,6 +7058,60 @@ fn finalize_with_steps(
                     ok: false,
                     detail: None,
                 }]);
+                // SPEC-3.12.11: an exact repeat of the previous attempt's failure
+                // (same path, cause text and tip commit) parks the issue at Needs
+                // Review, since another agent run cannot change the outcome.
+                let cause = e.to_string();
+                let tip_sha = git_head_sha(workdir);
+                if tip_sha.is_none() {
+                    warn!(key = %job.key, "the branch tip could not be read; this failure cannot be matched as a repeat");
+                }
+                if let Some(prev) =
+                    previous_failure.filter(|p| p.repeats(pr_step, &cause, tip_sha.as_deref()))
+                {
+                    let current = backend.get_field(&job.key, &src.custom_field);
+                    let park = match &current {
+                        Ok(v) => v.trim() == src.states.working,
+                        Err(ge) => {
+                            error!(key = %job.key, error = %ge, "repeated push/PR-create failure: AI Agent re-read failed, parking at Needs Review anyway");
+                            true
+                        }
+                    };
+                    let body = repeated_failure_comment(
+                        claude_result,
+                        &cause,
+                        pr_step,
+                        prev.attempt,
+                        tip_sha.as_deref().unwrap_or("unknown"),
+                    );
+                    let body = note_checkpoint_rejection(body);
+                    let body = lifecycle_footer(
+                        &body,
+                        public_url.as_deref(),
+                        run,
+                        &job.key,
+                        "Needs Review",
+                    );
+                    if park {
+                        comment_then_field(
+                            backend,
+                            src,
+                            &job.key,
+                            &body,
+                            &src.states.needs_review,
+                        )?;
+                    } else {
+                        if let Err(ce) = backend.comment(&job.key, &body) {
+                            warn!(key = %job.key, error = %ce, "issue comment failed (AI Agent already advanced, nothing else to write)");
+                        }
+                        info!(key = %job.key, "repeated push/PR-create failure: AI Agent already advanced off Working, left untouched");
+                    }
+                    return Ok(Finalized::RepeatedFailure {
+                        cause,
+                        pr_step,
+                        previous_attempt: prev.attempt,
+                    });
+                }
                 // A push or PR-create failure after the work is
                 // already safe (or recorded against an open PR) is not a
                 // hard failure of the work itself, so re-queue below the
@@ -8484,6 +8594,38 @@ fn push_failure_requeue_comment(
     body
 }
 
+/// SPEC-3.12.11: the issue comment for a push or PR-create failure that repeats
+/// the previous attempt's, naming the cause, both attempts, the tip commit, and
+/// the one action a person must take (SPEC-3.12.7).
+fn repeated_failure_comment(
+    r: &ClaudeResult,
+    cause: &str,
+    pr_step: &str,
+    previous_attempt: u32,
+    tip_sha: &str,
+) -> String {
+    let step_line = match pr_step {
+        "pr_create" => "but opening the PR FAILED",
+        _ => "but pushing the branch FAILED",
+    };
+    let mut body = [
+        format!("Claude AI agent run completed {step_line}, the same way as attempt {previous_attempt} on the same tip commit `{tip_sha}`:"),
+        String::new(),
+        provider::fenced_block("", cause),
+        String::new(),
+        "Running the agent again cannot change this, so the issue is parked at Needs Review instead of being re-queued. \
+         Fix the cause above (or push a corrected commit to the branch), then set AI Agent back to Queued."
+            .to_string(),
+        String::new(),
+        r.summary.clone(),
+        String::new(),
+        format!("Cost: ${} USD", r.cost),
+    ]
+    .join("\n");
+    body.push_str(&raw_event_details(&r.raw));
+    body
+}
+
 /// Outcome of attempting to salvage a timed-out run's local work as a draft PR,
 /// so a human or a re-queue has something to pick back up from
 /// rather than losing work a timeout killed mid-flight. Every failure point
@@ -9846,6 +9988,14 @@ mod tests {
                     head_branch: None,
                 },
                 "Retry 2",
+            ),
+            (
+                Finalized::RepeatedFailure {
+                    cause: "c".into(),
+                    pr_step: "push",
+                    previous_attempt: 1,
+                },
+                "Needs Review",
             ),
             (
                 Finalized::TimedOut {
@@ -14110,6 +14260,7 @@ mod tests {
             &|_: &str| {},
             None,
             &|_| {},
+            None,
         )
         .unwrap();
         assert_eq!(
@@ -14172,6 +14323,7 @@ mod tests {
             &|_: &str| {},
             None,
             &|_| {},
+            None,
         )
         .unwrap();
         assert_eq!(
@@ -14225,6 +14377,7 @@ mod tests {
             &|_: &str| {},
             None,
             &|_| {},
+            None,
         )
         .unwrap();
         assert_eq!(
@@ -14978,6 +15131,7 @@ mod tests {
             &|_: &str| {},
             None,
             &sink,
+            None,
         )
         .unwrap();
         assert!(matches!(res, Finalized::CodeReview { .. }), "{res:?}");
@@ -16749,6 +16903,187 @@ mod tests {
             "comment names the recorded PR: {comment}"
         );
         assert!(comment.contains("no upstream"), "{comment}");
+    }
+
+    /// A runner whose push fails and whose AI Agent field reads `Working`.
+    fn failing_push_runner() -> Arc<StubRunner> {
+        Arc::new(
+            StubRunner::new()
+                .ok(
+                    "git",
+                    &["rev-parse", "--abbrev-ref", "origin/HEAD"],
+                    "origin/main",
+                )
+                .ok(
+                    "git",
+                    &["for-each-ref", "--format=%(refname:short)", "refs/heads/"],
+                    "main\nfeat/x",
+                )
+                .ok("git", &["rev-list", "origin/main..feat/x"], "abc\n")
+                .ok(
+                    "git",
+                    &["remote", "get-url", "origin"],
+                    "https://dev.a8n.run/contoso/claude-run.git",
+                )
+                .ok("git", &["rev-parse", "feat/x"], "abc\n")
+                .ok("git", &["ls-remote", "--heads", "origin", "feat/x"], "")
+                .ok("git", &["log", "-1", "--format=%s", "feat/x"], "feat: x\n")
+                .ok("git", &["log", "-1", "--format=%b", "feat/x"], "#PROJ-1\n")
+                .fail(
+                    "git",
+                    &[
+                        "push",
+                        "--no-verify",
+                        "--set-upstream",
+                        "origin",
+                        "feat/x:feat/x",
+                    ],
+                    128,
+                    "no upstream",
+                )
+                .ok(
+                    "yt",
+                    &["issue", "get-field", "MX-16", "AI Agent"],
+                    "Working",
+                )
+                .ok(
+                    "yt",
+                    &["issue", "set-field", "MX-16", "AI Agent", "Queued"],
+                    "",
+                )
+                .ok(
+                    "yt",
+                    &["issue", "set-field", "MX-16", "AI Agent", "Needs Review"],
+                    "",
+                ),
+        )
+    }
+
+    /// Runs `finalize_with_steps` against [`failing_push_runner`] on a resumed
+    /// issue below the attempt cap, with `previous` as the prior attempt's failure.
+    fn finalize_failing_push(
+        dir: &Path,
+        previous: Option<&crate::attempt_failures::AttemptFailure>,
+    ) -> (Result<Finalized>, Arc<StubRunner>) {
+        let runner = failing_push_runner();
+        let backend = CliBackend::new(runner.clone()).with_git_retry_waits([Duration::ZERO; 3]);
+        let res = finalize_with_steps(
+            &backend,
+            &backend,
+            &src(),
+            &job(),
+            dir,
+            &ok_result(),
+            PrStrategy::Branch,
+            None,
+            Duration::from_secs(1800),
+            true,
+            Some("https://dev.a8n.run/contoso/claude-run/pulls/7"),
+            test_comment_run(),
+            None,
+            None,
+            None,
+            2,
+            3,
+            &dir.join("gate-output.log"),
+            &|_: &str| {},
+            None,
+            &|_| {},
+            previous,
+        );
+        (res, runner)
+    }
+
+    /// SPEC-3.12.11: a push failure with the same path, cause and tip commit as
+    /// the previous attempt parks at Needs Review instead of re-queuing.
+    #[test]
+    fn finalize_repeated_push_failure_parks_at_needs_review() {
+        let dir = tempfile::tempdir().unwrap();
+        repo_with_commit(dir.path());
+        let (first, _) = finalize_failing_push(dir.path(), None);
+        let Ok(Finalized::Failed { cause, .. }) = first else {
+            panic!("the first failure must re-queue: {first:?}");
+        };
+        let previous = crate::attempt_failures::AttemptFailure {
+            attempt: 1,
+            path: "push".to_string(),
+            cause,
+            tip_sha: git_head_sha(dir.path()),
+        };
+        let (res, runner) = finalize_failing_push(dir.path(), Some(&previous));
+        assert!(
+            matches!(
+                &res,
+                Ok(Finalized::RepeatedFailure {
+                    pr_step: "push",
+                    previous_attempt: 1,
+                    ..
+                })
+            ),
+            "{res:?}"
+        );
+        let calls = runner.calls.lock().unwrap();
+        assert!(
+            calls
+                .iter()
+                .any(|c| c == "yt issue set-field MX-16 AI Agent Needs Review"),
+            "{calls:?}"
+        );
+        assert!(
+            !calls.iter().any(|c| c.contains("AI Agent Queued")),
+            "{calls:?}"
+        );
+        let comment = calls
+            .iter()
+            .find(|c| c.starts_with("yt issue comment MX-16"))
+            .expect("repeat comment posted");
+        assert!(comment.contains("attempt 1"), "{comment}");
+        assert!(comment.contains("no upstream"), "{comment}");
+        assert!(comment.contains("Needs Review"), "{comment}");
+    }
+
+    /// SPEC-3.12.11: a different tip commit, cause or path is not a repeat, so the
+    /// failure re-queues as before.
+    #[test]
+    fn finalize_push_failure_that_differs_from_the_previous_requeues() {
+        let dir = tempfile::tempdir().unwrap();
+        repo_with_commit(dir.path());
+        let (first, _) = finalize_failing_push(dir.path(), None);
+        let Ok(Finalized::Failed { cause, .. }) = first else {
+            panic!("the first failure must re-queue: {first:?}");
+        };
+        let same = crate::attempt_failures::AttemptFailure {
+            attempt: 1,
+            path: "push".to_string(),
+            cause,
+            tip_sha: git_head_sha(dir.path()),
+        };
+        let other_tip = crate::attempt_failures::AttemptFailure {
+            tip_sha: Some("0000000000000000000000000000000000000000".to_string()),
+            ..same.clone()
+        };
+        let other_cause = crate::attempt_failures::AttemptFailure {
+            cause: "another refusal".to_string(),
+            ..same.clone()
+        };
+        let other_path = crate::attempt_failures::AttemptFailure {
+            path: "pr_create".to_string(),
+            ..same
+        };
+        for previous in [other_tip, other_cause, other_path] {
+            let (res, runner) = finalize_failing_push(dir.path(), Some(&previous));
+            assert!(
+                matches!(&res, Ok(Finalized::Failed { requeued: true, .. })),
+                "{previous:?}: {res:?}"
+            );
+            let calls = runner.calls.lock().unwrap();
+            assert!(
+                calls
+                    .iter()
+                    .any(|c| c == "yt issue set-field MX-16 AI Agent Queued"),
+                "{calls:?}"
+            );
+        }
     }
 
     /// the same push failure at the attempt cap
@@ -19241,6 +19576,7 @@ mod tests {
             &|_: &str| {},
             None,
             &sink,
+            None,
         )
         .unwrap();
         assert!(
@@ -24931,6 +25267,8 @@ mod tests {
             } => "Failed",
             // row: "push or PR create failed, other cause", below the cap
             Finalized::Failed { requeued: true, .. } => "Queued",
+            // row: "push or PR create failed, and the previous attempt failed the same way"
+            Finalized::RepeatedFailure { .. } => "Needs Review",
             // row: "timeout or cancel with commits" (salvage)
             Finalized::TimedOut { .. } => "Needs Review",
             // row: "review fail marker", below the cap
@@ -25063,6 +25401,15 @@ mod tests {
                     head_branch: None,
                 },
                 "Failed",
+            ),
+            (
+                "push or PR create failed, and the previous attempt failed the same way",
+                Finalized::RepeatedFailure {
+                    cause: "refused".into(),
+                    pr_step: "pr_create",
+                    previous_attempt: 2,
+                },
+                "Needs Review",
             ),
             (
                 "timeout or cancel with commits",
