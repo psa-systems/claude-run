@@ -1801,8 +1801,9 @@ PR comment "/claude ..." -> webhook -> authorize -> claude session -> push withi
 - **SPEC-4.3.65**: At viewport widths of `761px` and wider, the side navigation stays in view while the page scrolls.
   The brand mark and app name at the top of the side navigation stay pinned there while the navigation's own list
   scrolls under them, and below `761px` they sit in the top bar beside the menu button. The Admin link, a "What is
-  new" link (`SPEC-4.3.73`), the API link and the version and build line form a footer that stays pinned at the
-  bottom of the side navigation, so only the groups between the brand and the footer scroll.
+  new" link shown while the account has not dismissed the latest entry (`SPEC-4.3.73`), the API link and the version
+  and build line form a footer that stays pinned at the bottom of the side navigation, so only the groups between the
+  brand and the footer scroll.
   Below `761px` it is hidden behind a menu button in the top bar that opens it as a dialog, from which every entry is one
   activation away; the dialog closes on Escape and on choosing an entry, and returns focus to the menu button.
 
@@ -1860,9 +1861,16 @@ PR comment "/claude ..." -> webhook -> authorize -> claude session -> push withi
   element sits fully in view a little above the middle of the space below the top bar, unless it is part of the
   pinned side navigation or top bar); a slide also shows a short looping illustration of that element in use,
   which stays still when the browser asks for reduced motion. The dialog has `role="dialog"` and
-  `aria-modal="true"`, keeps keyboard focus inside itself, closes on Escape and returns focus to where it was. Skip or
-  Done records the entry as seen for that account, so it is not shown again; the account menu has a "What is new" item
-  that reopens the latest entry at any time. The dialog never blocks a page other than the Overview, and a
+  `aria-modal="true"`, keeps keyboard focus inside itself, closes on Escape and returns focus to where it was. The
+  dialog has a "Do not show this again" checkbox, ticked by default. Closing it by Skip, Done or Escape with the box
+  ticked records the entry as dismissed for that account, so the dialog does not open on its own again; closing it with
+  the box unticked records the entry as not dismissed (clearing any earlier dismissal), so the dialog opens again on the
+  account's next Overview visit, including the first one after its next sign-in. The side navigation footer shows its
+  "What is new" link only while the account has not dismissed the latest entry: dismissing removes the link without a
+  page reload, and a release that declares a new entry brings it back. Whenever a release declares an entry, the
+  account menu has a "What is new" item and `/settings` has a "Show the What is new tour again" link, and either
+  reopens the latest entry at any time, dismissed or not. No slide's text names the footer link as a place to reopen
+  the tour. The dialog never blocks a page other than the Overview, and a
   release with no entry shows nothing.
 
 #### Appearance: palettes and color modes
