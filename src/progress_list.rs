@@ -36,6 +36,8 @@ pub struct StepRow {
     pub started_at: DateTime<Utc>,
     pub ended_at: DateTime<Utc>,
     pub ok: bool,
+    /// The stored `detail`; a `review` row keeps its SPEC-3.14.10 verdict here.
+    pub detail: Option<String>,
 }
 
 /// A listed step that has happened: its label, the check type(s) it folds
@@ -120,6 +122,26 @@ fn listed_label(
     }
 }
 
+/// SPEC-3.15.6 and SPEC-3.14.10: the label of a `review` row from its stored
+/// verdict. A row with no `detail` predates the verdict and keeps the `ok` rule;
+/// any other value is a defect, logged and shown as such, never a known label.
+fn review_label(row: &StepRow) -> String {
+    use crate::attempt_steps::ReviewVerdict;
+    match row.detail.as_deref() {
+        None if row.ok => "Verdict".to_string(),
+        None => "Review (no verdict)".to_string(),
+        Some(d) => match ReviewVerdict::parse(d) {
+            Some(ReviewVerdict::Pass) => "Verdict".to_string(),
+            Some(ReviewVerdict::Fail) => "Review (fail)".to_string(),
+            Some(ReviewVerdict::NoVerdict) => "Review (no verdict)".to_string(),
+            None => {
+                tracing::error!(attempt = row.attempt, detail = %d, "a review step stores an unknown verdict; labelling it invalid");
+                "Review (invalid verdict)".to_string()
+            }
+        },
+    }
+}
+
 #[derive(Default)]
 struct Counts {
     checkpoint: usize,
@@ -169,8 +191,8 @@ fn close_window(
 /// attempt then sequence) into the milestones that have happened. A later
 /// attempt opens with its `Retry N` line, so a resumed run continues the
 /// numbering of the branch's earlier attempts. Adjacent `check`/`gate` rows are
-/// one `Checks N` step, `(failed)` when any of them failed; a review that did
-/// not pass is `Review (no verdict)`.
+/// one `Checks N` step, `(failed)` when any of them failed; a review is labelled
+/// from its stored verdict (SPEC-3.15.6, SPEC-3.14.10).
 /// Start, end, pass/fail, and the distinct check types seen so far in a run of
 /// adjacent `check`/`gate` rows not yet folded into a `Milestone`.
 type OpenChecks = (DateTime<Utc>, DateTime<Utc>, bool, Vec<String>);
@@ -267,8 +289,8 @@ pub fn milestones(rows: &[StepRow]) -> Vec<Milestone> {
             }
             continue;
         };
-        if row.kind == "review" && !row.ok {
-            label = "Review (no verdict)".to_string();
+        if row.kind == "review" {
+            label = review_label(row);
         }
         let other_before = close_window(&mut prev_end, &mut pending, row.started_at, row.ended_at);
         in_attempt += 1;
@@ -373,13 +395,13 @@ async fn load_rows_where(pool: &DbPool, action: Option<&str>, key: &str) -> Resu
     // SPEC-3.14.1 through SPEC-3.14.9: step-end writes (a checkpoint, the clone) interleave with the
     // attempt-end rows, so chronological order is `started_at`, not `seq`.
     let sql = if action.is_some() {
-        "SELECT attempt, kind, label, stage, started_at, ended_at, ok FROM attempt_steps \
+        "SELECT attempt, kind, label, stage, started_at, ended_at, ok, detail FROM attempt_steps \
          WHERE action_name = ? AND job_key = ? ORDER BY attempt, started_at, seq"
     } else {
-        "SELECT attempt, kind, label, stage, started_at, ended_at, ok FROM attempt_steps \
+        "SELECT attempt, kind, label, stage, started_at, ended_at, ok, detail FROM attempt_steps \
          WHERE job_key = ? ORDER BY attempt, started_at, seq"
     };
-    let mut query = sqlx::query_as::<_, (i64, String, String, String, String, String, i64)>(
+    let mut query = sqlx::query_as::<_, (i64, String, String, String, String, String, i64, Option<String>)>(
         sqlx::AssertSqlSafe(crate::db::q(pool, sql).into_owned()),
     );
     if let Some(action) = action {
@@ -387,7 +409,7 @@ async fn load_rows_where(pool: &DbPool, action: Option<&str>, key: &str) -> Resu
     }
     let raw = query.bind(key).fetch_all(pool).await?;
     raw.into_iter()
-        .map(|(attempt, kind, label, stage, started, ended, ok)| {
+        .map(|(attempt, kind, label, stage, started, ended, ok, detail)| {
             let parse = |what: &str, v: &str| {
                 DateTime::parse_from_rfc3339(v)
                     .map(|t| t.with_timezone(&Utc))
@@ -405,6 +427,7 @@ async fn load_rows_where(pool: &DbPool, action: Option<&str>, key: &str) -> Resu
                 started_at: parse("started_at", &started)?,
                 ended_at: parse("ended_at", &ended)?,
                 ok: ok != 0,
+                detail,
             })
         })
         .collect()
@@ -557,6 +580,15 @@ mod tests {
             started_at: at(start),
             ended_at: at(end),
             ok,
+            detail: None,
+        }
+    }
+
+    /// A `review` row carrying a stored SPEC-3.14.10 verdict.
+    fn review_row(verdict: &str, start: i64, end: i64) -> StepRow {
+        StepRow {
+            detail: Some(verdict.to_string()),
+            ..row(1, "review", start, end, verdict == "pass")
         }
     }
 
@@ -828,6 +860,24 @@ mod tests {
         );
     }
 
+    #[test]
+    fn a_stored_verdict_picks_the_review_label() {
+        for (verdict, label) in [
+            ("pass", "Verdict"),
+            ("fail", "Review (fail)"),
+            ("no_verdict", "Review (no verdict)"),
+            ("surprise", "Review (invalid verdict)"),
+        ] {
+            let rows = [row(1, "check", 0, 10, true), review_row(verdict, 10, 30)];
+            let list = render_rows(&rows, "Needs Review", false);
+            assert!(
+                list.contains(&format!("| 2 | {label} |  | 0:20 |  | 0:30 |")),
+                "{verdict}: {list}"
+            );
+        }
+    }
+
+    // Rows stored before the verdict existed have no `detail` and keep the `ok` rule.
     #[test]
     fn a_review_without_a_pass_is_listed_as_no_verdict() {
         let rows = [
