@@ -2412,7 +2412,12 @@ async fn process_job(
         // SPEC-3.14.1 through SPEC-3.14.9: the `review` runner-owned step, recorded below once this
         // attempt is known to count.
         let review_end = chrono::Utc::now();
-        let review_ok = matches!(outcome, ReviewOutcome::Pass(_));
+        let verdict = match &outcome {
+            ReviewOutcome::Pass(_) => crate::attempt_steps::ReviewVerdict::Pass,
+            ReviewOutcome::Fail(_) => crate::attempt_steps::ReviewVerdict::Fail,
+            ReviewOutcome::NoVerdict(_) => crate::attempt_steps::ReviewVerdict::NoVerdict,
+        };
+        let review_ok = verdict == crate::attempt_steps::ReviewVerdict::Pass;
         // The `review` row, written the moment the review ends.
         recorder
             .lock()
@@ -2424,7 +2429,7 @@ async fn process_job(
                 review_step_start,
                 review_end,
                 review_ok,
-                None,
+                Some(verdict.as_str()),
             )
             .await;
         for review_result in &review_results {
@@ -2508,6 +2513,7 @@ async fn process_job(
                 started_at: start,
                 ended_at: end,
                 ok,
+                detail: None,
             });
         };
         // The clone, checkpoint and review rows are already stored
@@ -2556,6 +2562,7 @@ async fn process_job(
                 started_at: s.start,
                 ended_at: s.end,
                 ok: s.ok,
+                detail: s.detail.map(str::to_string),
             });
         }
         rows.sort_by_key(|r| (r.attempt, r.started_at));
