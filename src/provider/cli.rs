@@ -1221,12 +1221,9 @@ impl CliBackend {
         }
     }
 
-    /// SPEC-8.7.6: `body` with the runner-owned key block when this job writes one.
-    fn with_key_block(&self, body: String) -> String {
-        match self.system_refs().key_to_append() {
-            Some(key) => crate::provider::ensure_key_block(&body, key),
-            None => body,
-        }
+    /// SPEC-3.3.30 and SPEC-8.7.6: `body` with the runner-owned checklist and key blocks this job writes.
+    fn with_key_block(&self, body: String, workdir: &Path) -> String {
+        crate::provider::with_runner_blocks(&self.system_refs(), body, workdir)
     }
 
     /// The bare `#<KEY>-N` issue reference out of `rev`'s tip
@@ -1726,7 +1723,10 @@ impl CliBackend {
                 let out = self
                     .runner
                     .run_in_env(Some(workdir), "git", &body_args, &[])?;
-                self.with_key_block(unwrap_prose(Self::checked("git", out, &body_args)?.trim()))
+                self.with_key_block(
+                    unwrap_prose(Self::checked("git", out, &body_args)?.trim()),
+                    workdir,
+                )
             }
         };
 
@@ -2661,7 +2661,7 @@ impl Forge for CliBackend {
         crate::provider::validate_pr_subject(&title, &branch)?;
         let raw_body = self.tip_body(workdir, &branch)?;
         crate::provider::validate_pr_body(&raw_body, &branch)?;
-        let body = self.with_key_block(unwrap_prose(&raw_body));
+        let body = self.with_key_block(unwrap_prose(&raw_body), workdir);
 
         let id = format!("{repo}#{pr_number}");
         let title_args = ["--host", host, "pr", "edit", &id, "title", title.as_str()];
@@ -2759,6 +2759,16 @@ impl Forge for CliBackend {
             .system_refs
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = refs;
+    }
+
+    fn set_ac_criteria(&self, criteria: Option<Vec<String>>) {
+        let mut refs = self
+            .system_refs
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let crate::provider::SystemRefs::Managed { ac_criteria, .. } = &mut *refs {
+            *ac_criteria = criteria;
+        }
     }
 
     /// `fj --host <host> whoami`. `fj` wraps each name in Unicode
