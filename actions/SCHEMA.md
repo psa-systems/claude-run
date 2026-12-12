@@ -1,15 +1,50 @@
 # Action YAML Schema
 
-`scripts/claude-run.nu` is a generic runner. Behavior is defined by an action YAML file passed as the only argument:
+`claude-run run <ACTION>` runs one action. `<ACTION>` is an action name, resolved against the actions directory
+(`$CLAUDE_RUN_ACTIONS_DIR`), or a path to an action YAML file. Behavior is defined by that file:
 
-```nu
-claude-run.nu /path/to/action.yml
+```sh
+claude-run run /path/to/action.yml
 # or, if the action lives in $CLAUDE_RUN_ACTIONS_DIR:
-claude-run.nu youtrack
+claude-run run youtrack
 ```
 
 Each job produced by `input.command` becomes one Claude invocation. The runner provides locking, daily caps, per-job
 attempt caps, timeouts, and a cost-based usage check. The action YAML supplies everything specific to the job.
+
+## Contents
+
+- [File shape](#file-shape)
+- [Script fields: `run` / `shell`](#script-fields-run--shell)
+- [Field reference](#field-reference)
+  - [`name` (string, required)](#name-string-required)
+  - [`kind` (enum, optional, default `scripted`)](#kind-enum-optional-default-scripted)
+  - [`native` (record, required for native kinds)](#native-record-required-for-native-kinds)
+    - [`kind: youtrack`](#kind-youtrack)
+    - [`kind: closed-issue-summary`](#kind-closed-issue-summary)
+  - [`workdir_base` (string, optional)](#workdir_base-string-optional)
+  - [`env` and `secrets` (maps, optional, `kind: scripted` only)](#env-and-secrets-maps-optional-kind-scripted-only)
+  - [`input.command` (nu snippet, required for `kind: scripted`)](#inputcommand-nu-snippet-required-for-kind-scripted)
+  - [`dedup_key` (string, optional)](#dedup_key-string-optional)
+  - [`filter` (nu snippet, optional)](#filter-nu-snippet-optional)
+  - [`pre` (list of nu snippets, optional)](#pre-list-of-nu-snippets-optional)
+  - [`prompt` (nu snippet, required for `kind: scripted`)](#prompt-nu-snippet-required-for-kind-scripted)
+  - [`claude` (record, optional)](#claude-record-optional)
+  - [`post` (list of nu snippets, optional)](#post-list-of-nu-snippets-optional)
+  - [`output.file` (string, optional)](#outputfile-string-optional)
+  - [`limits` (record, optional)](#limits-record-optional)
+  - [`concurrency` (record, optional)](#concurrency-record-optional)
+  - [`schedule` (record, optional)](#schedule-record-optional)
+    - [`kind: interval`](#kind-interval)
+    - [`kind: cron`](#kind-cron)
+    - [`kind: manual`](#kind-manual)
+- [Runner environment variables](#runner-environment-variables)
+- [State + lock layout](#state--lock-layout)
+- [Synthetic webhook action (`webhook-triage`)](#synthetic-webhook-action-webhook-triage)
+- [Synthetic comment-webhook action (`webhook-comment`)](#synthetic-comment-webhook-action-webhook-comment)
+- [Deleting an action](#deleting-an-action)
+- [Exit codes](#exit-codes)
+- [Snippet execution model](#snippet-execution-model)
 
 ## File shape
 
