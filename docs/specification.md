@@ -2912,10 +2912,12 @@ implementation.
 
 - **SPEC-8.8.1**: Every runner-owned write to a PR's branch (the initial push, a resumed-run push, a push onto a diverged or merged
   remote branch, a timeout-salvage push, a checkpoint push, the comment-webhook fix push, and the automerge
-  behind-base branch update) posts one PR comment naming the event, the issue key, the PR's resulting draft/ready
+  behind-base branch update) posts one PR comment naming the event, the PR's resulting draft/ready
   state, the old/new SHA range, and the pushed commits' subjects (capped at 20, with the remaining count named
-  beyond that), the SPEC-3.15.1 through SPEC-3.15.8 step list, ending with the SPEC-3.9.1 run footer. A write with no local clone to read commit subjects from (the
-  automerge branch update) says so explicitly rather than omitting the line.
+  beyond that), and the SPEC-3.15.1 through SPEC-3.15.8 step list. When system references are written (SPEC-3.3.29),
+  the comment also names the issue key and ends with the SPEC-3.9.1 run footer; otherwise it carries neither. A write
+  with no local clone to read commit subjects from (the automerge branch update) says so explicitly rather than
+  omitting the line.
 
 - **SPEC-8.8.2**: Posting is best-effort and never retried (forge writes do not retry, SPEC-8.4.1 through SPEC-8.4.3): a failed post is logged at `error`
   and returned as a line the caller folds into whichever outcome comment it already owns, never a second, separate
