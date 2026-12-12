@@ -278,6 +278,9 @@ pub struct GithubForge {
     /// a degraded open-PR lookup), mirroring `CliBackend::notices`. Drained by
     /// [`Forge::take_notices`] and persisted as run events.
     notices: std::sync::Mutex<Vec<String>>,
+    /// SPEC-3.3.29: how this job writes system references; see
+    /// [`crate::provider::SystemRefs`].
+    system_refs: std::sync::Mutex<crate::provider::SystemRefs>,
 }
 
 impl GithubForge {
@@ -305,6 +308,7 @@ impl GithubForge {
             git_retry_waits: crate::provider::GIT_NETWORK_RETRY_WAITS,
             gh_read_retry_waits: DEFAULT_READ_RETRY_WAITS,
             notices: std::sync::Mutex::new(Vec::new()),
+            system_refs: std::sync::Mutex::new(crate::provider::SystemRefs::default()),
         }
     }
 
@@ -331,6 +335,7 @@ impl GithubForge {
             git_retry_waits: self.git_retry_waits,
             gh_read_retry_waits: self.gh_read_retry_waits,
             notices: std::sync::Mutex::new(Vec::new()),
+            system_refs: std::sync::Mutex::new(crate::provider::SystemRefs::default()),
         }
     }
 
@@ -622,7 +627,7 @@ impl GithubForge {
             None => {
                 let tip_body = self.git(workdir, &["log", "-1", "--pretty=format:%b"])?;
                 crate::provider::validate_pr_body(&tip_body, &branch)?;
-                tip_body
+                self.with_key_block(tip_body)
             }
         };
 
@@ -631,7 +636,12 @@ impl GithubForge {
         // the bare `#<KEY>-N` reference every runner commit body carries.
         // Falls back to the branch name on a commit that
         // somehow carries none (never expected in practice).
-        let issue_key = crate::provider::bare_issue_key(&body).unwrap_or_else(|| branch.clone());
+        let issue_key = match self.system_refs() {
+            crate::provider::SystemRefs::Managed { issue_key, .. } => issue_key,
+            crate::provider::SystemRefs::Unmanaged => {
+                crate::provider::bare_issue_key(&body).unwrap_or_else(|| branch.clone())
+            }
+        };
 
         // The remote tip before the push, `None` for a branch
         // GitHub has never seen; read-only, so a transient failure here just
@@ -871,6 +881,22 @@ impl GithubForge {
         ))
     }
 
+    /// SPEC-3.3.29: a snapshot of this job's system-reference mode.
+    fn system_refs(&self) -> crate::provider::SystemRefs {
+        self.system_refs
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+
+    /// SPEC-8.7.6: `body` with the runner-owned key block when this job writes one.
+    fn with_key_block(&self, body: String) -> String {
+        match self.system_refs().key_to_append() {
+            Some(key) => crate::provider::ensure_key_block(&body, key),
+            None => body,
+        }
+    }
+
     /// SPEC-8.8.1 through SPEC-8.8.2: post the push comment for `create_pr_impl`'s push, folding
     /// a failure into `pr.push_comment_failure` for the caller's own outcome
     /// comment rather than failing the PR create that already succeeded.
@@ -911,6 +937,10 @@ impl GithubForge {
             run_id: None,
             started: None,
             progress: Some(&progress),
+            system_references: !matches!(
+                self.system_refs(),
+                crate::provider::SystemRefs::Managed { write: false, .. }
+            ),
         };
         pr.push_comment_failure =
             crate::push_comment::post(self, host, repo, pr_number, &std::env::temp_dir(), &ctx);
@@ -1070,6 +1100,7 @@ impl Forge for GithubForge {
         crate::provider::validate_pr_subject(&title, &branch)?;
         let body = self.git(workdir, &["log", "-1", "--pretty=format:%b"])?;
         crate::provider::validate_pr_body(&body, &branch)?;
+        let body = self.with_key_block(body);
 
         let envs: Vec<(&str, &str)> = match &self.token {
             Some(t) => vec![("GH_TOKEN", t.as_str())],
@@ -1135,6 +1166,28 @@ impl Forge for GithubForge {
         Ok(Some(crate::provider::FinalPushReport { branch }))
     }
 
+    /// SPEC-3.3.28: the same scan as the Forgejo backend: the branch name, every
+    /// commit ahead of the base, and the PR title/body when given. A failing git
+    /// read propagates, so the caller fails closed.
+    fn scan_tracker_refs(&self, workdir: &Path, pr: Option<(&str, &str)>) -> Result<Vec<String>> {
+        let branch = self.git(workdir, &["rev-parse", "--abbrev-ref", "HEAD"])?;
+        let base = self.detect_base(workdir);
+        let log = self.git(
+            workdir,
+            &["log", "--format=%B", &format!("origin/{base}..HEAD")],
+        )?;
+        let mut hits = Vec::new();
+        let (title, body) = pr.unwrap_or(("", ""));
+        for text in [branch.as_str(), log.as_str(), title, body] {
+            for key in crate::provider::scan_tracker_keys(text) {
+                if !hits.contains(&key) {
+                    hits.push(key);
+                }
+            }
+        }
+        Ok(hits)
+    }
+
     fn clone_url(&self, host: &str, repo: &str) -> Result<String> {
         match self.effective_token(host) {
             Ok(token) => Ok(format!("https://x-access-token:{token}@{host}/{repo}.git")),
@@ -1192,6 +1245,43 @@ impl Forge for GithubForge {
             ));
         }
         Ok(())
+    }
+
+    /// SPEC-3.3.27: `gh repo view <repo> --json isPrivate`.
+    fn repo_visibility(&self, _host: &str, repo: &str) -> Result<crate::action::RepoVisibility> {
+        let envs: Vec<(&str, &str)> = match &self.token {
+            Some(t) => vec![("GH_TOKEN", t.as_str())],
+            None => Vec::new(),
+        };
+        let args = ["repo", "view", repo, "--json", "isPrivate"];
+        let out = self.run_gh_read(&args, &envs)?;
+        if !out.ok {
+            return Err(Error::CliFailed {
+                binary: self.gh.clone(),
+                args: args.join(" "),
+                exit_code: out.exit_code,
+                stderr: out.stderr.trim().to_string(),
+            });
+        }
+        let value: serde_json::Value = serde_json::from_str(out.stdout.trim()).map_err(|e| {
+            Error::Other(anyhow::anyhow!(
+                "`gh repo view` for {repo} returned unreadable JSON: {e}"
+            ))
+        })?;
+        match value.get("isPrivate").and_then(serde_json::Value::as_bool) {
+            Some(true) => Ok(crate::action::RepoVisibility::Private),
+            Some(false) => Ok(crate::action::RepoVisibility::Public),
+            None => Err(Error::Other(anyhow::anyhow!(
+                "`gh repo view` for {repo} has no boolean `isPrivate` field"
+            ))),
+        }
+    }
+
+    fn set_system_references(&self, refs: crate::provider::SystemRefs) {
+        *self
+            .system_refs
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = refs;
     }
 
     /// `gh api user --jq .login`, run with the action's PAT as `GH_TOKEN`
@@ -2791,6 +2881,101 @@ mod tests {
             !calls.iter().any(|c| c.starts_with("git push")),
             "no push before the subject guard runs: {calls:?}"
         );
+    }
+
+    fn scan_forge(runner: Arc<StubRunner>) -> GithubForge {
+        GithubForge::with_transport(
+            runner,
+            Arc::new(StubTransport::new(false, json!({}))),
+            "https://api.githubcopilot.com/mcp/".into(),
+            None,
+        )
+    }
+
+    fn scan_runner(branch: &str, log: &str) -> StubRunner {
+        StubRunner::new()
+            .ok("git", &["rev-parse", "--abbrev-ref", "HEAD"], branch)
+            .ok(
+                "git",
+                &["rev-parse", "--abbrev-ref", "origin/HEAD"],
+                "origin/main\n",
+            )
+            .ok("git", &["log", "--format=%B", "origin/main..HEAD"], log)
+    }
+
+    #[test]
+    fn scan_tracker_refs_is_empty_for_a_clean_branch() {
+        let forge = scan_forge(Arc::new(scan_runner("feat/widget\n", "Add the widget.\n")));
+        let hits = forge
+            .scan_tracker_refs(Path::new("/tmp/wd"), Some(("Add widget", "A body.")))
+            .unwrap();
+        assert!(hits.is_empty(), "{hits:?}");
+    }
+
+    #[test]
+    fn scan_tracker_refs_reports_each_key_once_from_branch_commits_and_pr_text() {
+        let forge = scan_forge(Arc::new(scan_runner(
+            "feat/ABC-1-widget\n",
+            "Add it.\n\n#DEF-2\n",
+        )));
+        let hits = forge
+            .scan_tracker_refs(Path::new("/tmp/wd"), Some(("ABC-1 title", "see GHI-3")))
+            .unwrap();
+        assert_eq!(hits, ["ABC-1", "DEF-2", "GHI-3"]);
+    }
+
+    #[test]
+    fn scan_tracker_refs_propagates_a_git_failure() {
+        let runner = Arc::new(StubRunner::new().fail(
+            "git",
+            &["rev-parse", "--abbrev-ref", "HEAD"],
+            128,
+            "fatal: not a git repository",
+        ));
+        let err = scan_forge(runner)
+            .scan_tracker_refs(Path::new("/tmp/wd"), None)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("not a git repository"), "{err}");
+    }
+
+    #[test]
+    fn repo_visibility_reads_is_private() {
+        use crate::action::RepoVisibility;
+        let args = ["repo", "view", "octo/widget", "--json", "isPrivate"];
+        for (json, want) in [
+            (r#"{"isPrivate":true}"#, RepoVisibility::Private),
+            (r#"{"isPrivate":false}"#, RepoVisibility::Public),
+        ] {
+            let runner = Arc::new(StubRunner::new().ok("gh", &args, json));
+            let forge = GithubForge::with_transport(
+                runner,
+                Arc::new(StubTransport::new(false, json!({}))),
+                "https://api.githubcopilot.com/mcp/".into(),
+                None,
+            );
+            assert_eq!(
+                forge.repo_visibility("github.com", "octo/widget").unwrap(),
+                want
+            );
+        }
+    }
+
+    #[test]
+    fn repo_visibility_errors_on_a_missing_flag() {
+        let args = ["repo", "view", "octo/widget", "--json", "isPrivate"];
+        let runner = Arc::new(StubRunner::new().ok("gh", &args, r#"{"name":"x"}"#));
+        let forge = GithubForge::with_transport(
+            runner,
+            Arc::new(StubTransport::new(false, json!({}))),
+            "https://api.githubcopilot.com/mcp/".into(),
+            None,
+        );
+        let err = forge
+            .repo_visibility("github.com", "octo/widget")
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("octo/widget"), "{err}");
     }
 
     #[test]

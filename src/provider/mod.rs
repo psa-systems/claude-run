@@ -447,13 +447,77 @@ pub(crate) fn probe_denied(
     ))
 }
 
-/// The bare `#<KEY>-N` issue reference every runner-made commit body ends
-/// with, read out of `text` for a push comment
-/// that has no YouTrack job key passed in directly (the GitHub provider
-/// layer, which only sees the repo and the commit text). `None` when no such
-/// token appears.
-/// SPEC-8.8.1 through SPEC-8.8.2: resolves the push comment's issue key when none is passed in
-/// directly.
+/// SPEC-3.3.29: whether a backend writes system references for one job.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum SystemRefs {
+    /// No run configured it (a webhook path): the key block is left to the
+    /// commit body and push comments keep their key and footer.
+    #[default]
+    Unmanaged,
+    /// The run resolved its privacy block. `write` is `include_system_references`;
+    /// `issue_key` names the issue for step-list lookup either way.
+    Managed { issue_key: String, write: bool },
+}
+
+impl SystemRefs {
+    /// The key the runner appends to a PR body (SPEC-8.7.6), when it writes one.
+    pub fn key_to_append(&self) -> Option<&str> {
+        match self {
+            Self::Managed {
+                issue_key,
+                write: true,
+            } => Some(issue_key),
+            _ => None,
+        }
+    }
+}
+
+/// SPEC-8.7.6: `body` with the bare `#KEY` block as its last block, above any
+/// trailer lines. A valid block already holding `key` is left as is, a block
+/// of other references gets the line added, and a body with none gets a new
+/// block, so the key is never duplicated.
+pub fn ensure_key_block(body: &str, key: &str) -> String {
+    let mut lines: Vec<&str> = body.lines().collect();
+    let mut trailers: Vec<&str> = Vec::new();
+    while matches!(lines.last(), Some(l) if l.trim().is_empty()) {
+        lines.pop();
+    }
+    while matches!(lines.last(), Some(l) if cli::is_trailer_line(l.trim())) {
+        trailers.push(lines.pop().unwrap_or_default());
+        while matches!(lines.last(), Some(l) if l.trim().is_empty()) {
+            lines.pop();
+        }
+    }
+    trailers.reverse();
+    let reference = format!("#{key}");
+    let block_start = lines
+        .iter()
+        .rposition(|l| l.trim().is_empty())
+        .map_or(0, |i| i + 1);
+    let tail = &lines[block_start..];
+    let is_ref_block =
+        !tail.is_empty() && tail.iter().all(|l| cli::bare_issue_ref(l.trim()).is_some());
+    let mut out: Vec<String> = lines.iter().map(|l| (*l).to_string()).collect();
+    if is_ref_block {
+        if !tail.iter().any(|l| l.trim() == reference) {
+            out.push(reference);
+        }
+    } else {
+        if !out.is_empty() {
+            out.push(String::new());
+        }
+        out.push(reference);
+    }
+    if !trailers.is_empty() {
+        out.push(String::new());
+        out.extend(trailers.iter().map(|l| (*l).to_string()));
+    }
+    out.join("\n")
+}
+
+/// SPEC-8.7.5: a bare `#<KEY>-N` issue reference read out of `text`, or
+/// `None` when no such token appears. A caller that gets `None` omits the issue
+/// key and treats the absence as valid.
 pub fn bare_issue_key(text: &str) -> Option<String> {
     text.split(|c: char| !c.is_ascii_alphanumeric() && c != '-' && c != '#')
         .find_map(|tok| {
@@ -477,8 +541,8 @@ pub fn bare_issue_key(text: &str) -> Option<String> {
 /// catches a key written into a branch name or a PR body sentence. A
 /// boundary check (the character immediately before and after a candidate
 /// must not itself be alphanumeric or `_`) keeps it from matching a
-/// substring of a larger token. Used only by `repo_tracker_refs: false`
-/// actions to refuse publishing a tracker key into a public repo; every
+/// substring of a larger token. Used only when the selected privacy block
+/// has `remove_private_references: true`, to refuse publishing a tracker key; every
 /// other action keeps scraping for `#<KEY>` through [`bare_issue_key`].
 pub(crate) fn scan_tracker_keys(text: &str) -> Vec<String> {
     fn is_word_char(c: char) -> bool {
@@ -549,16 +613,15 @@ pub fn validate_pr_subject(subject: &str, branch: &str) -> Result<()> {
     Ok(())
 }
 
-/// Reject a PR tip body whose issue-reference tail is not the bare `#KEY-N`
-/// block the operator's rule requires: a line anywhere in the
-/// body that is only `Closes` / `Fixes` / `Resolves` / `Refs` (any case), or
-/// that starts with one of those words (`Closes KEY-N` style), or a last
-/// block (after dropping trailing trailer lines such as `Co-Authored-By:`
-/// and blank lines) that is not one or more bare `#KEY-N` lines. Called at
-/// the same point [`validate_pr_subject`] is, so a bad tail refuses before
-/// any push or PR-create call; the error names the offending line.
-/// SPEC-8.7.1 through SPEC-8.7.5: rejects a PR tip body whose tail is not a bare issue-reference
-/// block.
+/// SPEC-8.7.2: reject a PR tip body with a `Closes` / `Fixes` / `Resolves` /
+/// `Refs` line (any case, or a line starting with one of those words), a bare
+/// `#KEY-N` line anywhere but the last block, or an issue-reference block that
+/// is not made only of bare `#KEY-N` lines. The last block is found after
+/// dropping trailing blank lines and trailer lines such as `Co-Authored-By:`.
+/// A body with no issue-reference block is valid; the validator never
+/// requires one. Called at the same point [`validate_pr_subject`] is, so a bad
+/// tail refuses before any push or PR-create call; the error names the
+/// offending line.
 pub fn validate_pr_body(body: &str, branch: &str) -> Result<()> {
     for line in body.lines() {
         let trimmed = line.trim();
@@ -595,15 +658,33 @@ pub fn validate_pr_body(body: &str, branch: &str) -> Result<()> {
     }
     tail.reverse();
 
-    if tail.is_empty() || !tail.iter().all(|l| cli::bare_issue_ref(l.trim()).is_some()) {
-        let offending = tail
+    // The last block is an issue-reference block when any of its lines is a bare reference.
+    let has_ref = tail.iter().any(|l| {
+        l.split_whitespace()
+            .next()
+            .and_then(cli::bare_issue_ref)
+            .is_some()
+    });
+    if has_ref {
+        if let Some(offending) = tail
             .iter()
             .find(|l| cli::bare_issue_ref(l.trim()).is_none())
-            .copied()
-            .unwrap_or("<empty>");
+        {
+            return Err(Error::Other(anyhow::anyhow!(
+                "branch `{branch}`'s tip commit body's last block is `{offending}`, not only bare \
+                 `#KEY-N` lines, so no PR can open from it"
+            )));
+        }
+    }
+    // A bare reference anywhere else in the body is not in the last block.
+    let stray = lines
+        .iter()
+        .find(|l| cli::bare_issue_ref(l.trim()).is_some());
+    if let Some(stray) = stray {
         return Err(Error::Other(anyhow::anyhow!(
-            "branch `{branch}`'s tip commit body's last block is `{offending}`, not one or more \
-             bare `#KEY-N` lines, so no PR can open from it"
+            "branch `{branch}`'s tip commit body has the bare reference `{}` outside its last \
+             block, so no PR can open from it",
+            stray.trim()
         )));
     }
     Ok(())
@@ -740,13 +821,12 @@ pub trait Forge: Send + Sync {
     /// given) a PR title/body, for a bare tracker key
     /// (`[A-Z][A-Z0-9]*-[0-9]+`, see [`scan_tracker_keys`]). Called before
     /// every push (the periodic checkpoint push and the final `create_pr`
-    /// call) by a `repo_tracker_refs: false` action, never by any other.
+    /// call) when the selected privacy block has `remove_private_references: true`.
     /// Returns every distinct key found, in the order first seen; an empty
     /// vec means the branch is clean to push. Every call site treats `Err`
     /// as fail-closed, exactly like a hit: "cannot verify safety" aborts the
     /// run the same as "found a key". The default errors so a backend
-    /// without support (every test-only stub, and the GitHub backend, which
-    /// no `repo_tracker_refs: false` action targets) reports clearly rather
+    /// without support (every test-only stub) reports clearly rather
     /// than silently no-op'ing.
     fn scan_tracker_refs(
         &self,
@@ -793,6 +873,24 @@ pub trait Forge: Send + Sync {
     /// the first open-PR lookup. Implementations report which probe failed and
     /// the scope label the operator has to add (see [`probe_denied`]).
     fn repo_access(&self, host: &str, repo: &str) -> Result<()>;
+
+    /// SPEC-3.3.27: whether `repo` on `host` is public or private, read once at
+    /// the start of a run. Returns only `Public` or `Private`; a failure is an
+    /// `Err` the caller records as `Unknown` after logging the cause. The
+    /// default errors so a backend without support reports clearly.
+    fn repo_visibility(&self, host: &str, repo: &str) -> Result<crate::action::RepoVisibility> {
+        let _ = (host, repo);
+        Err(Error::Other(anyhow::anyhow!(
+            "repo_visibility not supported by this forge backend"
+        )))
+    }
+
+    /// SPEC-3.3.29, SPEC-8.7.6 and SPEC-8.8.1: how this backend writes system
+    /// references (the issue key block and the run footer) for the rest of the
+    /// job. Backends start [`SystemRefs::Unmanaged`], today's behavior.
+    fn set_system_references(&self, refs: SystemRefs) {
+        let _ = refs;
+    }
 
     /// The forge identity this backend authenticates as on `host`
     /// (`fj whoami`, or the GitHub identity read). Read-only, and it never
@@ -2250,6 +2348,69 @@ mod tests {
         let body = "Summary of the change.\n\n#PROJ-1 and also #PROJ-2";
         let err = validate_pr_body(body, "feat/x").unwrap_err().to_string();
         assert!(err.contains("#PROJ-1 and also #PROJ-2"), "{err}");
+    }
+
+    /// SPEC-8.7.2: a body with no issue-reference block is valid.
+    /// SPEC-8.7.6: the key block is appended above a trailer, never duplicated.
+    #[test]
+    fn ensure_key_block_appends_adds_and_never_duplicates() {
+        let trailer = "Co-Authored-By: Claude <noreply@anthropic.com>";
+        assert_eq!(
+            ensure_key_block("Summary.", "PROJ-1"),
+            "Summary.\n\n#PROJ-1"
+        );
+        assert_eq!(
+            ensure_key_block(&format!("Summary.\n\n{trailer}"), "PROJ-1"),
+            format!("Summary.\n\n#PROJ-1\n\n{trailer}")
+        );
+        assert_eq!(
+            ensure_key_block("Summary.\n\n#PROJ-1", "PROJ-1"),
+            "Summary.\n\n#PROJ-1"
+        );
+        assert_eq!(
+            ensure_key_block("Summary.\n\n#PROJ-2", "PROJ-1"),
+            "Summary.\n\n#PROJ-2\n#PROJ-1"
+        );
+        let once = ensure_key_block("Summary.", "PROJ-1");
+        assert_eq!(ensure_key_block(&once, "PROJ-1"), once);
+        validate_pr_body(&ensure_key_block("Summary.", "PROJ-1"), "feat/x").unwrap();
+    }
+
+    #[test]
+    fn system_refs_key_to_append_only_when_managed_and_written() {
+        assert_eq!(SystemRefs::Unmanaged.key_to_append(), None);
+        let off = SystemRefs::Managed {
+            issue_key: "PROJ-1".into(),
+            write: false,
+        };
+        assert_eq!(off.key_to_append(), None);
+        let on = SystemRefs::Managed {
+            issue_key: "PROJ-1".into(),
+            write: true,
+        };
+        assert_eq!(on.key_to_append(), Some("PROJ-1"));
+    }
+
+    #[test]
+    fn validate_pr_body_accepts_a_body_with_no_reference_block() {
+        validate_pr_body(
+            "Summary of the change.\n\n## Verification\n\nChecked.",
+            "feat/x",
+        )
+        .unwrap();
+        validate_pr_body(
+            "Summary.\n\nCo-Authored-By: Claude <noreply@anthropic.com>",
+            "feat/x",
+        )
+        .unwrap();
+    }
+
+    /// SPEC-8.7.2: a bare reference outside the last block is rejected.
+    #[test]
+    fn validate_pr_body_rejects_a_bare_reference_outside_the_last_block() {
+        let body = "Summary.\n\n#PROJ-1\n\nMore text after it.";
+        let err = validate_pr_body(body, "feat/x").unwrap_err().to_string();
+        assert!(err.contains("#PROJ-1"), "{err}");
     }
 
     #[test]
