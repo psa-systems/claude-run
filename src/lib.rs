@@ -51,6 +51,7 @@ pub mod mcp_http;
 pub mod migrate;
 pub mod mint;
 pub mod native;
+pub mod notifications;
 pub mod paint;
 pub mod pause;
 pub mod peer;
