@@ -7078,8 +7078,7 @@ fn finalize_with_steps(
             pr_strategy,
             claude_result,
             claude_timeout,
-            src.privacy_block().remove_private_references,
-            src.privacy_block().include_system_references,
+            src.privacy_block(),
         );
         // A salvage under `remove_private_references` found (or
         // could not rule out) a bare tracker key; nothing further was pushed
@@ -8502,14 +8501,13 @@ fn salvage_timeout_work(
     pr_strategy: crate::action::PrStrategy,
     claude_result: &ClaudeResult,
     timeout: Duration,
-    // The run's `remove_private_references`. When set, the WIP commit (if any)
-    // carries no `#{{key}}` reference and the branch is scanned for a bare
-    // tracker key before the draft PR is opened.
-    tracker_free: bool,
-    // The run's `include_system_references`: whether the draft PR body carries
-    // the `#{{key}}` block.
-    write_system_refs: bool,
+    // The run's privacy block: `remove_private_references` keeps the WIP commit
+    // key-free and scans the branch before the draft PR opens;
+    // `include_system_references` decides whether the draft PR body carries the key.
+    privacy: action::PrivacyBlock,
 ) -> SalvageReport {
+    let tracker_free = privacy.remove_private_references;
+    let write_system_refs = privacy.include_system_references;
     let work = match crate::workdir::local_only_work(workdir) {
         Ok(w) => w,
         Err(e) => {
