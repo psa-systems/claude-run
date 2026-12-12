@@ -22,8 +22,8 @@ h2{font-size:17px;font-weight:600;margin:28px 0 12px;color:var(--fg)}
 h2:first-child{margin-top:0}
 h3{font-size:15px;font-weight:600;margin:16px 0 8px}
 [hidden]{display:none!important}
-main button:not([class]),main input[type=submit]:not([class]){font:inherit;font-size:14px;font-weight:500;border-radius:7px;padding:6px 14px;border:1px solid var(--ctrl);background:var(--raised);color:var(--fg);cursor:pointer;min-height:34px}
-main button:not([class]):hover,main input[type=submit]:not([class]):hover{border-color:var(--accent)}
+main :where(button:not([class]):not(.seg *),input[type=submit]:not([class])){font:inherit;font-size:14px;font-weight:500;border-radius:7px;padding:6px 14px;border:1px solid var(--ctrl);background:var(--raised);color:var(--fg);cursor:pointer;min-height:34px}
+main :where(button:not([class]):not(.seg *),input[type=submit]:not([class])):hover{border-color:var(--accent)}
 .btn,button.btn,a.btn{font:inherit;font-size:14px;font-weight:500;border-radius:7px;padding:7px 14px;border:1px solid var(--ctrl);background:transparent;color:var(--fg);text-decoration:none;display:inline-flex;align-items:center;gap:6px;cursor:pointer;min-height:36px;white-space:nowrap}
 .btn:hover{border-color:var(--accent);text-decoration:none}
 .btn.primary,button.primary{background:var(--accent);border-color:var(--accent);color:var(--ink);font-weight:600}
