@@ -53,10 +53,10 @@ main#main{padding:24px 32px 48px;max-width:1240px;width:100%;outline:none}
 .tour-dots span.on{background:var(--accent)}
 .mini{position:relative;height:110px;flex:none;border-radius:10px;background:var(--bg);border:1px solid var(--line);overflow:hidden}
 .mini i{position:absolute;display:block;background:var(--raised);border-radius:3px}
-.mini .ring{position:absolute;border:2px solid var(--accent);border-radius:5px;animation:ringp 1.6s ease-in-out infinite}
-.mini .cur{position:absolute;left:0;top:0;color:var(--fg);animation:curm 2.4s ease-in-out infinite}
-@keyframes ringp{0%,100%{box-shadow:0 0 0 0 var(--accent)}50%{box-shadow:0 0 0 4px transparent}}
-@keyframes curm{0%{transform:translate(200px,96px)}55%,80%{transform:translate(var(--tx),var(--ty))}62%{transform:translate(var(--tx),var(--ty)) scale(.82)}100%{transform:translate(200px,96px)}}
+.mini .ring{position:absolute;border:2px solid var(--accent);border-radius:5px;animation:ring-pulse 1.6s ease-in-out infinite}
+.mini .cur{position:absolute;left:0;top:0;color:var(--fg);animation:cursor-move 2.4s ease-in-out infinite}
+@keyframes ring-pulse{0%,100%{box-shadow:0 0 0 0 var(--accent)}50%{box-shadow:0 0 0 4px transparent}}
+@keyframes cursor-move{0%{transform:translate(200px,96px)}55%,80%{transform:translate(var(--tx),var(--ty))}62%{transform:translate(var(--tx),var(--ty)) scale(.82)}100%{transform:translate(200px,96px)}}
 @media (prefers-reduced-motion:reduce){.mini .ring,.mini .cur{animation:none}.mini .cur{transform:translate(var(--tx),var(--ty))}.hdr{transition:none}}
 @media (max-width:760px){
   .side{position:fixed;inset:0 auto 0 0;width:min(300px,86vw);transform:translateX(-105%);visibility:hidden;transition:transform .15s ease;box-shadow:0 0 0 9999px transparent}

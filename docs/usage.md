@@ -112,7 +112,7 @@ will want to know about:
   Gruvbox and High contrast), each in a light and a dark variant, and a System / Light / Dark mode (Dark by default).
   The choice lives in the `claude_run_ui` cookie, which the server reads on every request, signed in or not, so the
   first paint is already right. The colors are defined once, in `src/web/palette.rs`; a unit test checks every text,
-  status, border and focus pair against the WCAG 2.2 AA contrast minimums in all twelve variants.
+  status, border and focus pair against the Web Content Accessibility Guidelines 2.2 AA contrast minimums in all twelve variants.
 - **What is new.** After an upgrade that declares one, the Overview opens a short tour of what changed, once per
   account. The account menu and the navigation footer reopen it at any time.
 
