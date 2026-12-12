@@ -345,13 +345,17 @@ PR comment "/claude ..." -> webhook -> authorize -> claude session -> push withi
   `write_projects` (default: the triggering issue's project), linked `relates to` / `depends on` / `is required for`,
   never as a subtask.
 
-- **SPEC-3.3.6**: `repo_tracker_refs: false` (default `true`) is for a public target repo: the built-in prompt's
-  commit-message step drops the `#{{key}}` line, and every push this action makes (the checkpoint push and
-  the final push in SPEC-3.3.8 through SPEC-3.3.19) is preceded by a scan of the branch name, every commit on the branch ahead of base, and (for
-  the final push) the PR title/body, for a bare tracker key. A hit aborts the run: nothing further is pushed, no PR is
-  opened, and the issue is parked Needs Review naming the offending text and where the unpushed work is preserved. The
-  triggering issue still gets its PR link through the runner's own comment, never repo text, and the CI-fix webhook
-  still finds the owning issue through `agent_pull_requests.issue_key`.
+- **SPEC-3.3.6**: `native.youtrack.privacy.forge.repo` holds two blocks, `public` and `private`. Each has three booleans:
+  `remove_private_references`, `include_system_references` and `include_ac`. Each run uses the block for the target
+  repository's visibility (SPEC-3.3.27). The defaults are:
+
+  | Option                      | `public` | `private` |
+  | --------------------------- | -------- | --------- |
+  | `remove_private_references` | `true`   | `false`   |
+  | `include_system_references` | `false`  | `true`    |
+  | `include_ac`                | `false`  | `true`    |
+
+  SPEC-3.3.28 through SPEC-3.3.30 define the options. The key `repo_tracker_refs` is not part of the schema.
 
 - **SPEC-3.3.7**: Finalize runs on every path and is the only place external mutations happen. Every path first applies SPEC-3.3.8 through SPEC-3.3.19, then:
   - marker file `.claude-run-needs-review`: commits pushed, field set to needs-review, no PR, `Needs-Info` tag added (name
@@ -488,6 +492,46 @@ PR comment "/claude ..." -> webhook -> authorize -> claude session -> push withi
   clone has no hooks installed, or the host has no `just install-hooks` recipe to run.
 
 - **SPEC-3.3.26**: Superseded by `SPEC-3.17.16`.
+
+- **SPEC-3.3.27**: At the start of every run, before the prompt is built, the runner asks the forge whether the target
+  repository is public, through one `Forge` method that every forge backend implements (Forgejo, GitHub, and any
+  backend `SPEC-8.2.2` resolves). The answer is public, private or unknown. A failed check is unknown. It is logged at
+  `warn` naming the repository and the cause, and the run's first tracker comment states that visibility could not be
+  determined and the `public` block was used. A public or unknown repository uses the `public` block, and a private
+  one uses the `private` block. The answer is not cached across runs.
+
+- **SPEC-3.3.28**: When the selected block has `remove_private_references: true`:
+  1. The built-in prompt gains a step forbidding any internal tracker reference in repo-visible text: branch names,
+     commit messages, code, comments, the PR title and body, and forge comments the agent writes.
+  2. Every push the run makes (the checkpoint push and the final push, SPEC-3.3.8 through SPEC-3.3.19) is preceded by a
+     scan of the branch name, every commit ahead of base and, for the final push, the PR title and body, for a tracker
+     reference. A tracker reference is a whole-token match of `[A-Z][A-Z0-9]*-[0-9]+`. No other entity (hostnames,
+     paths, names, secrets) is scanned.
+  3. The scan accepts what the runner itself writes under SPEC-3.3.29 and SPEC-3.3.30, and rejects any other tracker
+     reference.
+  4. A hit aborts the run: nothing further is pushed, no PR is opened, and the issue is parked Needs Review naming the
+     offending text and where the unpushed work is preserved.
+
+  When it is `false`, the prompt carries no such step and no scan runs.
+
+- **SPEC-3.3.29**: A system reference is a runner-written reference to the tracker or to the runner: the issue key
+  block (SPEC-8.7.6) and the runner instance URL, in PR text and in forge comments. `include_system_references`
+  controls only what the runner writes, and it works independently of `remove_private_references`. When true, the
+  runner writes system references. When false, it writes none. Either way, the triggering issue still receives its PR
+  link through the runner's own tracker comment, and the CI-fix webhook still finds the owning issue through
+  `agent_pull_requests.issue_key`.
+
+- **SPEC-3.3.30**: When the selected block has `include_ac: false`, the runner writes no acceptance-criteria checklist
+  to the forge. When it is `true`, the PR body carries a task-list checklist. It holds every acceptance criterion of
+  the issue as read at the start of the run, then each further item the agent recorded as necessary. Checked state is
+  the agent's final checklist, which the agent reports through a file in the workdir named in the prompt. When the same
+  block also has `remove_private_references: true`, `include_ac: true` declares the criteria not private, and the scan
+  of SPEC-3.3.28 exempts the list. A re-queued run keeps the list unchanged. It rebuilds the criteria part from the
+  current issue body only when the body's criteria differ from those the list was built from, and a re-queue after that
+  follows the current body.
+
+- **SPEC-3.3.31**: An action with no tracker source writes no key block and no tracker reference, and the options of
+  SPEC-3.3.28 and SPEC-3.3.29 that concern tracker references have no effect on it.
 
 ### 3.4 Closed-issue summary action (`kind: closed-issue-summary`)
 
@@ -1421,7 +1465,7 @@ PR comment "/claude ..." -> webhook -> authorize -> claude session -> push withi
 ### 4.3 Web UI (TCP, default port 7321)
 
 - **SPEC-4.3.1**: Pages: `/` dashboard; `/actions/new`, `/actions/new/raw`, `/actions/new/youtrack`, `/actions/new/closed-issue-summary`;
-  `/actions/{name}` with `/durations`, `/events` (redirect), `/edit`, `/form`, `/export`, `/delete`; `/logs`; `/secrets` with
+  `/actions/{name}` with `/durations`, `/events` (redirect), `/edit`, `/edit/yaml`, `/export`, `/delete`; `/logs`; `/secrets` with
   rotate, delete and check; `/access`; `/settings` with per-section saves and the Claude, YouTrack, Forgejo, GitHub and git
   auth cards; `/reports`; `/status` and `/status/activity`, with `/about` and `/about/activity` redirecting permanently to
   them; `/status/cargo-cache/{repo-slug}/delete` and `/status/cargo-cache/delete`; `/status/docker/{category}/prune`; `/runs/{id}`; `/runs/{id}/jobs/{key}/attempt/{attempt}`;
@@ -1457,7 +1501,7 @@ PR comment "/claude ..." -> webhook -> authorize -> claude session -> push withi
 
 #### Action create, edit, export and delete
 
-- **SPEC-4.3.8**: `/actions/new/raw` and `/actions/{name}/edit` both validate the submitted YAML with the same `validate_str` path the
+- **SPEC-4.3.8**: `/actions/new/raw` and `/actions/{name}/edit/yaml` both validate the submitted YAML with the same `validate_str` path the
   loader uses and re-index the action on a successful save; a rejected save re-renders the editor with the validation
   message instead of discarding the submission.
 
@@ -1480,17 +1524,18 @@ PR comment "/claude ..." -> webhook -> authorize -> claude session -> push withi
 
 #### Native action editor forms
 
-- **SPEC-4.3.13**: A kind with a structured editor (`youtrack`, `closed-issue-summary`) is edited through `GET`/`POST
-  /actions/{name}/form` and created through `GET`/`POST /actions/new/{kind}`, instead of the raw YAML editor; a kind
-  with no structured editor (`scripted`) has no `/form` route and uses the raw editor only.
+- **SPEC-4.3.13**: `GET`/`POST /actions/{name}/edit` is the structured editor of a kind that has one (`youtrack`,
+  `closed-issue-summary`), and it is the default way to edit that kind. `GET`/`POST /actions/{name}/edit/yaml` is the
+  YAML editor of every kind. A kind with no structured editor (`scripted`) serves the YAML editor at both paths. Each
+  editor shows a link to the other. A native action is created through `GET`/`POST /actions/new/{kind}`. There is no
+  `/form` route.
 
-- **SPEC-4.3.14**: Every submitted form is serialized to YAML and run through the same `validate_str` + write + re-index path the raw
-  editor uses, so a structured save can never write a file the raw editor would reject; a rejected save re-renders the
+- **SPEC-4.3.14**: Every submitted form is serialized to YAML and run through the same `validate_str` + write + re-index path the YAML
+  editor uses, so a structured save can never write a file the YAML editor would reject; a rejected save re-renders the
   form inline with the validation message rather than discarding the submission.
 
-- **SPEC-4.3.15**: An edit overlays only the fields the form owns onto the existing YAML mapping: every key the structured editor does
-  not expose (for example `dedup_key`, `concurrency`, or a hand-written `claude:` block on a kind that runs no agent
-  session) is left untouched.
+- **SPEC-4.3.15**: A structured save overlays every field the form owns onto the existing YAML mapping and leaves
+  every other key as it was.
 
 - **SPEC-4.3.16**: A checkbox absent from the submitted body is a false value, never a fallback to the loaded action's or the kind's
   default; a cleared text field whose config key has a documented default is written back as that default rather than
@@ -1500,7 +1545,20 @@ PR comment "/claude ..." -> webhook -> authorize -> claude session -> push withi
   only); a save is rejected if that file already exists rather than silently overwritten.
 
 - **SPEC-4.3.18**: If the on-disk YAML for an action being edited fails to parse, the save is rejected with a message pointing at the
-  raw editor rather than silently treated as an empty mapping.
+  YAML editor rather than silently treated as an empty mapping.
+
+- **SPEC-4.3.81**: The structured editor of a kind has a field for every key its schema accepts, at every nesting
+  level, including the common keys (`dedup_key`, `concurrency`, `claude`, `limits`, `schedule`) and the whole `privacy`
+  block. A test derives the key list from the kind's config struct and fails when any key has no field.
+
+- **SPEC-4.3.82**: Each editor's link to the other submits the current, unsaved state, and nothing is written to disk.
+  The structured editor serializes its fields to YAML and renders the YAML editor with that text. The YAML editor
+  parses its current text and renders the structured editor with those values. If the text fails schema validation,
+  the switch is refused with the validation message and the YAML editor keeps its text.
+
+- **SPEC-4.3.83**: A YAML text that passes `validate_str` but that the structured editor cannot represent is a defect.
+  The structured editor renders an error naming the key and the reason and logs it at `error` with the action name. It
+  never drops the key or falls back to the YAML editor silently, and the YAML editor stays reachable.
 
 #### Logs page
 
@@ -2824,12 +2882,12 @@ implementation.
   a bare issue reference, mistaken for the commit's one-line subject) before every push or PR-create call on every
   path (branch, AGit, GitHub), naming the branch and the offending subject; a bad tip therefore opens no PR at all.
 
-- **SPEC-8.7.2**: `validate_pr_body` rejects a commit body whose issue-reference tail is not the bare `#KEY-N` block
-  alone: a line anywhere in the body that is only `Closes` / `Fixes` / `Resolves` / `Refs` (any case) or starts
-  with one of those words, or a last block (after dropping trailing blank lines and trailer lines such as
-  `Co-Authored-By:`) that is not one or more bare `#KEY-N` lines. Runs at the same call sites as
-  `validate_pr_subject`, naming the offending line; the operator's rule is a bare issue-reference tail only, never
-  `Closes`-style wording.
+- **SPEC-8.7.2**: `validate_pr_body` rejects a commit body that has a line anywhere that is only `Closes`, `Fixes`,
+  `Resolves` or `Refs` (any case), or that starts with one of those words, and a bare `#KEY-N` line anywhere except
+  the last block. A body that carries an issue-reference block must have it as its last block (after dropping trailing
+  blank lines and trailer lines such as `Co-Authored-By:`), made up only of bare `#KEY-N` lines. A body with no
+  issue-reference block is valid, and the validator never requires one. It runs at the same call sites as
+  `validate_pr_subject`, naming the offending line.
 
 - **SPEC-8.7.3**: A commit body intended as a PR description is reflowed before it is used as one: a hard-wrapped paragraph is
   rejoined onto one line (preserving fenced code blocks, headings, list items, block quotes and trailer lines as
@@ -2838,10 +2896,17 @@ implementation.
 
 - **SPEC-8.7.4**: `refresh_pr_text` re-derives a PR's title and body from its branch's current tip (running the same subject and
   body validation first) and overwrites the forge-side PR, used when a resumed run replaces a timeout-salvage
-  placeholder with the finished tip's own text; it is a no-op on a PR that is not a draft.
+  placeholder with the finished tip's own text; it is a no-op on a PR that is not a draft. It also re-renders the acceptance-criteria
+  checklist per SPEC-3.3.30 and re-applies SPEC-8.7.6.
 
-- **SPEC-8.7.5**: `bare_issue_key` reads the bare `#<KEY>-N` reference every runner-made commit body ends with out of arbitrary
-  text, for a push-comment call site with no YouTrack job key passed in directly.
+- **SPEC-8.7.5**: `bare_issue_key` reads a bare `#<KEY>-N` reference out of arbitrary text, or reports none. A caller
+  that gets none omits the issue key and treats the absence as valid.
+
+- **SPEC-8.7.6**: When the action uses a tracker and the selected block has `include_system_references: true`, the
+  runner ensures the PR body ends, above any trailer lines, with the bare `#KEY-N` block for every issue the run works.
+  It appends the block when the tip body has none and leaves a valid block already present as is, with no duplicate.
+  The built-in prompt does not ask the agent to write it. The same block ends the runner-written checkpoint and draft
+  PR bodies.
 
 ### 8.8 Push comments on every PR-branch write
 
