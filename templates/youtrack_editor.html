@@ -15,9 +15,11 @@
 
 <div class="card" style="margin-bottom: 16px;">
   <span class="dim">Structured editor for a native <code>kind: youtrack</code> action. Token fields
-  reference a stored <a href="/secrets">secret</a> by name; values are never shown here. Fields this
-  form does not cover (output, raw script blocks) are preserved untouched on save -
-  use the <a href="{{ raw_url }}">raw YAML editor</a> for those.</span>
+  reference a stored <a href="/secrets">secret</a> by name; values are never shown here. Every key
+  the action schema accepts has a field here; the YAML editor button opens the same action as text,
+  carrying your unsaved changes. The scripted-pipeline keys (<code>env</code>, <code>secrets</code>,
+  <code>input</code>, <code>filter</code>, <code>pre</code>, <code>post</code>, <code>prompt</code>) are
+  not used by a native action and are preserved untouched on save.</span>
 </div>
 
 {% if let Some(e) = error %}
@@ -35,6 +37,7 @@
       {% call m::textfield("Name", "name", form.name, "youtrack") %}
       {% call m::textfield("Workdir base", "workdir_base", form.workdir_base, "/data/workdirs") %}
       {% call m::textfield("Link template", "link_template", form.link_template, "https://youtrack.example.com/issue/{key}") %}
+      {% call m::textfield("Dedup key", "dedup_key", form.dedup_key, "blank = one job per issue key") %}
     </div>
     <label class="fld-inline">
       <input type="checkbox" name="enabled"{% if form.is_enabled() %} checked{% endif %}>
@@ -87,12 +90,27 @@
         <option value="dont_require"{% if form.automerge_branch_up_to_date == "dont_require" %} selected{% endif %}>Never require (merge a green, mergeable PR directly, even behind base)</option>
       </select>
     </label>
+    <div class="grid2" style="margin-top: 8px;">
+      {% call m::numfield("Finalize status timeout (seconds)", "automerge_finalize_status_timeout_secs", form.automerge_finalize_status_timeout_secs, "unset = the default; 0 skips the finalize-time merge", "1") %}
+    </div>
+    <p class="hint dim">The most the finalize step waits for its single PR status read before deciding whether a green PR merges in the same tick. A read that has not answered by then falls back to Code Review and leaves the merge to the webhook and the reconciler.</p>
     <p class="hint dim">"Match the forge" asks Forgejo's own branch-protection rule for the PR's base branch (<code>block_on_outdated_branch</code>); GitHub never reports this, so it behaves like "Never require" there. This setting has no effect on a PR that is not behind base.</p>
   </div>
 
   <div class="card">
     <h3>Agent prompt</h3>
     <p class="dim">Prompt source: <code>{{ prompt_source }}</code></p>
+    <input type="hidden" name="yt_prompt_preset_prev" value="{{ form.yt_prompt_preset_prev }}">
+    <div class="grid2">
+      <label class="fld">
+        <span>Prompt preset</span>
+        <select name="yt_prompt_preset">
+          <option value="default"{% if form.yt_prompt_preset.as_str() != "audit" %} selected{% endif %}>default (engineering)</option>
+          <option value="audit"{% if form.yt_prompt_preset.as_str() == "audit" %} selected{% endif %}>audit (scheduled audit)</option>
+        </select>
+      </label>
+    </div>
+    <p class="hint dim">The built-in prompt used when the box below holds no override. Changing the preset while the box still shows the previous preset's text switches the action to the new preset.</p>
     <label class="fld">
       <span>Prompt (full replacement of the built-in {{ prompt_preset }} preset)</span>
       <textarea name="yt_prompt" spellcheck="false" autocapitalize="off">{{ form.yt_prompt }}</textarea>
@@ -164,33 +182,43 @@
     <h3>GitHub target</h3>
     <div class="grid2">
       {% call m::tokenfield("Token secret", "github_token_ref", form.github_token_ref, secrets) %}
+      {% call m::textfield("Extra hosts", "github_hosts", form.github_hosts, "ghe.example.com (blank = github.com only)") %}
+      {% call m::textfield("MCP endpoint", "github_mcp_endpoint", form.github_mcp_endpoint, "blank = GitHub's hosted MCP server") %}
     </div>
-    <p class="hint dim"><code>github.com</code> repos need no token (host <code>gh</code> auth is the fallback). The PAT needs <code>repo</code> + <code>pull_request</code> scope (or the fine-grained equivalent). GitHub automerge does not read this field: it uses the Settings -> Auth GitHub login, which can be a classic PAT with <code>repo</code> or a fine-grained PAT with <code>Pull requests: Read</code>, <code>Actions: Read</code> and <code>Commit statuses: Read</code>. <code>hosts</code> (GitHub Enterprise) and <code>mcp_endpoint</code> are advanced fields edited via the raw-YAML editor; they are preserved on save.</p>
+    <p class="hint dim"><code>github.com</code> repos need no token (host <code>gh</code> auth is the fallback). The PAT needs <code>repo</code> + <code>pull_request</code> scope (or the fine-grained equivalent). GitHub automerge does not read this field: it uses the Settings -> Auth GitHub login, which can be a classic PAT with <code>repo</code> or a fine-grained PAT with <code>Pull requests: Read</code>, <code>Actions: Read</code> and <code>Commit statuses: Read</code>. Extra hosts is a comma-separated list of GitHub Enterprise hosts (bare, no scheme); any other host uses <code>fj</code>. A blank MCP endpoint is GitHub's hosted server.</p>
+  </div>
+
+  <div class="card">
+    <h3>Privacy: public repository</h3>
+    <div class="grid2">
+      {% call m::privacy_option("Remove private references", "privacy_public_remove_private_references", form.privacy_public_remove_private_references) %}
+      {% call m::privacy_option("Include system references", "privacy_public_include_system_references", form.privacy_public_include_system_references) %}
+      {% call m::privacy_option("Include acceptance criteria", "privacy_public_include_ac", form.privacy_public_include_ac) %}
+    </div>
+    <p class="hint dim">Applies when the PR's repository is public, or when its visibility could not be read. Blank keeps the default of this block: remove private references on, system references off, acceptance criteria off.</p>
+  </div>
+
+  <div class="card">
+    <h3>Privacy: private repository</h3>
+    <div class="grid2">
+      {% call m::privacy_option("Remove private references", "privacy_private_remove_private_references", form.privacy_private_remove_private_references) %}
+      {% call m::privacy_option("Include system references", "privacy_private_include_system_references", form.privacy_private_include_system_references) %}
+      {% call m::privacy_option("Include acceptance criteria", "privacy_private_include_ac", form.privacy_private_include_ac) %}
+    </div>
+    <p class="hint dim">Applies when the PR's repository is private. Blank keeps the default of this block: remove private references off, system references on, acceptance criteria on.</p>
   </div>
 
   {% call m::schedule_block(form.schedule_kind, form.schedule_spec) %}
+
+  {% call m::output_block(form.output_file) %}
 
   {% call m::claude_block(form.claude_cwd, form.claude_allowed_tools, form.claude_permission_mode, form.claude_model, form.claude_effort, form.claude_autocompact) %}
 
   {% call m::limits_block(form.limit_max_attempts_per_key, form.limit_max_runs_per_day, form.limit_claude_timeout_seconds, form.limit_daily_budget_usd, form.limit_run_budget_usd, form.limit_budget_warn_fraction, form.limit_max_issues_per_run) %}
 
-  <div class="card">
-    <h3>Review</h3>
-    <div class="grid2">
-      {% call m::numfield("Review timeout (seconds)", "limit_review_timeout_seconds", form.limit_review_timeout_seconds, "unset = 1800; 0 is rejected", "1") %}
-    </div>
-    <p class="hint dim">Timeout for the post-success review session: a fresh-context claude session that checks the completed work against the issue before the PR is promoted from draft to ready.</p>
-  </div>
+  {% call m::review_block(form.limit_review_timeout_seconds) %}
 
-  <div class="card">
-    <h3>Concurrency</h3>
-    <div class="grid2">
-      {% call m::numfield("Max parallel", "concurrency_max_parallel", form.concurrency_max_parallel, "1 = strictly sequential", "1") %}
-      {% call m::textfield("Concurrency key", "concurrency_key", form.concurrency_key, "project, repo, workflow") %}
-      {% call m::numfield("Max CI in flight per repo", "concurrency_max_ci_in_flight_per_repo", form.concurrency_max_ci_in_flight_per_repo, "3 default; 0 = no cap", "0") %}
-    </div>
-    <span class="dim" style="font-size: 12px; margin-top: 4px; display: block;">Max parallel is the per-run cap on distinct-key jobs in flight. The comma-separated key names the job fields whose values compose the per-key serialization scope (per-key concurrency is fixed at 1). Max CI in flight per repo defers a pickup, and holds a behind-base branch update, while that many runner PRs on the repo have CI pending; 0 disables both. The defaults (max parallel 1, key <code>project, repo, workflow</code>, cap 3) are omitted from the saved file.</span>
-  </div>
+  {% call m::concurrency_block(form.concurrency_max_parallel, form.concurrency_key, form.concurrency_max_ci_in_flight_per_repo) %}
 
   <div class="row-actions" style="margin-top: 12px;">
     <button class="btn" type="submit">Save</button>
@@ -199,7 +227,7 @@
     {% else %}
       <a class="btn" href="/">Cancel</a>
     {% endif %}
-    <a class="btn" href="{{ raw_url }}">Raw YAML</a>
+    <button class="btn" type="submit" name="switch" value="yaml">YAML editor</button>
   </div>
 </form>
 

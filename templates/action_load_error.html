@@ -1,6 +1,6 @@
 {% extends "base.html" %}
 {% block title %}{{ name }} - load error - claude-run{% endblock %}
-{% block breadcrumb %}<a href="/actions">Actions</a><span aria-hidden="true">/</span><a href="/actions/{{ name }}">{{ name }}</a><span aria-hidden="true">/</span><span class="current">Form</span>{% endblock %}
+{% block breadcrumb %}<a href="/actions">Actions</a><span aria-hidden="true">/</span><a href="/actions/{{ name }}">{{ name }}</a><span aria-hidden="true">/</span><span class="current">Edit</span>{% endblock %}
 {% block bar_title %}{{ name }}{% endblock %}
 {% block heading %}Structured editor unavailable{% endblock %}
 {% block desc %}This action could not be loaded into the form editor.{% endblock %}
@@ -14,7 +14,7 @@
 </div>
 
 <div class="row-actions">
-  <a class="btn" href="/actions/{{ name }}/edit">Open in raw editor</a>
+  <a class="btn" href="/actions/{{ name }}/edit/yaml">Open in the YAML editor</a>
 </div>
 
 {% endblock %}

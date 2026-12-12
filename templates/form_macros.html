@@ -88,13 +88,14 @@
 <p class="hint dim">{{ hint }}</p>
 {% endmacro %}
 
-{% macro identity_block(name, name_placeholder, enabled, workdir_base, link_template) %}
+{% macro identity_block(name, name_placeholder, enabled, workdir_base, link_template, dedup_key) %}
 <div class="card">
   <h3>Identity</h3>
   <div class="grid2">
     {% call textfield("Name", "name", name, name_placeholder) %}
     {% call textfield("Workdir base", "workdir_base", workdir_base, "/data/workdirs") %}
     {% call textfield("Link template", "link_template", link_template, "https://youtrack.example.com/issue/{key}") %}
+    {% call textfield("Dedup key", "dedup_key", dedup_key, "blank = one job per issue key") %}
   </div>
   {% call checkbox("enabled", enabled, "Enabled (action is scheduled and eligible to run)") %}
 </div>
@@ -174,6 +175,40 @@
     {% call numfield("Max issues per run", "limit_max_issues_per_run", max_issues_per_run, "unset = 25; 0 = create none", "1") %}
   </div>
 </details>
+{% endmacro %}
+
+{# A privacy option: blank keeps the visibility block's default. #}
+{% macro privacy_option(label, fname, value) %}
+<label class="fld">
+  <span>{{ label }}</span>
+  <select name="{{ fname }}">
+    <option value=""{% if value.is_empty() %} selected{% endif %}>(the block default)</option>
+    <option value="true"{% if value.as_str() == "true" %} selected{% endif %}>true</option>
+    <option value="false"{% if value.as_str() == "false" %} selected{% endif %}>false</option>
+  </select>
+</label>
+{% endmacro %}
+
+{% macro review_block(review_timeout_seconds) %}
+<div class="card">
+  <h3>Review</h3>
+  <div class="grid2">
+    {% call numfield("Review timeout (seconds)", "limit_review_timeout_seconds", review_timeout_seconds, "unset = 1800; 0 is rejected", "1") %}
+  </div>
+  <p class="hint dim">Timeout for the post-success review session: a fresh-context claude session that checks the completed work against the issue before the PR is promoted from draft to ready.</p>
+</div>
+{% endmacro %}
+
+{% macro concurrency_block(max_parallel, key, max_ci_in_flight_per_repo) %}
+<div class="card">
+  <h3>Concurrency</h3>
+  <div class="grid2">
+    {% call numfield("Max parallel", "concurrency_max_parallel", max_parallel, "1 = strictly sequential", "1") %}
+    {% call textfield("Concurrency key", "concurrency_key", key, "project, repo, workflow") %}
+    {% call numfield("Max CI in flight per repo", "concurrency_max_ci_in_flight_per_repo", max_ci_in_flight_per_repo, "3 default; 0 = no cap", "0") %}
+  </div>
+  <span class="dim" style="font-size: 12px; margin-top: 4px; display: block;">Max parallel is the per-run cap on distinct-key jobs in flight. The comma-separated key names the job fields whose values compose the per-key serialization scope (per-key concurrency is fixed at 1). Max CI in flight per repo defers a pickup, and holds a behind-base branch update, while that many runner PRs on the repo have CI pending; 0 disables both. The defaults (max parallel 1, key <code>project, repo, workflow</code>, cap 3) are omitted from the saved file.</span>
+</div>
 {% endmacro %}
 
 {# `log_token_ref` in both accepted shapes: unset (derived from

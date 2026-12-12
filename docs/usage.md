@@ -178,13 +178,15 @@ will want to know about:
   `limits.budget_warn_fraction` (default 0.80) of the ceiling. See `actions/SCHEMA.md`, "`limits`".
 
 - **New action** (`/actions/new`) is a kind picker: it lists every action kind with a one-line description
-  and a link to its editor. Every native kind (`youtrack`, `closed-issue-summary`) has a structured form at
-  `/actions/new/<kind>`, so no native action has to be hand-written as YAML. `scripted` is **raw YAML only** (its fields are nu snippets, which a form cannot
-  structure); the raw editor is
-  the explicit escape hatch at `/actions/new/raw` and also handles the few advanced fields no form covers. An existing
-  native action's form is at `/actions/<name>/form` (offered from the raw editor, which stays at
-  `/actions/<name>/edit`). Every form saves through the same validation and write path as the raw editor, so a form can
-  never write a file the raw editor would reject; keys no form covers are preserved untouched on save.
+  and a link to its editor. Every native kind (`youtrack`, `closed-issue-summary`) has a structured editor at
+  `/actions/new/<kind>`, so no native action has to be hand-written as YAML. `scripted` is **YAML only** (its fields are nu snippets, which a form cannot
+  structure); the YAML editor is at `/actions/new/raw`. An existing native action opens in its structured editor at
+  `/actions/<name>/edit`, which has a field for every key the action schema accepts. The **YAML editor** button
+  opens the same action as text at `/actions/<name>/edit/yaml`, and the **Structured editor** button there returns,
+  each carrying the unsaved changes without writing the file. A YAML text that fails validation cannot be opened in the
+  structured editor; the switch is refused with the validation message. Both editors save through the same validation
+  and write path, so neither writes a file the other would reject. The scripted-pipeline keys (`env`, `secrets`,
+  `input`, `filter`, `pre`, `post`, `prompt`) are not used by a native action and are preserved untouched on save.
   The two webhook listeners (`webhook-triage`, `webhook-comment`) are not action kinds and are not created
   here: they are configured on the Settings page (Webhook sources, Comment webhook) and appear on the dashboard as
   soon as their section has a source, with no restart.
