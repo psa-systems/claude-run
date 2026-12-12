@@ -28,7 +28,7 @@ use tokio::io::{AsyncBufReadExt, BufReader};
 
 use crate::action::{
     Action, ActionKind, Automerge, ClaudeBlock, Concurrency, ForgejoTarget, GithubTarget, Limits,
-    NativeConfig, YoutrackConfig, YoutrackSource,
+    NativeConfig, OutputBlock, YoutrackConfig, YoutrackSource,
 };
 use crate::api::AppState;
 use crate::claude::ClaudeInvoker;
@@ -131,8 +131,14 @@ pub fn router(api: Arc<AppState>, paths: Paths) -> Router {
         // kept as a permanent redirect that carries the action into the Action
         // filter, so existing links and bookmarks keep working.
         .route("/actions/{name}/events", get(action_events_redirect))
+        // SPEC-4.3.13: the structured editor is the default for a native kind
+        // (the YAML editor for `scripted`); `/edit/yaml` is the YAML editor of every kind.
         .route(
             "/actions/{name}/edit",
+            get(action_form_page).post(action_form_save),
+        )
+        .route(
+            "/actions/{name}/edit/yaml",
             get(action_edit_page).post(action_edit_save),
         )
         // A scripted action's `env` values, from a form.
@@ -141,12 +147,6 @@ pub fn router(api: Arc<AppState>, paths: Paths) -> Router {
         .route(
             "/actions/{name}/env",
             get(redirect_to_action_edit).post(action_env_save),
-        )
-        // Dispatches to the structured editor for the action's own
-        // native kind (raw editor for `scripted`).
-        .route(
-            "/actions/{name}/form",
-            get(action_form_page).post(action_form_save),
         )
         .route("/actions/{name}/export", get(action_export))
         .route("/actions/{name}/delete", post(action_delete))
@@ -3565,6 +3565,10 @@ fn env_fields(env: &std::collections::BTreeMap<String, String>) -> Vec<EnvField>
 #[derive(Deserialize)]
 struct ActionForm {
     yaml: String,
+    /// SPEC-4.3.82: `form` when the Structured editor button submitted the page, so the
+    /// unsaved text opens in that editor instead of being saved.
+    #[serde(default)]
+    switch: Option<String>,
 }
 
 /// Skeleton prefilled into the new-action editor. Validates as-is (name /
@@ -3626,7 +3630,7 @@ fn editor_error(
     message: String,
 ) -> Result<Response, WebError> {
     let (heading, post_url) = match &name {
-        Some(n) if !is_new => (format!("Edit {n}"), format!("/actions/{n}/edit")),
+        Some(n) if !is_new => (format!("Edit {n}"), format!("/actions/{n}/edit/yaml")),
         _ => ("New action".to_string(), "/actions".to_string()),
     };
     let tpl = ActionEditorTpl {
@@ -3667,7 +3671,7 @@ async fn action_edit_page(
     // YAML.
     let (form_url, env) = match crate::action::validate_str(&yaml, &path) {
         Ok(loaded) if loaded.action.native.is_some() => {
-            (Some(format!("/actions/{name}/form")), Vec::new())
+            (Some(format!("/actions/{name}/edit")), Vec::new())
         }
         Ok(loaded) => (None, env_fields(&loaded.action.env)),
         _ => (None, Vec::new()),
@@ -3675,7 +3679,7 @@ async fn action_edit_page(
     let tpl = ActionEditorTpl {
         version: s.api.version,
         heading: format!("Edit {name}"),
-        post_url: format!("/actions/{name}/edit"),
+        post_url: format!("/actions/{name}/edit/yaml"),
         yaml,
         error: None,
         is_new: false,
@@ -3703,6 +3707,9 @@ async fn action_edit_save(
     let Some(path) = indexed_action_path(&s.api.pool, &name).await? else {
         return Ok((StatusCode::NOT_FOUND, format!("unknown action `{name}`")).into_response());
     };
+    if form.switch.as_deref() == Some("form") {
+        return switch_to_structured(&s, Some(name), form.yaml).await;
+    }
     // Validate through the same checks the loader/scanner uses. A broken
     // candidate is rejected inline and the on-disk file is left untouched.
     if let Err(e) = crate::action::validate_str(&form.yaml, &path) {
@@ -3871,6 +3878,9 @@ async fn action_create(
     State(s): State<WebState>,
     Form(form): Form<ActionForm>,
 ) -> Result<Response, WebError> {
+    if form.switch.as_deref() == Some("form") {
+        return switch_to_structured(&s, None, form.yaml).await;
+    }
     let loaded = match crate::action::validate_str(&form.yaml, "<import>") {
         Ok(l) => l,
         Err(e) => return editor_error(s.api.version, true, None, form.yaml, e.to_string()),
@@ -3896,6 +3906,99 @@ async fn action_create(
         .await
         .map_err(WebError::from)?;
     Ok(Redirect::to(&format!("/actions/{}", loaded.action.name)).into_response())
+}
+
+/// SPEC-4.3.82: open the YAML editor on `yaml` without writing it, so a structured editor's
+/// unsaved fields carry over. `name` is `None` for a new action.
+fn yaml_editor_with(
+    s: &WebState,
+    name: Option<String>,
+    yaml: String,
+) -> Result<Response, WebError> {
+    let is_new = name.is_none();
+    let (heading, post_url, form_url) = match &name {
+        Some(n) => (
+            format!("Edit {n}"),
+            format!("/actions/{n}/edit/yaml"),
+            format!("/actions/{n}/edit"),
+        ),
+        None => (
+            "New action".to_string(),
+            "/actions".to_string(),
+            "/actions/new".to_string(),
+        ),
+    };
+    let tpl = ActionEditorTpl {
+        version: s.api.version,
+        heading,
+        post_url,
+        yaml,
+        error: None,
+        is_new,
+        name,
+        form_url: Some(form_url),
+        env_fields: Vec::new(),
+    };
+    Ok(Html(tpl.render().map_err(WebError::from)?).into_response())
+}
+
+/// SPEC-4.3.82 and SPEC-4.3.83: open the structured editor on unsaved YAML text without
+/// writing it. Text that fails `validate_str`, has no structured editor, or holds a key the
+/// form cannot represent is refused and the YAML editor keeps the text.
+async fn switch_to_structured(
+    s: &WebState,
+    name: Option<String>,
+    yaml: String,
+) -> Result<Response, WebError> {
+    let is_new = name.is_none();
+    let label = name.clone().unwrap_or_else(|| "<import>".to_string());
+    let action = match crate::action::validate_str(&yaml, &label) {
+        Ok(l) => l.action,
+        Err(e) => {
+            let msg = format!("cannot open the structured editor: {e}");
+            return editor_error(s.api.version, is_new, name, yaml, msg);
+        }
+    };
+    if let Some(key) = native_forms::unrepresentable(&yaml) {
+        tracing::error!(action = %label, key = %key, "the structured editor cannot represent a key of a valid action");
+        let msg = format!(
+            "cannot open the structured editor: the structured editor cannot represent `{key}`; keep editing the YAML"
+        );
+        return editor_error(s.api.version, is_new, name, yaml, msg);
+    }
+    match &action.native {
+        Some(NativeConfig::Youtrack(_)) => {
+            let Some((form, prompt)) =
+                action_to_youtrack_form(&action).zip(PromptProvenance::of(&action))
+            else {
+                let msg = "cannot open the structured editor: the action is not a youtrack action"
+                    .to_string();
+                return editor_error(s.api.version, is_new, name, yaml, msg);
+            };
+            render_youtrack_editor(s, StatusCode::OK, name, form, None, prompt).await
+        }
+        Some(NativeConfig::ClosedIssueSummary(_)) => {
+            native_forms::edit_page_for_kind(s, name.unwrap_or_default(), &action, is_new).await
+        }
+        None => {
+            let msg = "cannot open the structured editor: a scripted action has none".to_string();
+            editor_error(s.api.version, is_new, name, yaml, msg)
+        }
+    }
+}
+
+/// SPEC-4.3.83: a valid action holds a key the structured editor cannot show. Names the key and
+/// leaves the YAML editor reachable; the key is never dropped or hidden.
+async fn unrepresentable_response(
+    s: &WebState,
+    name: &str,
+    key: &str,
+) -> Result<Response, WebError> {
+    tracing::error!(action = %name, key = %key, "the structured editor cannot represent a key of a valid action");
+    let msg = format!(
+        "the structured editor cannot represent the key `{key}`. This is a defect; edit the action in the YAML editor meanwhile"
+    );
+    action_load_error_response(s, name, &msg).await
 }
 
 /// SPEC-4.3.8 through SPEC-4.3.12: "Export streams the action's own on-disk YAML back as an
@@ -3989,8 +4092,6 @@ struct YoutrackEditorTpl {
     heading: String,
     /// URL the form POSTs to.
     post_url: String,
-    /// URL of the raw-YAML editor for the same action (advanced / fallback).
-    raw_url: String,
     /// Prefilled (or submitted-and-rejected) field values.
     form: YoutrackEditForm,
     /// Stored secret names offered in the `token_ref` dropdowns. Names only -
@@ -4014,7 +4115,14 @@ struct YoutrackEditorTpl {
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default)]
 struct YoutrackEditForm {
+    /// SPEC-4.3.82: `yaml` when the YAML editor button submitted the form, so the
+    /// unsaved fields open in that editor instead of being saved.
+    switch: String,
     name: String,
+    /// Job field that makes two runs the same job (`dedup_key`).
+    dedup_key: String,
+    /// Result file (`output.file`).
+    output_file: String,
     yt_base_url: String,
     yt_token_ref: String,
     yt_query: String,
@@ -4035,6 +4143,10 @@ struct YoutrackEditForm {
     /// override or, when none, the built-in default template (placeholders
     /// literal). Cleared or left equal to the default -> no `prompt` key saved.
     yt_prompt: String,
+    /// `default` or `audit` (`native.youtrack.prompt_preset`).
+    yt_prompt_preset: String,
+    /// The preset the page was rendered with, so an unedited prompt follows a changed preset.
+    yt_prompt_preset_prev: String,
     state_queued: String,
     state_working: String,
     state_code_review: String,
@@ -4048,14 +4160,27 @@ struct YoutrackEditForm {
     /// `"match_forge"` (default), `"require"`, or `"dont_require"`
     /// (`native.youtrack.automerge.branch_up_to_date`).
     automerge_branch_up_to_date: String,
+    /// Seconds `finalize` waits for its PR status read
+    /// (`native.youtrack.automerge.finalize_status_timeout_secs`).
+    automerge_finalize_status_timeout_secs: String,
     fj_base_url: String,
     fj_token_ref: String,
     /// PR-creation strategy: `"branch"` (default) or `"agit"`.
     fj_pr_strategy: String,
-    /// GitHub PAT secret name. The form exposes only `token_ref`;
-    /// `github.hosts` / `github.mcp_endpoint` stay raw-YAML-only and are
-    /// preserved on save.
+    /// GitHub PAT secret name (`native.github.token_ref`).
     github_token_ref: String,
+    /// Comma-separated extra GitHub hosts (`native.github.hosts`).
+    github_hosts: String,
+    /// GitHub MCP endpoint (`native.github.mcp_endpoint`); blank is the default.
+    github_mcp_endpoint: String,
+    /// Privacy options per repository visibility (SPEC-3.3.6): blank leaves the
+    /// block's default, otherwise `true` or `false`.
+    privacy_public_remove_private_references: String,
+    privacy_public_include_system_references: String,
+    privacy_public_include_ac: String,
+    privacy_private_remove_private_references: String,
+    privacy_private_include_system_references: String,
+    privacy_private_include_ac: String,
     workdir_base: String,
     link_template: String,
     /// "", "interval", "cron", or "manual".
@@ -4181,6 +4306,12 @@ fn youtrack_form_defaults() -> YoutrackEditForm {
         yt_audit_project: c.youtrack.audit_project,
         yt_audit_target_type: c.youtrack.audit_target_type,
         yt_prompt: crate::native::youtrack::default_youtrack_prompt(),
+        automerge_finalize_status_timeout_secs: c
+            .youtrack
+            .automerge
+            .finalize_status_timeout_secs
+            .to_string(),
+        github_mcp_endpoint: c.github.mcp_endpoint,
         state_queued: c.youtrack.states.queued,
         state_working: c.youtrack.states.working,
         state_code_review: c.youtrack.states.code_review,
@@ -4203,6 +4334,23 @@ fn youtrack_form_defaults() -> YoutrackEditForm {
     }
 }
 
+/// An optional-boolean privacy option as its form value: blank (the block's default), `true` or `false`.
+fn optional_bool(v: Option<bool>) -> String {
+    v.map(|b| b.to_string()).unwrap_or_default()
+}
+
+/// The inverse of [`optional_bool`]; any other value is rejected rather than read as unset.
+fn parse_optional_bool(label: &str, raw: &str) -> Result<Option<bool>, String> {
+    match raw.trim() {
+        "" => Ok(None),
+        "true" => Ok(Some(true)),
+        "false" => Ok(Some(false)),
+        other => Err(format!(
+            "{label} must be unset, true or false (got `{other}`)"
+        )),
+    }
+}
+
 /// SPEC-4.3.13 through SPEC-4.3.18: "The structured editor only handles the native `kind:
 /// youtrack` action; any other kind redirects to the raw editor instead."
 /// Prefill the form from a loaded action. Returns `None` when the action is
@@ -4216,6 +4364,7 @@ fn action_to_youtrack_form(a: &Action) -> Option<YoutrackEditForm> {
     let n = |o: Option<u32>| o.map(|v| v.to_string()).unwrap_or_default();
     let f = |o: Option<f64>| o.map(|v| v.to_string()).unwrap_or_default();
     Some(YoutrackEditForm {
+        switch: String::new(),
         name: a.name.clone(),
         yt_base_url: s(&yt.youtrack.base_url),
         yt_token_ref: s(&yt.youtrack.token_ref),
@@ -4229,6 +4378,53 @@ fn action_to_youtrack_form(a: &Action) -> Option<YoutrackEditForm> {
             .prompt
             .clone()
             .unwrap_or_else(|| crate::native::youtrack::preset_prompt(yt.youtrack.prompt_preset)),
+        yt_prompt_preset: yt.youtrack.prompt_preset.as_str().to_string(),
+        yt_prompt_preset_prev: yt.youtrack.prompt_preset.as_str().to_string(),
+        automerge_finalize_status_timeout_secs: yt
+            .youtrack
+            .automerge
+            .finalize_status_timeout_secs
+            .to_string(),
+        github_hosts: yt.github.hosts.join(", "),
+        github_mcp_endpoint: yt.github.mcp_endpoint.clone(),
+        dedup_key: s(&a.dedup_key),
+        output_file: s(&a.output.file),
+        privacy_public_remove_private_references: optional_bool(
+            yt.youtrack
+                .privacy
+                .forge
+                .repo
+                .public
+                .remove_private_references,
+        ),
+        privacy_public_include_system_references: optional_bool(
+            yt.youtrack
+                .privacy
+                .forge
+                .repo
+                .public
+                .include_system_references,
+        ),
+        privacy_public_include_ac: optional_bool(yt.youtrack.privacy.forge.repo.public.include_ac),
+        privacy_private_remove_private_references: optional_bool(
+            yt.youtrack
+                .privacy
+                .forge
+                .repo
+                .private
+                .remove_private_references,
+        ),
+        privacy_private_include_system_references: optional_bool(
+            yt.youtrack
+                .privacy
+                .forge
+                .repo
+                .private
+                .include_system_references,
+        ),
+        privacy_private_include_ac: optional_bool(
+            yt.youtrack.privacy.forge.repo.private.include_ac,
+        ),
         state_queued: yt.youtrack.states.queued.clone(),
         state_working: yt.youtrack.states.working.clone(),
         state_code_review: yt.youtrack.states.code_review.clone(),
@@ -4384,9 +4580,18 @@ fn youtrack_form_to_yaml(
     // Blank Assignee box -> no `assignee` key (Assignee untouched);
     // any value is persisted as a literal `yt` assignee argument.
     youtrack.assignee = opt(&form.yt_assignee);
-    // No preset picker in the form: carry `prompt_preset` forward. An invalid value is an
-    // error, since falling back would switch an audit action to the engineering prompt.
-    youtrack.prompt_preset = match map
+    // A blank preset (a client that omits the field) keeps the file's value; any other value
+    // must name a preset, since falling back would switch an audit action to the engineering prompt.
+    let parse_preset =
+        |label: &str, raw: &str| -> Result<Option<crate::action::PromptPreset>, String> {
+            match raw.trim() {
+                "" => Ok(None),
+                t => serde_yaml::from_value::<crate::action::PromptPreset>(Value::from(t))
+                    .map(Some)
+                    .map_err(|e| format!("{label} `{t}` is invalid: {e}")),
+            }
+        };
+    let on_disk_preset = match map
         .get("native")
         .and_then(|n| n.get("youtrack"))
         .and_then(|y| y.get("prompt_preset"))
@@ -4395,11 +4600,16 @@ fn youtrack_form_to_yaml(
             .map_err(|e| format!("native.youtrack.prompt_preset is invalid: {e}"))?,
         None => crate::action::PromptPreset::default(),
     };
-    // Text equal to the action's preset (CRLF-normalized, trimmed) or an empty
-    // box stores no override, so preset improvements still apply.
+    youtrack.prompt_preset =
+        parse_preset("Prompt preset", &form.yt_prompt_preset)?.unwrap_or(on_disk_preset);
+    let rendered_preset = parse_preset("Prompt preset", &form.yt_prompt_preset_prev)?
+        .unwrap_or(youtrack.prompt_preset);
+    // Text equal to the preset the page showed or the one now selected (CRLF-normalized,
+    // trimmed), or an empty box, stores no override, so preset improvements still apply.
     let prompt_norm = form.yt_prompt.replace("\r\n", "\n");
     let prompt_trim = prompt_norm.trim();
     youtrack.prompt = (!prompt_trim.is_empty()
+        && prompt_trim != crate::native::youtrack::preset_prompt(rendered_preset).trim()
         && prompt_trim != crate::native::youtrack::preset_prompt(youtrack.prompt_preset).trim())
     .then(|| prompt_trim.to_string());
     let states = &mut youtrack.states;
@@ -4433,19 +4643,12 @@ fn youtrack_form_to_yaml(
     // resets the (deprecated, ignored) timing fields to their defaults, which
     // is what clears the load-time deprecation warning for an action that
     // still carries non-default values from an older format.
-    // `finalize_status_timeout_secs` is not a form input, so
-    // it is carried forward from the file the way `prompt_preset` is; an
-    // invalid value rejects the save rather than silently resetting it.
-    let finalize_status_timeout_secs = match map
-        .get("native")
-        .and_then(|n| n.get("youtrack"))
-        .and_then(|y| y.get("automerge"))
-        .and_then(|a| a.get("finalize_status_timeout_secs"))
-    {
-        Some(v) => serde_yaml::from_value::<u64>(v.clone()).map_err(|e| {
-            format!("native.youtrack.automerge.finalize_status_timeout_secs is invalid: {e}")
+    // A blank box is the documented default; anything else must be a whole number.
+    let finalize_status_timeout_secs = match form.automerge_finalize_status_timeout_secs.trim() {
+        "" => crate::action::DEFAULT_FINALIZE_STATUS_TIMEOUT_SECS,
+        t => t.parse::<u64>().map_err(|_| {
+            format!("Finalize status timeout (seconds) must be a whole number (got `{t}`)")
         })?,
-        None => crate::action::DEFAULT_FINALIZE_STATUS_TIMEOUT_SECS,
     };
     youtrack.automerge = Automerge {
         enabled: form.is_automerge_enabled(),
@@ -4510,20 +4713,48 @@ fn youtrack_form_to_yaml(
     // Install the repo's git hooks on the clone. The form always sets this
     // explicitly from the checkbox state, matching automerge/dependencies.
     youtrack.install_hooks = form.is_install_hooks();
-    // Preserve a hand-written `github` block. The form exposes only
-    // `token_ref`, so read the existing `native.github` sub-block off the parsed
-    // on-disk action (before we overwrite the `native` key below) to carry its
-    // `hosts` / `mcp_endpoint` forward, then overlay `token_ref` from the form.
-    // Missing block -> defaults; `prune_yaml` still drops an all-default github
-    // block so Forgejo-only actions write no `github`. An unparsable
-    // block is a form error, matching the numeric-limit fields below, rather
-    // than a silent reset that drops `hosts` / `mcp_endpoint`.
-    let mut github = match map.get("native").and_then(|n| n.get("github")).cloned() {
-        Some(g) => serde_yaml::from_value::<GithubTarget>(g)
-            .map_err(|e| format!("native.github is invalid: {e}"))?,
-        None => GithubTarget::default(),
+    // Privacy options (SPEC-3.3.6): a blank select leaves that option at its block default.
+    let tri = |label: &str, raw: &str| parse_optional_bool(label, raw);
+    youtrack.privacy = crate::action::Privacy {
+        forge: crate::action::PrivacyForge {
+            repo: crate::action::PrivacyRepo {
+                public: crate::action::PrivacyOverrides {
+                    remove_private_references: tri(
+                        "Public: remove private references",
+                        &form.privacy_public_remove_private_references,
+                    )?,
+                    include_system_references: tri(
+                        "Public: include system references",
+                        &form.privacy_public_include_system_references,
+                    )?,
+                    include_ac: tri("Public: include AC", &form.privacy_public_include_ac)?,
+                },
+                private: crate::action::PrivacyOverrides {
+                    remove_private_references: tri(
+                        "Private: remove private references",
+                        &form.privacy_private_remove_private_references,
+                    )?,
+                    include_system_references: tri(
+                        "Private: include system references",
+                        &form.privacy_private_include_system_references,
+                    )?,
+                    include_ac: tri("Private: include AC", &form.privacy_private_include_ac)?,
+                },
+            },
+        },
     };
-    github.token_ref = opt(&form.github_token_ref);
+    let github = GithubTarget {
+        hosts: form
+            .github_hosts
+            .split(',')
+            .map(str::trim)
+            .filter(|h| !h.is_empty())
+            .map(str::to_string)
+            .collect(),
+        mcp_endpoint: opt(&form.github_mcp_endpoint)
+            .unwrap_or_else(|| GithubTarget::default().mcp_endpoint),
+        token_ref: opt(&form.github_token_ref),
+    };
     let native = YoutrackConfig {
         youtrack,
         forgejo: ForgejoTarget {
@@ -4678,7 +4909,16 @@ fn youtrack_form_to_yaml(
     // Scalars that drop out of the file when cleared.
     set_scalar_or_remove(map, "workdir_base", opt(&form.workdir_base));
     set_scalar_or_remove(map, "link_template", opt(&form.link_template));
+    set_scalar_or_remove(map, "dedup_key", opt(&form.dedup_key));
     map.insert(Value::from("enabled"), Value::from(form.is_enabled()));
+    let output = OutputBlock {
+        file: opt(&form.output_file),
+    };
+    set_or_remove(
+        map,
+        "output",
+        prune_yaml(serde_yaml::to_value(&output).map_err(|e| e.to_string())?),
+    );
 
     serde_yaml::to_string(&base).map_err(|e| e.to_string())
 }
@@ -4784,23 +5024,17 @@ async fn render_youtrack_editor(
     prompt: PromptProvenance,
 ) -> Result<Response, WebError> {
     let secrets = token_ref_options(s, &form).await?;
-    let (heading, post_url, raw_url) = match &name {
-        Some(n) => (
-            format!("Edit {n}"),
-            format!("/actions/{n}/form"),
-            format!("/actions/{n}/edit"),
-        ),
+    let (heading, post_url) = match &name {
+        Some(n) => (format!("Edit {n}"), format!("/actions/{n}/edit")),
         None => (
             "New YouTrack action".to_string(),
             "/actions/new/youtrack".to_string(),
-            "/actions/new/raw".to_string(),
         ),
     };
     let tpl = YoutrackEditorTpl {
         version: s.api.version,
         heading,
         post_url,
-        raw_url,
         form,
         secrets,
         error,
@@ -4811,13 +5045,9 @@ async fn render_youtrack_editor(
     Ok((status, Html(tpl.render().map_err(WebError::from)?)).into_response())
 }
 
-/// SPEC-4.3.13 through SPEC-4.3.18: "`/actions/{name}/form` renders the structured editor
-/// matching the action's own native config; an action with no structured
-/// editor (`scripted`, or a file that no longer parses) falls back to the
-/// raw editor." `/actions/:name/form` for any kind. Renders the structured
-/// editor matching the action's own native config; an action with no structured
-/// editor (`scripted`, or a file that no longer parses) falls back to the raw
-/// editor.
+/// SPEC-4.3.13 and SPEC-4.3.81: `GET /actions/{name}/edit` for any kind. Renders the structured
+/// editor matching the action's own native config. An action with no structured editor
+/// (`scripted`) is served the YAML editor; a file that no longer parses gets the shared 422.
 async fn action_form_page(
     State(s): State<WebState>,
     AxumPath(name): AxumPath<String>,
@@ -4830,7 +5060,7 @@ async fn action_form_page(
     }
     let action = match native_forms::indexed_action(&s, &name).await? {
         native_forms::IndexedAction::NotIndexed => {
-            return Ok(Redirect::to(&format!("/actions/{name}/edit")).into_response())
+            return Ok(Redirect::to(&format!("/actions/{name}/edit/yaml")).into_response())
         }
         native_forms::IndexedAction::Invalid(msg) => {
             return action_load_error_response(&s, &name, &msg).await
@@ -4839,7 +5069,9 @@ async fn action_form_page(
     };
     match action.native {
         Some(NativeConfig::Youtrack(_)) => youtrack_edit_page(State(s), AxumPath(name)).await,
-        _ => native_forms::edit_page_for_kind(&s, name, &action).await,
+        Some(_) => native_forms::edit_page_for_kind(&s, name, &action, false).await,
+        // SPEC-4.3.13: a kind with no structured editor serves the YAML editor at `/edit` too.
+        None => action_edit_page(State(s), AxumPath(name)).await,
     }
 }
 
@@ -4863,7 +5095,7 @@ async fn action_form_save(
     }
     let (path, action) = match native_forms::indexed_action(&s, &name).await? {
         native_forms::IndexedAction::NotIndexed => {
-            return Ok(Redirect::to(&format!("/actions/{name}/edit")).into_response())
+            return Ok(Redirect::to(&format!("/actions/{name}/edit/yaml")).into_response())
         }
         native_forms::IndexedAction::Invalid(msg) => {
             return action_load_error_response(&s, &name, &msg).await
@@ -4884,7 +5116,20 @@ async fn action_form_save(
             };
             youtrack_edit_save(State(s), AxumPath(name), Form(form)).await
         }
-        _ => native_forms::edit_save_for_kind(&s, name, &path, &action, &body).await,
+        Some(_) => native_forms::edit_save_for_kind(&s, name, &path, &action, &body).await,
+        None => {
+            let form: ActionForm = match serde_urlencoded::from_bytes(&body) {
+                Ok(f) => f,
+                Err(e) => {
+                    return Ok((
+                        StatusCode::BAD_REQUEST,
+                        format!("malformed form submission: {e}"),
+                    )
+                        .into_response())
+                }
+            };
+            action_edit_save(State(s), AxumPath(name), Form(form)).await
+        }
     }
 }
 
@@ -4902,10 +5147,10 @@ async fn youtrack_new_page(State(s): State<WebState>) -> Result<Response, WebErr
 }
 
 /// SPEC-4.3.13 through SPEC-4.3.18: "The structured edit page names why a file no longer parses
-/// and links to the raw editor (422) instead of redirecting there with no
+/// and links to the YAML editor (422) instead of redirecting there with no
 /// explanation; a file that validates but is not a youtrack action still
 /// redirects, since it simply has no structured form." The
-/// `/actions/{name}/form` youtrack edit page.
+/// `/actions/{name}/edit` youtrack edit page.
 async fn youtrack_edit_page(
     State(s): State<WebState>,
     AxumPath(name): AxumPath<String>,
@@ -4925,8 +5170,11 @@ async fn youtrack_edit_page(
     let Some((form, prompt)) =
         action_to_youtrack_form(&loaded.action).zip(PromptProvenance::of(&loaded.action))
     else {
-        return Ok(Redirect::to(&format!("/actions/{name}/edit")).into_response());
+        return Ok(Redirect::to(&format!("/actions/{name}/edit/yaml")).into_response());
     };
+    if let Some(e) = native_forms::unrepresentable(&yaml) {
+        return unrepresentable_response(&s, &name, &e).await;
+    }
     render_youtrack_editor(&s, StatusCode::OK, Some(name), form, None, prompt).await
 }
 
@@ -4964,8 +5212,8 @@ struct ActionLoadErrorTpl {
 
 /// SPEC-4.3.13 through SPEC-4.3.18: "An unparsable on-disk base never becomes an empty mapping
 /// for the save: that would drop every key the form does not show, so it
-/// is rejected inline instead, naming the raw editor as the fix." The
-/// `/actions/{name}/form` youtrack save handler.
+/// is rejected inline instead, naming the YAML editor as the fix." The
+/// `/actions/{name}/edit` youtrack save handler.
 async fn youtrack_edit_save(
     State(s): State<WebState>,
     AxumPath(name): AxumPath<String>,
@@ -5010,6 +5258,9 @@ async fn youtrack_edit_save(
             .await
         }
     };
+    if form.switch == "yaml" {
+        return yaml_editor_with(&s, Some(name), yaml);
+    }
     let loaded = match crate::action::validate_str(&yaml, &path) {
         Ok(l) => l,
         Err(e) => {
@@ -5055,6 +5306,9 @@ async fn youtrack_create(
             .await
         }
     };
+    if form.switch == "yaml" {
+        return yaml_editor_with(&s, None, yaml);
+    }
     let loaded = match crate::action::validate_str(&yaml, "<import>") {
         Ok(l) => l,
         Err(e) => {
@@ -11667,6 +11921,7 @@ mod tests {
                 AxumPath("youtrack".to_string()),
                 Form(ActionForm {
                     yaml: new_yaml.to_string(),
+                    switch: None,
                 }),
             )
             .await
@@ -11697,6 +11952,7 @@ mod tests {
                 AxumPath("youtrack".to_string()),
                 Form(ActionForm {
                     yaml: bad.to_string(),
+                    switch: None,
                 }),
             )
             .await
@@ -11843,6 +12099,7 @@ mod tests {
                 State(s.clone()),
                 Form(ActionForm {
                     yaml: yaml.to_string(),
+                    switch: None,
                 }),
             )
             .await
@@ -11864,6 +12121,7 @@ mod tests {
                 State(s.clone()),
                 Form(ActionForm {
                     yaml: bad.to_string(),
+                    switch: None,
                 }),
             )
             .await
@@ -12292,44 +12550,27 @@ mod tests {
         }
 
         #[test]
-        fn github_block_preserved_on_save() {
-            // No-wipe regression: an action whose YAML carries a full github
-            // block survives a structured-form save with hosts and
-            // mcp_endpoint intact; only token_ref is touched by the form.
-            let base: serde_yaml::Value = serde_yaml::from_str(
-                "name: yt\nkind: youtrack\nnative:\n  github:\n    token_ref: gh-old\n    hosts:\n      - ghe.example.com\n    mcp_endpoint: https://ghe.example.com/mcp/\n",
-            )
-            .unwrap();
-            let mut f = super::super::youtrack_form_defaults();
-            f.name = "yt".to_string();
+        fn github_block_round_trips_through_the_form() {
+            // The form owns every `native.github` key, so a prefilled save keeps
+            // the hosts and the MCP endpoint along with the token.
+            let yaml = "name: yt\nkind: youtrack\nnative:\n  github:\n    token_ref: gh-old\n    hosts:\n      - ghe.example.com\n      - ghe2.example.com\n    mcp_endpoint: https://ghe.example.com/mcp/\n";
+            let loaded = crate::action::validate_str(yaml, "<test>").unwrap();
+            let mut f = action_to_youtrack_form(&loaded.action).unwrap();
             f.github_token_ref = "gh-new".to_string();
-            let yaml = youtrack_form_to_yaml(base, &f).unwrap();
-            let loaded = crate::action::validate_str(&yaml, "<test>").unwrap();
+            let saved = youtrack_form_to_yaml(empty_base(), &f).unwrap();
+            let loaded = crate::action::validate_str(&saved, "<test>").unwrap();
             let crate::action::NativeConfig::Youtrack(yt) = loaded.action.native.unwrap() else {
                 panic!("expected youtrack native config");
             };
             assert_eq!(yt.github.token_ref.as_deref(), Some("gh-new"));
-            assert_eq!(yt.github.hosts, vec!["ghe.example.com".to_string()]);
-            assert_eq!(yt.github.mcp_endpoint, "https://ghe.example.com/mcp/");
-        }
-
-        #[test]
-        fn github_block_unparsable_is_a_form_error_not_a_silent_reset() {
-            // An unparsable native.github block must not be replaced with
-            // defaults on save (which would silently drop hosts / mcp_endpoint);
-            // it is a form error naming native.github, matching the
-            // numeric-limit fields' error shape.
-            let base: serde_yaml::Value = serde_yaml::from_str(
-                "name: yt\nkind: youtrack\nnative:\n  github:\n    hosts: not-a-list\n",
-            )
-            .unwrap();
-            let mut f = super::super::youtrack_form_defaults();
-            f.name = "yt".to_string();
-            let err = youtrack_form_to_yaml(base, &f).unwrap_err();
-            assert!(
-                err.contains("native.github"),
-                "error should name native.github: {err}"
+            assert_eq!(
+                yt.github.hosts,
+                vec![
+                    "ghe.example.com".to_string(),
+                    "ghe2.example.com".to_string()
+                ]
             );
+            assert_eq!(yt.github.mcp_endpoint, "https://ghe.example.com/mcp/");
         }
 
         #[test]
@@ -12560,9 +12801,8 @@ mod tests {
 
         #[test]
         fn automerge_form_save_keeps_finalize_status_timeout() {
-            // The finalize status timeout is raw-YAML-only, so a
-            // structured-form save carries it forward from the file on disk
-            // instead of resetting it to the default.
+            // The finalize status timeout has a form field, so a prefilled
+            // save writes the loaded value back instead of resetting it.
             let yaml = "name: yt\nkind: youtrack\nnative:\n  youtrack:\n    automerge:\n      enabled: true\n      finalize_status_timeout_secs: 3\n";
             let base: serde_yaml::Value = serde_yaml::from_str(yaml).unwrap();
             let loaded = crate::action::validate_str(yaml, "<test>").unwrap();
@@ -12585,8 +12825,7 @@ mod tests {
             let tpl = super::super::YoutrackEditorTpl {
                 version: "test",
                 heading: "Edit yt".to_string(),
-                post_url: "/actions/yt/form".to_string(),
-                raw_url: "/actions/yt/edit".to_string(),
+                post_url: "/actions/yt/edit".to_string(),
                 form: super::super::youtrack_form_defaults(),
                 secrets: Vec::new(),
                 error: None,
@@ -12662,8 +12901,7 @@ mod tests {
             let tpl = super::super::YoutrackEditorTpl {
                 version: "test",
                 heading: "Edit yt".to_string(),
-                post_url: "/actions/yt/form".to_string(),
-                raw_url: "/actions/yt/edit".to_string(),
+                post_url: "/actions/yt/edit".to_string(),
                 form,
                 secrets: Vec::new(),
                 error: None,
@@ -12901,35 +13139,6 @@ mod tests {
             assert!(written.contains("-Resolved AI Agent: Ready"));
         }
 
-        /// Saving over an action whose `native.github` block does not parse is
-        /// refused (422, naming `native.github`) and the file on disk is left
-        /// exactly as it was, not silently rewritten with defaults.
-        #[tokio::test]
-        async fn youtrack_edit_save_rejects_unparsable_github_block() {
-            let tmp = tempfile::tempdir().unwrap();
-            let s = web_state(tmp.path()).await;
-            let actions = s.paths.actions_dir();
-            std::fs::create_dir_all(&actions).unwrap();
-            let file = actions.join("yt.yml");
-            let original = "name: yt\nkind: youtrack\nnative:\n  github:\n    hosts: not-a-list\n";
-            std::fs::write(&file, original).unwrap();
-            index_action(&s.api.pool, "yt", file.to_str().unwrap()).await;
-
-            let resp = youtrack_edit_save(
-                State(s.clone()),
-                AxumPath("yt".to_string()),
-                Form(filled_form()),
-            )
-            .await
-            .unwrap()
-            .into_response();
-
-            assert_eq!(resp.status(), StatusCode::UNPROCESSABLE_ENTITY);
-            let body = body_string(resp).await;
-            assert!(body.contains("native.github"), "{body}");
-            assert_eq!(std::fs::read_to_string(&file).unwrap(), original);
-        }
-
         #[tokio::test]
         async fn youtrack_edit_save_redirects_to_renamed_action() {
             let tmp = tempfile::tempdir().unwrap();
@@ -13132,11 +13341,11 @@ mod tests {
                 .unwrap()
                 .into_response();
 
-            // Not a youtrack action -> redirect to the raw editor.
+            // Not a youtrack action -> redirect to the YAML editor.
             assert_eq!(resp.status(), StatusCode::SEE_OTHER);
             assert_eq!(
                 resp.headers().get("location").unwrap(),
-                "/actions/scripted/edit"
+                "/actions/scripted/edit/yaml"
             );
         }
 
@@ -13161,10 +13370,10 @@ mod tests {
 
             assert_eq!(resp.status(), StatusCode::UNPROCESSABLE_ENTITY);
             let body = body_string(resp).await;
-            assert!(body.contains("/actions/broken/edit"));
+            assert!(body.contains("/actions/broken/edit/yaml"));
         }
 
-        /// The same treatment via the real `/actions/:name/form` route, which
+        /// The same treatment via the real `/actions/:name/edit` route, which
         /// is where the browser actually lands.
         #[tokio::test]
         async fn action_form_page_shows_422_for_a_file_that_fails_to_validate() {
@@ -13183,7 +13392,7 @@ mod tests {
 
             assert_eq!(resp.status(), StatusCode::UNPROCESSABLE_ENTITY);
             let body = body_string(resp).await;
-            assert!(body.contains("/actions/broken/edit"));
+            assert!(body.contains("/actions/broken/edit/yaml"));
         }
 
         // ---- synthetic webhook action ---------------------------------------
@@ -14641,7 +14850,7 @@ mod tests {
         // ---- structured editors for every native kind ----------------------
         //
         // `/actions/new` is a kind picker, every native kind has a form at
-        // `/actions/new/<kind>`, and `/actions/:name/form` dispatches to the
+        // `/actions/new/<kind>`, and `/actions/:name/edit` dispatches to the
         // editor matching the action's own kind. Saves run through the same
         // `validate_str` + write path as the raw editor.
 
@@ -14685,7 +14894,7 @@ mod tests {
                 );
             }
             // Every native kind links to its structured form; scripted and the
-            // paste-YAML escape hatch both point at the raw editor.
+            // paste-YAML escape hatch both point at the YAML editor.
             assert!(body.contains("/actions/new/youtrack"));
             assert!(body.contains("/actions/new/closed-issue-summary"));
             assert!(body.contains("/actions/new/raw"));
@@ -14757,8 +14966,6 @@ mod tests {
             for (resp, kind, post_url, fields) in cases {
                 assert_eq!(resp.status(), StatusCode::OK, "{kind}");
                 let body = body_string(resp).await;
-                // `closed-issue-summary` runs no agent session, so it exposes no
-                // claude block; every other input is required.
                 for field in fields.into_iter().chain(COMMON_INPUTS) {
                     assert!(
                         body.contains(&format!("name=\"{field}\"")),
@@ -14766,8 +14973,8 @@ mod tests {
                     );
                 }
                 assert!(body.contains(post_url), "{post_url} missing");
-                // Every form offers the raw editor as the escape hatch.
-                assert!(body.contains("/actions/new/raw"), "{kind}");
+                // Every form offers the YAML editor, carrying its unsaved state.
+                assert!(body.contains("name=\"switch\" value=\"yaml\""), "{kind}");
             }
         }
 
@@ -14841,7 +15048,7 @@ mod tests {
         }
 
         #[tokio::test]
-        async fn action_form_page_falls_back_to_raw_for_scripted() {
+        async fn action_form_page_serves_the_yaml_editor_for_scripted() {
             let tmp = tempfile::tempdir().unwrap();
             let s = web_state(tmp.path()).await;
             seed_action(
@@ -14853,11 +15060,12 @@ mod tests {
             let resp = action_form_page(State(s.clone()), AxumPath("scripted".to_string()))
                 .await
                 .unwrap();
-            assert_eq!(resp.status(), StatusCode::SEE_OTHER);
-            assert_eq!(
-                resp.headers().get("location").unwrap(),
-                "/actions/scripted/edit"
-            );
+            // A kind with no structured editor serves the YAML editor at `/edit`.
+            assert_eq!(resp.status(), StatusCode::OK);
+            let body = body_string(resp).await;
+            assert!(body.contains("<textarea"), "{body}");
+            assert!(body.contains("/actions/scripted/edit/yaml"), "{body}");
+            assert!(!body.contains("value=\"form\""), "{body}");
         }
 
         #[tokio::test]
@@ -14968,8 +15176,12 @@ mod tests {
                 )
                 .await;
                 assert!(
-                    body.contains(&format!("/actions/{name}/form")),
-                    "{name}: no structured-editor link: {body}"
+                    body.contains("name=\"switch\" value=\"form\""),
+                    "{name}: no structured-editor button: {body}"
+                );
+                assert!(
+                    body.contains(&format!("/actions/{name}/edit/yaml")),
+                    "{name}: the form must post to the YAML save route: {body}"
                 );
             }
         }
@@ -14990,7 +15202,7 @@ mod tests {
                     .unwrap(),
             )
             .await;
-            assert!(!body.contains("/actions/scripted/form"), "{body}");
+            assert!(!body.contains("value=\"form\""), "{body}");
         }
     }
 
