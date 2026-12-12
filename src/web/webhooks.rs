@@ -6484,6 +6484,7 @@ async fn post_branch_updated_push_comment(
             run_id: None,
             started: None,
             progress: Some(&progress),
+            system_references: true,
         };
         // A directory scoped to this one call, not the bare shared
         // `std::env::temp_dir()`: `push_comment::post` names its

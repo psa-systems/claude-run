@@ -281,20 +281,16 @@ pub struct YoutrackSource {
     /// verification gate and CI, which still run unconditionally.
     #[serde(skip_serializing_if = "is_true")]
     pub install_hooks: bool,
-    /// Allow a bare tracker key (`[A-Z][A-Z0-9]*-[0-9]+`) into this repo's
-    /// branch name, commit messages, or PR title/body. Enabled by default
-    /// (today's behavior, unchanged). Set `false` for an action whose
-    /// target repo is public: every
-    /// checkpoint push and the final PR open then scans the branch name,
-    /// every commit on the branch ahead of base, and the PR title/body for
-    /// a bare tracker key first; a hit aborts the run and parks the issue
-    /// Needs Review naming the offending text, instead of publishing it.
-    /// The triggering issue still gets its PR link through the runner's own
-    /// YouTrack comment, and CI-fix escalation still finds the owning issue
-    /// through the `agent_pull_requests.issue_key` column, so neither needs
-    /// the key to appear in repo text.
-    #[serde(skip_serializing_if = "is_true")]
-    pub repo_tracker_refs: bool,
+    /// SPEC-3.3.6: what a run may write into the target repository's public text,
+    /// per repository visibility (`privacy.forge.repo.{public,private}`).
+    #[serde(skip_serializing_if = "Privacy::is_default")]
+    pub privacy: Privacy,
+    /// SPEC-3.3.27: the visibility the run resolved for its target repository.
+    /// Runtime only, never read from or written to YAML. An unresolved source
+    /// (a test or the editor) reads as private; the per-job pipeline always
+    /// resolves it before a prompt is built.
+    #[serde(skip)]
+    pub repo_visibility: RepoVisibility,
 }
 
 impl Default for YoutrackSource {
@@ -315,7 +311,8 @@ impl Default for YoutrackSource {
             dependencies: Dependencies::default(),
             tags: Tags::default(),
             install_hooks: true,
-            repo_tracker_refs: true,
+            privacy: Privacy::default(),
+            repo_visibility: RepoVisibility::default(),
         }
     }
 }
@@ -465,6 +462,140 @@ fn default_recheck_timeout() -> String {
 
 fn default_block_on() -> Vec<String> {
     vec!["depends on".to_string(), "parent for".to_string()]
+}
+
+/// SPEC-3.3.27: the target repository's visibility as the run resolved it.
+/// `Unknown` is a failed check and uses the `public` block.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum RepoVisibility {
+    Public,
+    #[default]
+    Private,
+    Unknown,
+}
+
+/// SPEC-3.3.6: the three privacy options of one visibility block, resolved
+/// against that block's defaults.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PrivacyBlock {
+    pub remove_private_references: bool,
+    pub include_system_references: bool,
+    pub include_ac: bool,
+}
+
+impl PrivacyBlock {
+    /// SPEC-3.3.6 defaults for a public (or unknown) repository.
+    pub const PUBLIC_DEFAULTS: Self = Self {
+        remove_private_references: true,
+        include_system_references: false,
+        include_ac: false,
+    };
+    /// SPEC-3.3.6 defaults for a private repository.
+    pub const PRIVATE_DEFAULTS: Self = Self {
+        remove_private_references: false,
+        include_system_references: true,
+        include_ac: true,
+    };
+}
+
+/// One visibility block as written in YAML: only the keys the operator set,
+/// so a partial block keeps that block's own SPEC-3.3.6 defaults.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct PrivacyOverrides {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub remove_private_references: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub include_system_references: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub include_ac: Option<bool>,
+}
+
+impl PrivacyOverrides {
+    fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+
+    /// The block's effective values: each set key wins, the rest come from `base`.
+    pub fn resolve(&self, base: PrivacyBlock) -> PrivacyBlock {
+        PrivacyBlock {
+            remove_private_references: self
+                .remove_private_references
+                .unwrap_or(base.remove_private_references),
+            include_system_references: self
+                .include_system_references
+                .unwrap_or(base.include_system_references),
+            include_ac: self.include_ac.unwrap_or(base.include_ac),
+        }
+    }
+}
+
+/// SPEC-3.3.6: the `public` and `private` blocks.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct PrivacyRepo {
+    #[serde(skip_serializing_if = "PrivacyOverrides::is_default")]
+    pub public: PrivacyOverrides,
+    #[serde(skip_serializing_if = "PrivacyOverrides::is_default")]
+    pub private: PrivacyOverrides,
+}
+
+impl PrivacyRepo {
+    fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
+/// SPEC-3.3.6: `privacy.forge`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct PrivacyForge {
+    #[serde(skip_serializing_if = "PrivacyRepo::is_default")]
+    pub repo: PrivacyRepo,
+}
+
+impl PrivacyForge {
+    fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
+/// SPEC-3.3.6: the `privacy` block of `native.youtrack`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Privacy {
+    #[serde(skip_serializing_if = "PrivacyForge::is_default")]
+    pub forge: PrivacyForge,
+}
+
+impl Privacy {
+    fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+
+    /// SPEC-3.3.27: the block a run uses for `visibility`. A public or unknown
+    /// repository uses `public`, a private one `private`.
+    pub fn block(&self, visibility: RepoVisibility) -> PrivacyBlock {
+        match visibility {
+            RepoVisibility::Private => self
+                .forge
+                .repo
+                .private
+                .resolve(PrivacyBlock::PRIVATE_DEFAULTS),
+            RepoVisibility::Public | RepoVisibility::Unknown => self
+                .forge
+                .repo
+                .public
+                .resolve(PrivacyBlock::PUBLIC_DEFAULTS),
+        }
+    }
+}
+
+impl YoutrackSource {
+    /// SPEC-3.3.6 and SPEC-3.3.27: the privacy block this run's resolved visibility selects.
+    pub fn privacy_block(&self) -> PrivacyBlock {
+        self.privacy.block(self.repo_visibility)
+    }
 }
 
 /// Tag names written alongside an AI Agent value.
@@ -1590,47 +1721,88 @@ native:
         assert_eq!(cfg.youtrack, back);
     }
 
-    #[test]
-    fn youtrack_repo_tracker_refs_defaults_to_true_when_absent() {
-        // A youtrack config with no `repo_tracker_refs` key deserializes to
-        // the enabled default, so existing actions keep today's behavior.
-        let raw = "name: yt\nkind: youtrack\nnative:\n  youtrack: {}\n";
+    fn youtrack_cfg(raw: &str) -> YoutrackSource {
         let loaded = validate_str(raw, "<candidate>").unwrap();
         let Some(NativeConfig::Youtrack(cfg)) = loaded.action.native else {
             panic!("expected youtrack native config");
         };
-        assert!(cfg.youtrack.repo_tracker_refs);
+        cfg.youtrack
     }
 
+    /// SPEC-3.3.6: the defaults table, for both blocks.
     #[test]
-    fn youtrack_repo_tracker_refs_default_is_omitted_on_serialize() {
-        let src = YoutrackSource::default();
-        let yaml = serde_yaml::to_string(&src).unwrap();
-        assert!(
-            !yaml.contains("repo_tracker_refs"),
-            "default repo_tracker_refs must be omitted from serialized YAML, got:\n{yaml}"
+    fn privacy_defaults_follow_the_spec_table() {
+        let src = youtrack_cfg("name: yt\nkind: youtrack\nnative:\n  youtrack: {}\n");
+        assert_eq!(
+            src.privacy.block(RepoVisibility::Public),
+            PrivacyBlock {
+                remove_private_references: true,
+                include_system_references: false,
+                include_ac: false,
+            }
+        );
+        assert_eq!(
+            src.privacy.block(RepoVisibility::Private),
+            PrivacyBlock {
+                remove_private_references: false,
+                include_system_references: true,
+                include_ac: true,
+            }
+        );
+    }
+
+    /// SPEC-3.3.27: an unknown visibility uses the public block.
+    #[test]
+    fn unknown_visibility_uses_the_public_block() {
+        let p = Privacy::default();
+        assert_eq!(
+            p.block(RepoVisibility::Unknown),
+            p.block(RepoVisibility::Public)
         );
     }
 
     #[test]
-    fn youtrack_repo_tracker_refs_false_round_trips_through_yaml() {
+    fn privacy_default_is_omitted_on_serialize() {
+        let yaml = serde_yaml::to_string(&YoutrackSource::default()).unwrap();
+        assert!(!yaml.contains("privacy"), "got:\n{yaml}");
+        assert!(!yaml.contains("repo_visibility"), "got:\n{yaml}");
+    }
+
+    /// A partial block keeps its own block's defaults for the unset keys, and
+    /// the set values round-trip through YAML.
+    #[test]
+    fn privacy_non_default_values_round_trip_and_keep_the_other_defaults() {
         let raw = "\
 name: yt
 kind: youtrack
 native:
   youtrack:
-    repo_tracker_refs: false
+    privacy:
+      forge:
+        repo:
+          public:
+            include_ac: true
+          private:
+            remove_private_references: true
 ";
-        let loaded = validate_str(raw, "<candidate>").unwrap();
-        let Some(NativeConfig::Youtrack(cfg)) = loaded.action.native else {
-            panic!("expected youtrack native config");
-        };
-        assert!(!cfg.youtrack.repo_tracker_refs);
+        let src = youtrack_cfg(raw);
+        let public = src.privacy.block(RepoVisibility::Public);
+        assert!(public.include_ac && public.remove_private_references);
+        assert!(!public.include_system_references);
+        let private = src.privacy.block(RepoVisibility::Private);
+        assert!(private.remove_private_references);
+        assert!(private.include_system_references && private.include_ac);
 
-        let yaml = serde_yaml::to_string(&cfg.youtrack).unwrap();
-        assert!(yaml.contains("repo_tracker_refs: false"));
+        let yaml = serde_yaml::to_string(&src).unwrap();
+        assert!(!yaml.contains("include_system_references"), "{yaml}");
         let back: YoutrackSource = serde_yaml::from_str(&yaml).unwrap();
-        assert_eq!(cfg.youtrack, back);
+        assert_eq!(src, back);
+    }
+
+    #[test]
+    fn privacy_rejects_an_unknown_key() {
+        let raw = "name: yt\nkind: youtrack\nnative:\n  youtrack:\n    privacy:\n      forge:\n        repo:\n          public:\n            bogus: true\n";
+        assert!(validate_str(raw, "<candidate>").is_err());
     }
 
     #[test]
