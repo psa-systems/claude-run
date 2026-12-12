@@ -401,35 +401,47 @@ async fn load_rows_where(pool: &DbPool, action: Option<&str>, key: &str) -> Resu
         "SELECT attempt, kind, label, stage, started_at, ended_at, ok, detail FROM attempt_steps \
          WHERE job_key = ? ORDER BY attempt, started_at, seq"
     };
-    let mut query = sqlx::query_as::<_, (i64, String, String, String, String, String, i64, Option<String>)>(
-        sqlx::AssertSqlSafe(crate::db::q(pool, sql).into_owned()),
-    );
+    let mut query = sqlx::query_as::<
+        _,
+        (
+            i64,
+            String,
+            String,
+            String,
+            String,
+            String,
+            i64,
+            Option<String>,
+        ),
+    >(sqlx::AssertSqlSafe(crate::db::q(pool, sql).into_owned()));
     if let Some(action) = action {
         query = query.bind(action);
     }
     let raw = query.bind(key).fetch_all(pool).await?;
     raw.into_iter()
-        .map(|(attempt, kind, label, stage, started, ended, ok, detail)| {
-            let parse = |what: &str, v: &str| {
-                DateTime::parse_from_rfc3339(v)
-                    .map(|t| t.with_timezone(&Utc))
-                    .map_err(|e| {
-                        Error::Other(anyhow::anyhow!(
+        .map(
+            |(attempt, kind, label, stage, started, ended, ok, detail)| {
+                let parse = |what: &str, v: &str| {
+                    DateTime::parse_from_rfc3339(v)
+                        .map(|t| t.with_timezone(&Utc))
+                        .map_err(|e| {
+                            Error::Other(anyhow::anyhow!(
                             "attempt_steps row for {key} attempt {attempt}: bad {what} {v:?}: {e}"
                         ))
-                    })
-            };
-            Ok(StepRow {
-                attempt,
-                kind,
-                label,
-                stage,
-                started_at: parse("started_at", &started)?,
-                ended_at: parse("ended_at", &ended)?,
-                ok: ok != 0,
-                detail,
-            })
-        })
+                        })
+                };
+                Ok(StepRow {
+                    attempt,
+                    kind,
+                    label,
+                    stage,
+                    started_at: parse("started_at", &started)?,
+                    ended_at: parse("ended_at", &ended)?,
+                    ok: ok != 0,
+                    detail,
+                })
+            },
+        )
         .collect()
 }
 
