@@ -948,7 +948,8 @@ PR comment "/claude ..." -> webhook -> authorize -> claude session -> push withi
    | review fail marker, audit action, follow-up not filed                                             | `Needs Review`                                                               | findings, the filing failure                                                                                               |
    | review gave no verdict (the review session modified the workdir, timed out, or printed no marker) | one fresh review session is run; if it also gives no verdict, `Needs Review` | both causes                                                                                                                |
    | push rejected, remote diverged                                                                    | one conflict-resolution pass (item 4); on failure `Needs Review`             | conflicting files, both SHAs                                                                                               |
-   | push or PR create failed, other cause                                                             | `Queued` below the attempt cap, else `Failed`                                | redacted git error                                                                                                         |
+   | push or PR create failed, other cause, not a repeat (item 10)                                     | `Queued` below the attempt cap, else `Failed`                                | redacted git error                                                                                                         |
+   | push or PR create failed, and the previous attempt failed the same way (item 10)                  | `Needs Review`                                                               | the repeated cause, both attempt numbers, and the one action a person must take                                            |
    | timeout or cancel with commits                                                                    | `Needs Review`                                                               | limit, last step, PR link                                                                                                  |
    | timeout or cancel without commits                                                                 | `Queued` below the attempt cap, else `Failed`                                | limit, last step                                                                                                           |
    | CI remediation ceiling reached                                                                    | `Needs Review` with `Needs-Info`                                             | run links, failure categories                                                                                              |
@@ -998,6 +999,15 @@ PR comment "/claude ..." -> webhook -> authorize -> claude session -> push withi
 
 9. **SPEC-3.12.10**: **A review session that changes the workdir** has its changes discarded and is re-run once (item 3); the discard is
    logged at `warn` with the changed paths.
+
+10. **SPEC-3.12.11**: **A repeated finalize failure parks instead of re-queuing.** A finalize failure is repeated only when the
+    previous attempt of the same issue ended in the same finalize failure path, with an equal redacted cause text, and
+    the branch tip is the same commit. Any difference in the path, the cause text or the tip commit makes the failure
+    not a repeat. A repeated failure does not spend another attempt, because re-running the agent against an unchanged
+    tip with the same refusal has not changed the outcome. The runner records the failure path, the redacted cause text
+    and the tip SHA with each attempt (SPEC-3.14.1 through SPEC-3.14.9). The `Needs Review` comment states that the
+    previous attempt failed the same way on the same tip commit, and `Needs-Info` is added only when the action is a
+    decision (item 6).
 
 ### 3.13 Work-start notice and comment provenance
 
@@ -1068,6 +1078,10 @@ PR comment "/claude ..." -> webhook -> authorize -> claude session -> push withi
 8. **SPEC-3.14.9**: A step that cannot be recorded (a database write failure) is logged at `error` with the issue key, the step and
    the cause. The attempt continues and its report row is marked "step data incomplete".
 
+9. **SPEC-3.14.10**: A `review` step stores its verdict in `detail` as exactly one of `pass`, `fail` or `no_verdict`, and its `ok` is true
+   only for `pass`. The progress table (SPEC-3.15.1 through SPEC-3.15.8) renders the row label from that stored value,
+   not from `ok` alone.
+
 ### 3.15 Progress comment
 
 - **SPEC-3.15.1**: Every runner-posted lifecycle comment on an issue or PR (the start notice, checkpoint push comments `SPEC-8.8.1` through `SPEC-8.8.2`, check
@@ -1116,8 +1130,10 @@ PR comment "/claude ..." -> webhook -> authorize -> claude session -> push withi
    ends the table at `Checks 3 (failed)` and then `Failed`, with no `Verdict` row.
 
 5. **SPEC-3.15.6**: An unhappy path inserts its steps where they happen and numbers them in order: `Checks 1 (failed)`, `Retry 2`,
-   `CI remediation 1`, `Conflict resolution`, `Review (no verdict)`, `Failed`. The table for a run that ended in
-   `Needs Review` or `Failed` ends with that row, marked `<-- This comment`.
+   `CI remediation 1`, `Conflict resolution`, `Review (fail)`, `Review (no verdict)`, `Failed`. `Review (fail)` is a review
+   that wrote the fail marker. `Review (no verdict)` is a review that wrote no marker (it modified the workdir, timed
+   out, or printed none). A review that passed is `Verdict`. The table for a run that ended in `Needs Review` or
+   `Failed` ends with that row, marked `<-- This comment`.
 
 6. **SPEC-3.15.7**: The table is rendered from `attempt_steps` (`SPEC-3.14.1` through `SPEC-3.14.9`), not from comment text, so it survives a restart and a
    resumed run (a resumed run continues the numbering of the branch's earlier attempts).
