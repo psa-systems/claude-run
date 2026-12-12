@@ -456,7 +456,13 @@ pub enum SystemRefs {
     Unmanaged,
     /// The run resolved its privacy block. `write` is `include_system_references`;
     /// `issue_key` names the issue for step-list lookup either way.
-    Managed { issue_key: String, write: bool },
+    /// `ac_criteria` is `Some` when the block has `include_ac` (SPEC-3.3.30):
+    /// the issue's criteria as read at the start of the run.
+    Managed {
+        issue_key: String,
+        write: bool,
+        ac_criteria: Option<Vec<String>>,
+    },
 }
 
 impl SystemRefs {
@@ -466,9 +472,45 @@ impl SystemRefs {
             Self::Managed {
                 issue_key,
                 write: true,
+                ..
             } => Some(issue_key),
             _ => None,
         }
+    }
+}
+
+/// SPEC-3.3.30 and SPEC-8.7.6: `body` with the runner-owned blocks this job
+/// writes: the acceptance-criteria checklist (merged with the agent's own
+/// file in `workdir`), then the bare key block below it.
+pub fn with_runner_blocks(refs: &SystemRefs, body: String, workdir: &std::path::Path) -> String {
+    let body = match refs {
+        SystemRefs::Managed {
+            issue_key,
+            ac_criteria: Some(criteria),
+            ..
+        } => {
+            let path = workdir.join(crate::ac_checklist::AC_CHECKLIST_FILE);
+            let agent = match std::fs::read_to_string(&path) {
+                Ok(text) => crate::ac_checklist::parse_agent_checklist(&text).unwrap_or_else(|why| {
+                    tracing::warn!(key = %issue_key, path = %path.display(), %why, "the agent checklist is unusable; the criteria are listed unchecked (SPEC-3.3.30)");
+                    Vec::new()
+                }),
+                Err(e) => {
+                    tracing::warn!(key = %issue_key, path = %path.display(), error = %e, "the agent checklist could not be read; the criteria are listed unchecked (SPEC-3.3.30)");
+                    Vec::new()
+                }
+            };
+            let items = crate::ac_checklist::merge(criteria, &agent);
+            match crate::ac_checklist::render(&items) {
+                Some(block) => crate::ac_checklist::ensure_block(&body, &block),
+                None => body,
+            }
+        }
+        _ => body,
+    };
+    match refs.key_to_append() {
+        Some(key) => ensure_key_block(&body, key),
+        None => body,
     }
 }
 
@@ -890,6 +932,13 @@ pub trait Forge: Send + Sync {
     /// job. Backends start [`SystemRefs::Unmanaged`], today's behavior.
     fn set_system_references(&self, refs: SystemRefs) {
         let _ = refs;
+    }
+
+    /// SPEC-3.3.30: the issue's acceptance criteria for the checklist this
+    /// backend writes into the PR body, or `None` for no checklist. Only
+    /// meaningful after `set_system_references` made the job managed.
+    fn set_ac_criteria(&self, criteria: Option<Vec<String>>) {
+        let _ = criteria;
     }
 
     /// The forge identity this backend authenticates as on `host`
@@ -2376,17 +2425,94 @@ mod tests {
         validate_pr_body(&ensure_key_block("Summary.", "PROJ-1"), "feat/x").unwrap();
     }
 
+    fn managed(write: bool, criteria: Option<Vec<&str>>) -> SystemRefs {
+        SystemRefs::Managed {
+            issue_key: "PROJ-1".into(),
+            write,
+            ac_criteria: criteria.map(|c| c.into_iter().map(String::from).collect()),
+        }
+    }
+
+    #[test]
+    fn runner_blocks_list_the_criteria_with_the_agents_state_above_the_key() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join(crate::ac_checklist::AC_CHECKLIST_FILE),
+            "- [x] one\n- [ ] two\n- [x] extra work\n",
+        )
+        .unwrap();
+        let body = with_runner_blocks(
+            &managed(true, Some(vec!["one", "two"])),
+            "## Summary\n\nDone.".to_string(),
+            dir.path(),
+        );
+        assert_eq!(
+            body,
+            "## Summary\n\nDone.\n\n## Acceptance criteria\n\n- [x] one\n- [ ] two\n- [x] extra work\n\n#PROJ-1"
+        );
+        validate_pr_body(&body, "feat/x").unwrap();
+    }
+
+    #[test]
+    fn runner_blocks_write_no_checklist_without_criteria() {
+        let dir = tempfile::tempdir().unwrap();
+        let body = with_runner_blocks(&managed(false, None), "Done.".to_string(), dir.path());
+        assert_eq!(body, "Done.");
+    }
+
+    #[test]
+    fn runner_blocks_list_the_criteria_unchecked_for_a_missing_or_unusable_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let refs = managed(false, Some(vec!["one"]));
+        let want = "Done.\n\n## Acceptance criteria\n\n- [ ] one";
+        assert_eq!(
+            with_runner_blocks(&refs, "Done.".to_string(), dir.path()),
+            want
+        );
+        std::fs::write(
+            dir.path().join(crate::ac_checklist::AC_CHECKLIST_FILE),
+            "no task lines here",
+        )
+        .unwrap();
+        assert_eq!(
+            with_runner_blocks(&refs, "Done.".to_string(), dir.path()),
+            want
+        );
+    }
+
+    #[test]
+    fn runner_blocks_are_stable_on_a_rerun_and_follow_a_changed_issue() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join(crate::ac_checklist::AC_CHECKLIST_FILE),
+            "- [x] one\n",
+        )
+        .unwrap();
+        let refs = managed(true, Some(vec!["one", "two"]));
+        let first = with_runner_blocks(&refs, "Done.".to_string(), dir.path());
+        assert_eq!(with_runner_blocks(&refs, first.clone(), dir.path()), first);
+        let changed = managed(true, Some(vec!["one", "three"]));
+        let next = with_runner_blocks(&changed, first, dir.path());
+        assert!(
+            next.contains("- [ ] three") && !next.contains("two"),
+            "{next}"
+        );
+        assert_eq!(next.matches("#PROJ-1").count(), 1, "{next}");
+    }
+
     #[test]
     fn system_refs_key_to_append_only_when_managed_and_written() {
         assert_eq!(SystemRefs::Unmanaged.key_to_append(), None);
         let off = SystemRefs::Managed {
             issue_key: "PROJ-1".into(),
             write: false,
+            ac_criteria: None,
         };
         assert_eq!(off.key_to_append(), None);
         let on = SystemRefs::Managed {
             issue_key: "PROJ-1".into(),
             write: true,
+            ac_criteria: None,
         };
         assert_eq!(on.key_to_append(), Some("PROJ-1"));
     }

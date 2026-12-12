@@ -627,7 +627,7 @@ impl GithubForge {
             None => {
                 let tip_body = self.git(workdir, &["log", "-1", "--pretty=format:%b"])?;
                 crate::provider::validate_pr_body(&tip_body, &branch)?;
-                self.with_key_block(tip_body)
+                self.with_key_block(tip_body, workdir)
             }
         };
 
@@ -890,11 +890,8 @@ impl GithubForge {
     }
 
     /// SPEC-8.7.6: `body` with the runner-owned key block when this job writes one.
-    fn with_key_block(&self, body: String) -> String {
-        match self.system_refs().key_to_append() {
-            Some(key) => crate::provider::ensure_key_block(&body, key),
-            None => body,
-        }
+    fn with_key_block(&self, body: String, workdir: &Path) -> String {
+        crate::provider::with_runner_blocks(&self.system_refs(), body, workdir)
     }
 
     /// SPEC-8.8.1 through SPEC-8.8.2: post the push comment for `create_pr_impl`'s push, folding
@@ -1100,7 +1097,7 @@ impl Forge for GithubForge {
         crate::provider::validate_pr_subject(&title, &branch)?;
         let body = self.git(workdir, &["log", "-1", "--pretty=format:%b"])?;
         crate::provider::validate_pr_body(&body, &branch)?;
-        let body = self.with_key_block(body);
+        let body = self.with_key_block(body, workdir);
 
         let envs: Vec<(&str, &str)> = match &self.token {
             Some(t) => vec![("GH_TOKEN", t.as_str())],
@@ -1282,6 +1279,16 @@ impl Forge for GithubForge {
             .system_refs
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = refs;
+    }
+
+    fn set_ac_criteria(&self, criteria: Option<Vec<String>>) {
+        let mut refs = self
+            .system_refs
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let crate::provider::SystemRefs::Managed { ac_criteria, .. } = &mut *refs {
+            *ac_criteria = criteria;
+        }
     }
 
     /// `gh api user --jq .login`, run with the action's PAT as `GH_TOKEN`

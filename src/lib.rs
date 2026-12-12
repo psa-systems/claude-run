@@ -18,6 +18,7 @@
 //! See `actions/SCHEMA.md` for the user-facing schema, `docs/` for the
 //! runtime contract.
 
+pub mod ac_checklist;
 pub mod access;
 pub mod action;
 pub mod agent_home;

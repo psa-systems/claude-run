@@ -481,6 +481,7 @@ async fn run_youtrack(ctx: NativeContext<'_>) -> Result<()> {
             // built from the privacy block, and tell the forge how to write system
             // references (SPEC-3.3.29).
             let src = resolve_privacy(&src, forge, &host, &job);
+            attach_ac_criteria(&src, &job_backend, forge, &job);
             // The job writes through the RUN's ledger, so each
             // comment / field write is journalled with `run_id` and the issue
             // key, and any issue this job creates spends the run's ceiling.
@@ -819,8 +820,44 @@ fn resolve_privacy(
     forge.set_system_references(provider::SystemRefs::Managed {
         issue_key: job.key.clone(),
         write: resolved.privacy_block().include_system_references,
+        ac_criteria: None,
     });
     resolved
+}
+
+/// SPEC-3.3.30: read the issue's acceptance criteria at the start of the run
+/// for the PR checklist, when the selected privacy block has `include_ac`.
+fn attach_ac_criteria(
+    src: &YoutrackSource,
+    tracker: &dyn IssueTracker,
+    forge: &dyn Forge,
+    job: &YoutrackJob,
+) {
+    if !src.privacy_block().include_ac {
+        return;
+    }
+    let criteria = match crate::blocking::in_place(|| tracker.inspect_issue(&job.key)) {
+        Ok(issue) => match crate::ac_checklist::parse_criteria(&issue.description) {
+            Some(c) => c,
+            None => {
+                info!(key = %job.key, "the issue has no Acceptance criteria heading; the checklist lists only the agent's own items (SPEC-3.3.30)");
+                Vec::new()
+            }
+        },
+        Err(e) => {
+            warn!(key = %job.key, error = %e, "reading the issue for its acceptance criteria failed; the PR body carries no checklist (SPEC-3.3.30)");
+            return;
+        }
+    };
+    forge.set_ac_criteria(Some(criteria));
+}
+
+/// SPEC-3.3.30: the prompt paragraph that names the checklist file.
+fn ac_checklist_step(workdir: &Path) -> String {
+    format!(
+        "\n\nAcceptance checklist: before you finish, write the file {path} as a Markdown task list, one line per item: '- [x] <text>' when the item is done and verified, '- [ ] <text>' when it is not. Include every acceptance criterion of this issue, copying its text exactly, and add one line for each further item you found necessary. If the file already exists, update it in place. Do not commit this file; the runner renders it into the PR description.",
+        path = workdir.join(crate::ac_checklist::AC_CHECKLIST_FILE).display()
+    )
 }
 
 /// Make a job key safe as a single path component for the per-job credential
@@ -4773,7 +4810,7 @@ fn build_prompt(
     resume: Option<&PrResume>,
 ) -> String {
     let template = prompt_template(src);
-    render_prompt_template(
+    let mut prompt = render_prompt_template(
         &template,
         job,
         workdir,
@@ -4782,7 +4819,11 @@ fn build_prompt(
         &write_projects(src, job),
         &src.audit_target_type,
         resume,
-    )
+    );
+    if src.privacy_block().include_ac {
+        prompt.push_str(&ac_checklist_step(workdir));
+    }
+    prompt
 }
 
 /// `{{deadline_utc}}`: `now + claude_timeout`, formatted as RFC 3339 UTC to the
@@ -10824,6 +10865,76 @@ mod tests {
         }
     }
 
+    fn ac_source(include_ac: bool) -> YoutrackSource {
+        // Unknown visibility selects the `public` block, so only `include_ac` varies.
+        let mut src = YoutrackSource::default();
+        src.privacy.forge.repo.public.include_ac = Some(include_ac);
+        src
+    }
+
+    #[test]
+    fn attach_ac_criteria_hands_the_forge_the_issue_criteria() {
+        let tracker = FakeTracker::new("");
+        *tracker.description.lock().unwrap() =
+            "## Goal\n\nx\n\n## Acceptance criteria\n\n- [ ] one\n- [ ] two\n".to_string();
+        let forge = FakeCheckpointForge::new(vec![]);
+        attach_ac_criteria(&ac_source(true), &tracker, &forge, &privacy_job());
+        assert_eq!(
+            *forge.ac_criteria.lock().unwrap(),
+            Some(Some(vec!["one".to_string(), "two".to_string()]))
+        );
+    }
+
+    #[test]
+    fn attach_ac_criteria_does_nothing_when_include_ac_is_off() {
+        let tracker = FakeTracker::new("");
+        let forge = FakeCheckpointForge::new(vec![]);
+        attach_ac_criteria(&ac_source(false), &tracker, &forge, &privacy_job());
+        assert_eq!(*forge.ac_criteria.lock().unwrap(), None);
+    }
+
+    #[test]
+    fn attach_ac_criteria_without_the_heading_lists_only_the_agent_items() {
+        let tracker = FakeTracker::new("");
+        *tracker.description.lock().unwrap() = "## Goal\n\nx".to_string();
+        let forge = FakeCheckpointForge::new(vec![]);
+        attach_ac_criteria(&ac_source(true), &tracker, &forge, &privacy_job());
+        assert_eq!(*forge.ac_criteria.lock().unwrap(), Some(Some(Vec::new())));
+    }
+
+    #[test]
+    fn attach_ac_criteria_leaves_no_checklist_when_the_issue_read_fails() {
+        let tracker = FakeTracker {
+            inspect_fails: true,
+            ..FakeTracker::new("")
+        };
+        let forge = FakeCheckpointForge::new(vec![]);
+        attach_ac_criteria(&ac_source(true), &tracker, &forge, &privacy_job());
+        assert_eq!(*forge.ac_criteria.lock().unwrap(), None);
+    }
+
+    #[test]
+    fn build_prompt_names_the_checklist_file_only_when_include_ac_is_on() {
+        let on = build_prompt(
+            &ac_source(true),
+            &privacy_job(),
+            Path::new("/tmp/wd"),
+            Duration::from_secs(60),
+            SystemTime::UNIX_EPOCH,
+            None,
+        );
+        assert!(on.contains("/tmp/wd/.claude-run-checklist.md"), "{on}");
+        let off = build_prompt(
+            &ac_source(false),
+            &privacy_job(),
+            Path::new("/tmp/wd"),
+            Duration::from_secs(60),
+            SystemTime::UNIX_EPOCH,
+            None,
+        );
+        assert!(!off.contains(".claude-run-checklist.md"), "{off}");
+    }
+
     #[test]
     fn resolve_privacy_treats_a_failed_check_as_public() {
         // The fake forge keeps the trait default, which errors.
@@ -10859,6 +10970,8 @@ mod tests {
         /// (the default) means a clean scan, so only a test exercising a
         /// tracker-key hit needs to set this.
         scan_hits: Mutex<Vec<String>>,
+        /// What `set_ac_criteria` last received; `None` means never called.
+        ac_criteria: Mutex<Option<Option<Vec<String>>>>,
     }
 
     impl FakeCheckpointForge {
@@ -10868,6 +10981,7 @@ mod tests {
                 calls: Mutex::new(0),
                 lists: Mutex::new(Vec::new()),
                 scan_hits: Mutex::new(Vec::new()),
+                ac_criteria: Mutex::new(None),
             }
         }
 
@@ -10883,6 +10997,10 @@ mod tests {
     }
 
     impl Forge for FakeCheckpointForge {
+        fn set_ac_criteria(&self, criteria: Option<Vec<String>>) {
+            *self.ac_criteria.lock().unwrap() = Some(criteria);
+        }
+
         fn create_pr(
             &self,
             _workdir: &Path,
@@ -11439,6 +11557,10 @@ mod tests {
         /// unset, backing [`IssueTracker::get_estimation_minutes`].
         estimation_minutes: Mutex<Option<i64>>,
         tags: Mutex<Vec<String>>,
+        /// The description `inspect_issue` returns.
+        description: Mutex<String>,
+        /// `inspect_issue` errors instead of returning the description.
+        inspect_fails: bool,
     }
 
     impl FakeTracker {
@@ -11501,7 +11623,13 @@ mod tests {
         }
 
         fn inspect_issue(&self, _key: &str) -> Result<provider::IssueInspect> {
-            Ok(provider::IssueInspect::default())
+            if self.inspect_fails {
+                return Err(Error::Other(anyhow::anyhow!("inspect failed")));
+            }
+            Ok(provider::IssueInspect {
+                description: self.description.lock().unwrap().clone(),
+                ..provider::IssueInspect::default()
+            })
         }
 
         fn resolve_vcs(&self, _project_key: &str) -> Result<provider::VcsRepo> {
