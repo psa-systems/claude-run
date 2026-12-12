@@ -284,7 +284,7 @@ pub struct YoutrackSource {
     /// Allow a bare tracker key (`[A-Z][A-Z0-9]*-[0-9]+`) into this repo's
     /// branch name, commit messages, or PR title/body. Enabled by default
     /// (today's behavior, unchanged). Set `false` for an action whose
-    /// target repo is public (e.g. `actions/youtrack-public.yml`): every
+    /// target repo is public: every
     /// checkpoint push and the final PR open then scans the branch name,
     /// every commit on the branch ahead of base, and the PR title/body for
     /// a bare tracker key first; a hit aborts the run and parks the issue
@@ -1734,17 +1734,16 @@ native:
             panic!("expected youtrack native config");
         };
         // Excludes audit runs (tagged `Audit-*` in the audit project), which `audit-run.yml` owns,
-        // and the public-repo projects, which `youtrack-public.yml` owns, so it differs
-        // from the site-agnostic `default_query()`. The `{{audit_project}}` placeholder resolves
+        // so it differs from the site-agnostic `default_query()`. The `{{audit_project}}` placeholder resolves
         // against `audit_project`, AUDIT by default.
         assert_eq!(
             cfg.youtrack.query,
-            "(project: -{{audit_project}} or tag: -Audit-*) and project: -SF, -SFT and -Resolved AI Agent: Queued"
+            "(project: -{{audit_project}} or tag: -Audit-*) and -Resolved AI Agent: Queued"
         );
         assert_eq!(cfg.youtrack.audit_project, "AUDIT");
         assert_eq!(
             cfg.youtrack.resolved_query(),
-            "(project: -AUDIT or tag: -Audit-*) and project: -SF, -SFT and -Resolved AI Agent: Queued"
+            "(project: -AUDIT or tag: -Audit-*) and -Resolved AI Agent: Queued"
         );
         assert_eq!(cfg.youtrack.custom_field, "AI Agent");
         // The worker runs the built-in engineering prompt, with no YAML override.
@@ -1908,9 +1907,7 @@ native:
             // Both queries name the project by the configured short name. `AUD`
             // is a legacy alias YouTrack still resolves but lists nowhere, so the
             // default case also guards against that literal creeping back in.
-            // Takes the FIRST `project: ` clause: the default query carries a
-            // second one later (the SF/SFT exclusion) that this test
-            // does not concern itself with.
+            // Takes the FIRST `project: ` clause of the query.
             fn project_value(q: &str) -> &str {
                 q.split("project: ")
                     .nth(1)
@@ -2690,62 +2687,6 @@ native:
             "the reporting query must not select the worker's value: {}",
             r.query
         );
-    }
-
-    /// `youtrack.yml` and `youtrack-public.yml` partition queued
-    /// issues on the project axis (SF/SFT vs everything else), the same
-    /// mechanical property `shipped_youtrack_actions_partition_audit_issues`
-    /// proves for the audit pair.
-    #[test]
-    fn shipped_youtrack_actions_partition_public_repo_projects() {
-        let worker = validate_str(
-            include_str!("../actions/youtrack.yml"),
-            "actions/youtrack.yml",
-        )
-        .unwrap()
-        .action;
-        let public = validate_str(
-            include_str!("../actions/youtrack-public.yml"),
-            "actions/youtrack-public.yml",
-        )
-        .unwrap()
-        .action;
-
-        let Some(NativeConfig::Youtrack(w)) = &worker.native else {
-            panic!("expected youtrack native config in youtrack.yml");
-        };
-        let Some(NativeConfig::Youtrack(p)) = &public.native else {
-            panic!("expected youtrack native config in youtrack-public.yml");
-        };
-
-        assert!(
-            !p.youtrack.repo_tracker_refs,
-            "the public-repo action must disable repo_tracker_refs: {}",
-            p.youtrack.query
-        );
-        assert!(
-            w.youtrack.repo_tracker_refs,
-            "the default action must keep repo_tracker_refs enabled: {}",
-            w.youtrack.query
-        );
-
-        let worker_query = w.youtrack.resolved_query();
-        let public_query = p.youtrack.resolved_query();
-
-        assert!(
-            public_query.contains("project: SF, SFT"),
-            "the public action must select SF and SFT outright: {public_query:?}"
-        );
-        assert!(
-            worker_query.contains("project: -SF, -SFT"),
-            "the default action must exclude SF and SFT, the public action's own partition: {worker_query:?}"
-        );
-        for q in [&worker_query, &public_query] {
-            assert!(
-                q.contains("-Resolved AI Agent: Queued"),
-                "both actions must pin the same base set, got {q:?}"
-            );
-        }
     }
 
     #[test]

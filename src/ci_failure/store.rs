@@ -1425,7 +1425,7 @@ mod tests {
             "dev.a8n.run",
             "contoso/claude-run",
             558,
-            "audit/SF-logic-2026-11-04",
+            "audit/example-logic-2026-11-04",
             "open",
             false,
             "2026-11-04T00:00:00Z",
