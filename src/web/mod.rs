@@ -57,6 +57,8 @@ mod filters {
 }
 
 const HTMX_JS: &[u8] = include_bytes!("../../assets/htmx.min.js");
+// SPEC-3.18.3: the desktop-notification poll script, first-party and so cached for a day only.
+const NOTIFICATIONS_JS: &[u8] = include_bytes!("../../assets/notifications.js");
 // idiomorph + its htmx extension, vendored so the live poll can
 // morph the DOM in place instead of replacing it (preserves selection/scroll).
 const IDIOMORPH_JS: &[u8] = include_bytes!("../../assets/idiomorph-ext.min.js");
@@ -295,6 +297,8 @@ pub fn router(api: Arc<AppState>, paths: Paths) -> Router {
             get(job_stream_sse),
         )
         .route("/static/htmx.min.js", get(htmx_handler))
+        .route("/static/notifications.js", get(notifications_js_handler))
+        .route("/notifications/current", get(notifications_current))
         .route("/static/idiomorph-ext.min.js", get(idiomorph_handler))
         .route(MASCOT_PATH, get(mascot_handler))
         .route(FAVICON_PATH, get(favicon_handler))
@@ -8976,6 +8980,54 @@ async fn job_stream_sse(
 // SPEC-4.3.38 through SPEC-4.3.39: "The htmx and idiomorph client scripts are served from the
 // binary itself, not fetched from a CDN, with a one-year immutable
 // cache-control so the browser never re-requests them."
+// ---- desktop notifications --------------------------------------------------
+
+/// SPEC-3.18.3: serves the desktop-notification poll script with a one-day cache.
+async fn notifications_js_handler() -> Response {
+    let mut resp = Response::new(Body::from(NOTIFICATIONS_JS));
+    resp.headers_mut().insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/javascript"),
+    );
+    resp.headers_mut().insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("public, max-age=86400"),
+    );
+    resp
+}
+
+/// SPEC-3.18.3: the signed-in account's open events as JSON, empty when its
+/// desktop channel is off. A request with no account session is refused and a
+/// lookup failure is a 500 with the cause logged, never an empty list.
+async fn notifications_current(
+    State(s): State<WebState>,
+    account: Option<axum::Extension<crate::web_admin::Account>>,
+) -> Response {
+    let Some(axum::Extension(account)) = account else {
+        return (
+            StatusCode::FORBIDDEN,
+            "desktop notifications need an account session",
+        )
+            .into_response();
+    };
+    match crate::notifications::desktop_feed(&s.api.pool, account.id).await {
+        Ok(events) => {
+            let mut resp = Json(events).into_response();
+            resp.headers_mut()
+                .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+            resp
+        }
+        Err(e) => {
+            tracing::error!(account_id = account.id, error = %e, "desktop notification feed failed");
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("notification feed failed for account {}: {e}", account.id),
+            )
+                .into_response()
+        }
+    }
+}
+
 // ---- static htmx ----------------------------------------------------------
 
 /// SPEC-4.3.38 through SPEC-4.3.39: serves the vendored htmx script as `application/javascript`
@@ -11182,6 +11234,90 @@ mod tests {
             assert_eq!(
                 resp.headers().get("location").unwrap(),
                 "/logs?action=youtrack"
+            );
+        }
+
+        /// SPEC-3.18.3: the feed endpoint serves the signed-in account's open
+        /// events, a missing preferences row is a 500 naming the account, and a
+        /// request with no account is refused.
+        #[tokio::test]
+        async fn notifications_current_serves_the_feed_and_fails_loudly() {
+            use tower::ServiceExt;
+            let tmp = tempfile::tempdir().unwrap();
+            let s = web_state(tmp.path()).await;
+            let account =
+                crate::web_admin::create_first(&s.api.pool, "admin", "correct horse battery")
+                    .await
+                    .unwrap();
+            crate::notifications::raise_login_required(
+                &s.api.pool,
+                crate::readiness::CredentialSource::Login,
+                "expired",
+            )
+            .await
+            .unwrap();
+            let get = |acct: Option<crate::web_admin::Account>| {
+                let app = axum::Router::new()
+                    .route(
+                        "/notifications/current",
+                        axum::routing::get(super::super::notifications_current),
+                    )
+                    .with_state(s.clone());
+                async move {
+                    let mut req = axum::http::Request::builder()
+                        .uri("/notifications/current")
+                        .body(axum::body::Body::empty())
+                        .unwrap();
+                    if let Some(a) = acct {
+                        req.extensions_mut().insert(a);
+                    }
+                    app.oneshot(req).await.unwrap()
+                }
+            };
+
+            let ok = get(Some(account.clone())).await;
+            assert_eq!(ok.status(), StatusCode::OK);
+            let body = body_string(ok).await;
+            let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+            assert_eq!(v.as_array().unwrap().len(), 1, "{body}");
+            assert_eq!(v[0]["kind"], "login_required");
+
+            sqlx::query(sqlx::AssertSqlSafe(
+                "DELETE FROM web_account_notification_prefs".to_string(),
+            ))
+            .execute(&s.api.pool)
+            .await
+            .unwrap();
+            let missing = get(Some(account.clone())).await;
+            assert_eq!(missing.status(), StatusCode::INTERNAL_SERVER_ERROR);
+            assert!(body_string(missing)
+                .await
+                .contains(&format!("account {}", account.id)));
+
+            assert_eq!(get(None).await.status(), StatusCode::FORBIDDEN);
+        }
+
+        /// SPEC-3.18.3: the poll script is served by the real router with a
+        /// JavaScript content type.
+        #[tokio::test]
+        async fn notifications_script_is_served_as_javascript() {
+            use tower::ServiceExt;
+            let tmp = tempfile::tempdir().unwrap();
+            let s = web_state(tmp.path()).await;
+            let app = super::super::router(s.api.clone(), s.paths.clone());
+            let resp = app
+                .oneshot(
+                    axum::http::Request::builder()
+                        .uri("/static/notifications.js")
+                        .body(axum::body::Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::OK);
+            assert_eq!(
+                resp.headers().get("content-type").unwrap(),
+                "application/javascript"
             );
         }
 

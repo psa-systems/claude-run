@@ -158,6 +158,52 @@ pub async fn check_login_expiring(pool: &DbPool, state: &CredentialsFileState) -
     raise(pool, KIND_LOGIN_EXPIRING, &dedup_key, &built).await
 }
 
+/// One open event as the desktop poll sees it.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct DesktopEvent {
+    pub id: i64,
+    pub kind: String,
+    pub message: String,
+}
+
+/// SPEC-3.18.3: the open events a signed-in account's browser may show, oldest
+/// first. Empty only when the account turned the desktop channel off; an
+/// account with no preferences row is an error naming it, never an empty feed.
+pub async fn desktop_feed(pool: &DbPool, account_id: i64) -> Result<Vec<DesktopEvent>> {
+    let enabled: Option<i64> = sqlx::query_scalar(sqlx::AssertSqlSafe(
+        crate::db::q(
+            pool,
+            "SELECT desktop_enabled FROM web_account_notification_prefs WHERE account_id = ?",
+        )
+        .into_owned(),
+    ))
+    .bind(account_id)
+    .fetch_optional(pool)
+    .await?;
+    let Some(enabled) = enabled else {
+        return Err(crate::error::Error::Other(anyhow::anyhow!(
+            "account {account_id} has no notification preferences row"
+        )));
+    };
+    if enabled == 0 {
+        return Ok(Vec::new());
+    }
+    let rows = sqlx::query_as::<_, (i64, String, String)>(sqlx::AssertSqlSafe(
+        crate::db::q(
+            pool,
+            "SELECT id, kind, message FROM notification_events \
+             WHERE cleared_at IS NULL ORDER BY id",
+        )
+        .into_owned(),
+    ))
+    .fetch_all(pool)
+    .await?;
+    Ok(rows
+        .into_iter()
+        .map(|(id, kind, message)| DesktopEvent { id, kind, message })
+        .collect())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -177,6 +223,61 @@ mod tests {
         .fetch_all(pool)
         .await
         .unwrap()
+    }
+
+    async fn make_account(pool: &DbPool, id: i64, desktop: Option<i64>) {
+        sqlx::query(sqlx::AssertSqlSafe(crate::db::q(
+            pool,
+            "INSERT INTO web_accounts (id, username, username_key, password_hash, session_key, \
+             created_at, updated_at) VALUES (?, ?, ?, 'hash', 'session', \
+             '2026-09-01T00:00:00Z', '2026-09-01T00:00:00Z')",
+        ).into_owned()))
+        .bind(id)
+        .bind(format!("user{id}"))
+        .bind(format!("user{id}"))
+        .execute(pool)
+        .await
+        .unwrap();
+        if let Some(d) = desktop {
+            sqlx::query(sqlx::AssertSqlSafe(crate::db::q(
+                pool,
+                "INSERT INTO web_account_notification_prefs (account_id, desktop_enabled) VALUES (?, ?)",
+            ).into_owned()))
+            .bind(id)
+            .bind(d)
+            .execute(pool)
+            .await
+            .unwrap();
+        }
+    }
+
+    /// SPEC-3.18.3: the feed lists open events only, empty for an account with
+    /// the desktop channel off, and an account without a row is an error.
+    #[tokio::test]
+    async fn desktop_feed_lists_open_events_and_respects_the_preference() {
+        let pool = test_pool().await;
+        make_account(&pool, 1, Some(1)).await;
+        make_account(&pool, 2, Some(0)).await;
+        make_account(&pool, 3, None).await;
+        raise_login_required(&pool, CredentialSource::Login, "expired")
+            .await
+            .unwrap();
+        raise_login_required(&pool, CredentialSource::ApiKey, "bad key")
+            .await
+            .unwrap();
+        clear_login_required(&pool, CredentialSource::ApiKey)
+            .await
+            .unwrap();
+
+        let feed = desktop_feed(&pool, 1).await.unwrap();
+        assert_eq!(feed.len(), 1, "a cleared event must not be listed");
+        assert_eq!(feed[0].kind, KIND_LOGIN_REQUIRED);
+        assert!(feed[0].message.contains("expired"));
+
+        assert!(desktop_feed(&pool, 2).await.unwrap().is_empty());
+
+        let err = desktop_feed(&pool, 3).await.unwrap_err();
+        assert!(err.to_string().contains("account 3"), "{err}");
     }
 
     fn credentials_state(refresh_token_expires_at: Option<DateTime<Utc>>) -> CredentialsFileState {
