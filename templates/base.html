@@ -97,7 +97,7 @@ main#main{padding:24px 32px 48px;max-width:1240px;width:100%;outline:none}
     </div>
     <div class="side-foot">
       <a class="nl" href="/admin"{% if sh.admin_current %} aria-current="page"{% endif %}>{{ crate::web::shell::icon("gear")|safe }}<span>Admin</span></a>
-      {% if sh.has_whats_new() %}<a class="nl" href="/?whats-new=1">{{ crate::web::shell::icon("sparkle")|safe }}<span>What is new</span></a>{% endif %}
+      {% if sh.has_whats_new() %}<a class="nl" id="whats-new-link" href="/?whats-new=1"{% if !sh.whats_new_pending() %} hidden{% endif %}>{{ crate::web::shell::icon("sparkle")|safe }}<span>What is new</span></a>{% endif %}
       <a class="nl" href="/api/status">{{ crate::web::shell::icon("braces")|safe }}<span>API (JSON)</span></a>
       <span class="ver">v{{ version }}, build {{ sh.build() }}</span>
     </div>

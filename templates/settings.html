@@ -26,6 +26,14 @@
   when an edit takes effect.</span>
 </div>
 
+{% if crate::web::shell::ctx().has_whats_new() %}
+<div class="card" style="margin-bottom: 16px;" id="section-whats-new">
+  <h3>What is new</h3>
+  <span class="dim">The tour of what changed in this release, including after you chose not to see it again.</span>
+  <p style="margin: 8px 0 0;"><a href="/?whats-new=1">Show the What is new tour again</a></p>
+</div>
+{% endif %}
+
 {% if let Some(s) = saved %}
 <div class="card" style="border-color: var(--ok); margin-bottom: 16px;">{{ crate::web::shell::icon("success")|safe }} 
   <strong style="color: var(--ok);">Saved {{ s }} settings.</strong>

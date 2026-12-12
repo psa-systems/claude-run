@@ -181,6 +181,11 @@ impl Shell {
         WHATS_NEW_ID.is_some()
     }
 
+    /// SPEC-4.3.73: true while the account has not dismissed the latest entry.
+    pub fn whats_new_pending(&self) -> bool {
+        WHATS_NEW_ID.is_some_and(|id| !whats_new_dismissed(&self.prefs, id))
+    }
+
     pub fn tokens_css(&self) -> String {
         super::palette::css()
     }
@@ -381,9 +386,7 @@ pub async fn layer(State(pool): State<Option<DbPool>>, req: Request, next: Next)
             .query()
             .is_some_and(|q| q.split('&').any(|kv| kv == "whats-new=1"));
         shell.whats_new = shell.current == "Overview"
-            && WHATS_NEW_ID.is_some_and(|id| {
-                forced || shell.prefs.get("whatsnew").map(String::as_str) != Some(id)
-            });
+            && WHATS_NEW_ID.is_some_and(|id| forced || !whats_new_dismissed(&shell.prefs, id));
     }
     shell.groups = groups_for(shell.current, &shell.prefs, &visits);
     let hx = headers.contains_key("hx-request");
@@ -451,6 +454,11 @@ pub async fn load_prefs(
     Ok(rows.into_iter().collect())
 }
 
+/// SPEC-4.3.73: the `whatsnew` preference holds the dismissed entry id, or `pending`.
+fn whats_new_dismissed(prefs: &HashMap<String, String>, id: &str) -> bool {
+    prefs.get("whatsnew").map(String::as_str) == Some(id)
+}
+
 /// True for a preference key and value the shell understands.
 pub fn valid_pref(key: &str, value: &str) -> bool {
     let token = |s: &str, max: usize| {
@@ -461,7 +469,7 @@ pub fn valid_pref(key: &str, value: &str) -> bool {
     } else if let Some(id) = key.strip_prefix("disc:") {
         token(id, 64) && matches!(value, "open" | "closed")
     } else if key == "whatsnew" {
-        WHATS_NEW_ID == Some(value)
+        value == "pending" || WHATS_NEW_ID == Some(value)
     } else {
         false
     }
@@ -669,5 +677,25 @@ mod tests {
         assert!(!valid_pref("disc:bad key", "open"));
         assert!(!valid_pref("disc:x", "maybe"));
         assert!(!valid_pref("other", "open"));
+        assert!(valid_pref("whatsnew", "pending"));
+        assert_eq!(
+            WHATS_NEW_ID.is_some_and(|id| valid_pref("whatsnew", id)),
+            WHATS_NEW_ID.is_some()
+        );
+        assert!(!valid_pref("whatsnew", "older-entry"));
+    }
+
+    #[test]
+    fn footer_link_shows_until_the_latest_entry_is_dismissed() {
+        let Some(id) = WHATS_NEW_ID else { return };
+        let mut sh = Shell::default();
+        assert!(sh.whats_new_pending());
+        sh.prefs.insert("whatsnew".into(), "older-entry".into());
+        assert!(sh.whats_new_pending(), "a new entry brings the link back");
+        sh.prefs.insert("whatsnew".into(), "pending".into());
+        assert!(sh.whats_new_pending());
+        sh.prefs.insert("whatsnew".into(), id.into());
+        assert!(!sh.whats_new_pending());
+        assert!(sh.has_whats_new(), "the account menu item stays");
     }
 }

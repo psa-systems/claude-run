@@ -17654,6 +17654,58 @@ mod tests {
         }
 
         #[tokio::test]
+        async fn whats_new_dismissal_hides_the_footer_link_and_the_tour() {
+            let Some(id) = crate::web::shell::WHATS_NEW_ID else {
+                return;
+            };
+            let tmp = tempfile::tempdir().unwrap();
+            let s = web_state(tmp.path()).await;
+            let app = super::super::router(s.api.clone(), s.paths.clone());
+            let page = |uri: &str| {
+                let app = app.clone();
+                let req = axum::http::Request::builder()
+                    .uri(uri)
+                    .header("accept", "text/html")
+                    .body(axum::body::Body::empty())
+                    .unwrap();
+                async move { body_string(app.oneshot(req).await.unwrap()).await }
+            };
+            let set = |value: String| {
+                let app = app.clone();
+                let req = axum::http::Request::builder()
+                    .method("POST")
+                    .uri("/ui/prefs")
+                    .header("content-type", "application/x-www-form-urlencoded")
+                    .body(axum::body::Body::from(format!(
+                        "key=whatsnew&value={value}"
+                    )))
+                    .unwrap();
+                async move { app.oneshot(req).await.unwrap().status() }
+            };
+            let shown = r#"id="whats-new-link" href="/?whats-new=1">"#;
+            let hidden = r#"id="whats-new-link" href="/?whats-new=1" hidden>"#;
+            let body = page("/").await;
+            assert!(body.contains(shown), "{body}");
+            assert!(body.contains(r#"id="tour-dismiss" checked"#), "{body}");
+
+            assert_eq!(set(id.to_string()).await, StatusCode::NO_CONTENT);
+            let body = page("/").await;
+            assert!(body.contains(hidden), "{body}");
+            assert!(!body.contains(r#"id="tour""#), "{body}");
+            // The account menu item and a forced reopen still work.
+            assert!(body.contains(r#"<a href="/?whats-new=1">What is new</a>"#));
+            assert!(page("/?whats-new=1").await.contains(r#"id="tour""#));
+            let body = page("/settings").await;
+            assert!(body.contains(r#"<a href="/?whats-new=1">Show the What is new tour again</a>"#));
+
+            // Closing with the box unticked clears the dismissal.
+            assert_eq!(set("pending".into()).await, StatusCode::NO_CONTENT);
+            let body = page("/").await;
+            assert!(body.contains(shown), "{body}");
+            assert!(body.contains(r#"id="tour""#), "{body}");
+        }
+
+        #[tokio::test]
         async fn visits_are_counted_per_group() {
             let pool = crate::db::test_pool().await;
             crate::web::shell::record_visit(&pool, 7, "Insights")
