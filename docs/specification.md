@@ -1629,8 +1629,12 @@ PR comment "/claude ..." -> webhook -> authorize -> claude session -> push withi
 
 - **SPEC-4.3.40**: Every fallible page handler returns one `WebError` type: a status code plus a plain message, with `From`
   conversions from the error types handlers actually hit (the crate's own error, a database error, a filesystem
-  error, a template error), so a stray `?` can never bypass the page's error rendering. A `WebError` renders as a
-  plain-text response at its status code.
+  error, a template error), so a stray `?` can never bypass the page's error rendering. To a request that accepts
+  `text/html`, a `WebError` renders as an HTML page at its status code: inside the shared layout (`SPEC-4.3.64`) for a
+  signed-in browser, inside the signed-out layout otherwise, naming what went wrong in words and linking to the page
+  one level up and to the dashboard (or to `/login` when signed out). Any other request, and every path under `/api/`,
+  gets the plain-text response at its status code as before. A path that matches no route gets the same HTML `404`
+  page, never an empty body.
 
 #### Reports page and aggregation
 
@@ -1713,6 +1717,143 @@ PR comment "/claude ..." -> webhook -> authorize -> claude session -> push withi
 - **SPEC-4.3.60**: **Stuck work.** A count and list of issues the reconcile sweep corrected (`SPEC-3.12.3`) in the last 7 days.
 
 - **SPEC-4.3.61**: A series that cannot be read renders an error panel naming the cause, not an empty chart.
+
+#### App shell and navigation
+
+- **SPEC-4.3.64**: Every HTML page served to a signed-in browser renders inside one shared layout template. The gate
+  output and review evidence views (`SPEC-4.3.34`) render inside it too, with breadcrumbs back to their run, a Copy
+  control and a "Raw text" link; the same paths still return the plain text, unchanged, for `?raw=1` and for any
+  request that does not accept `text/html`. The layout has a side navigation, a top bar and a
+  main region with `id="main"`, preceded by a "Skip to content" link to that region. The side navigation groups its
+  entries as Operate (Overview `/`, Runs `/runs`, Actions `/actions`, Logs `/logs`) and Insights (Reports
+  `/reports`), and has one Admin link to `GET /admin`. Each group is a disclosure the user can collapse. Until the
+  user opens or closes a group, the group the account uses least starts collapsed, ranked by that account's page
+  visits over the last 30 days (with no visits yet, the group with the fewest entries, ties to the later group),
+  unless it holds the current page or it is the account's most-used group; the group holding the current page is
+  always open. A group the user opens or closes stays that way, remembered
+  per account. It marks the current page's entry with `aria-current="page"` (the Admin link on `/admin` and on every page it
+  lists), and ends with a link to
+  `GET /api/status` labeled "API (JSON)" and the running version. Every path reachable before this layout stays
+  reachable at the same path with the same method.
+
+  `GET /admin` is a page, not a menu: it lists Settings `/settings`, Secrets and access `/secrets`, Accounts
+  `/settings/accounts` and System status `/status`, each as a link with a one-line description, and each of those
+  pages shows breadcrumbs "Admin" then its own name.
+
+- **SPEC-4.3.65**: At viewport widths of `761px` and wider, the side navigation stays in view while the page scrolls.
+  The brand mark and app name at the top of the side navigation stay pinned there while the navigation's own list
+  scrolls under them, and below `761px` they sit in the top bar beside the menu button. The Admin link, a "What is
+  new" link (`SPEC-4.3.73`), the API link and the version and build line form a footer that stays pinned at the
+  bottom of the side navigation, so only the groups between the brand and the footer scroll.
+  Below `761px` it is hidden behind a menu button in the top bar that opens it as a dialog, from which every entry is one
+  activation away; the dialog closes on Escape and on choosing an entry, and returns focus to the menu button.
+
+- **SPEC-4.3.66**: The top bar stays at the top of the viewport while the page scrolls. It shows the activity status
+  (idle, running with the number of jobs in flight, or paused) as a link to `/status`, the appearance controls
+  (`SPEC-4.3.74`), and an account menu with the signed-in username, a link to Accounts and a Log out button that posts
+  to `/logout`. Once the page has scrolled more than `48px`, the top bar condenses to the page title, the status
+  indicator and the account menu, and it returns to full size when scrolled back above that point. The condensing is
+  script-driven enhancement: without JavaScript the top bar stays full size.
+
+- **SPEC-4.3.67**: Every page has exactly one `h1`, a one-line description under it, and its primary action, if it has
+  one, beside the heading. A page below the top level of the navigation (run detail, job stream, action detail, edit
+  and durations, the Accounts page) shows breadcrumbs from its navigation entry down to itself. Breadcrumbs, Back and
+  Cancel controls are real links to fixed paths, never `history.back()`, so they work on a page opened from a link in
+  an email or a notification.
+
+- **SPEC-4.3.68**: `GET /runs` lists runs newest first with the run search of `SPEC-4.3.3` (summary text, the stream-log
+  option, action, trigger source, recent-run window and the show-empty-runs option) under the same query parameters,
+  and pages through results with real links. The dashboard keeps its recent-runs table and search, under the same
+  parameters, and links to `/runs`.
+
+- **SPEC-4.3.69**: `GET /actions` lists every configured action and the synthetic rows of `SPEC-4.3.2` with each row's
+  kind, schedule, live pause, readiness and dependency-gate state, last run result and next run, and the same trigger,
+  pause and resume controls the dashboard offers, plus a "New action" link to `/actions/new`. `POST /actions` is
+  unchanged: a rejected save re-renders the editor in the POST response (`SPEC-4.3.8`).
+
+- **SPEC-4.3.70**: Secrets, API keys and the access check share one page, `/secrets`, as three sections reached by
+  tabs that are real links. `/access` still answers and shows the same page with the access-check section selected,
+  and every form and post route of the three keeps its path and method. Accounts is reached from the Admin page
+  (`SPEC-4.3.64`). The action detail page shows its durations and
+  events as sections of the same page reached by tabs; their existing paths still answer.
+
+- **SPEC-4.3.71**: A browser sent to `/login` from a page that needed a session returns to that page after a
+  successful sign-in and second factor. The return target is carried as a relative path that must begin with a single
+  `/`; any other value (an absolute URL, a scheme-relative `//` path, a path under `/api/`) is discarded and the browser
+  lands on `/`.
+
+#### Collapsible sections and the update tour
+
+- **SPEC-4.3.72**: Secondary panels that a page shows below its primary content (the step timing on run detail, each
+  report group under "Where the time goes", the outcome table on run detail, the advanced options of an action form)
+  are disclosures built on `details` and `summary`, so they open and close without JavaScript. Each closed disclosure's
+  summary line shows the one figure that matters most from inside it. Primary content is never collapsed by default,
+  a page with three or more disclosures offers "Expand all", and the open or closed state of each is remembered per
+  account.
+
+- **SPEC-4.3.73**: The first time an account signs in after an upgrade whose release declares a "what is new" entry,
+  the Overview opens a modal dialog stepping through that entry's slides (where moved pages and controls now are, and
+  how new views work), with a step count, Back, Next, Skip and Done. The dialog keeps one height across all slides,
+  sits in a corner rather than over the page center, and each slide highlights the page element it describes by
+  dimming the rest of the page around it (the dimming is one fixed overlay that follows the element's
+  position as the page or the side navigation scrolls, so a scrolling container never clips it; a small element also gets an accent outline; the side navigation and top
+  bar are spotlighted only, never outlined, and a collapsed
+  group or section holding the element is opened first; when a slide is presented, the page scrolls once so the
+  element sits fully in view a little above the middle of the space below the top bar, unless it is part of the
+  pinned side navigation or top bar); a slide also shows a short looping illustration of that element in use,
+  which stays still when the browser asks for reduced motion. The dialog has `role="dialog"` and
+  `aria-modal="true"`, keeps keyboard focus inside itself, closes on Escape and returns focus to where it was. Skip or
+  Done records the entry as seen for that account, so it is not shown again; the account menu has a "What is new" item
+  that reopens the latest entry at any time. The dialog never blocks a page other than the Overview, and a
+  release with no entry shows nothing.
+
+#### Appearance: palettes and color modes
+
+- **SPEC-4.3.74**: Every page, signed-in or not (the landing page, `/login`, `/login/2fa`, `/setup`,
+  `/account/2fa/setup`, `/invite/{token}` and the error pages of `SPEC-4.3.40` included), takes its colors only from one
+  set of named color tokens, defined once. The token set covers at least: page background, panel, raised surface,
+  divider, text, secondary text, accent, text on accent, control border, focus indicator, and the success, warning,
+  danger and info status colors. No template or stylesheet outside that one definition uses a literal color, except the
+  QR code's white quiet zone.
+
+- **SPEC-4.3.75**: Six palettes define the token set, each with a light and a dark variant: Clarence (the default),
+  Graphite, Phosphor, Dusk, Gruvbox and High contrast. In every one of the twelve variants, text, secondary text,
+  accent text and each status color reach a contrast ratio of at least `4.5:1` against every background they are drawn
+  on, and control borders and the focus indicator reach at least `3:1` against the surfaces next to them (Web Content Accessibility Guidelines 2.2
+  success criteria 1.4.3 and 1.4.11). A unit test computes every such pair from the token definitions and fails on any
+  pair below its minimum.
+
+- **SPEC-4.3.76**: The appearance controls offer the palette and a three-way color mode: System, Light and Dark. System
+  follows the browser's `prefers-color-scheme` and changes with it while the page is open. The choice is stored in a
+  first-party cookie (`SameSite=Lax`; it holds no secret) that the server reads on every
+  request, including signed-out ones, and writes into the root element as attributes, so the first paint already uses
+  the chosen palette and mode with no flash and no script required. With no cookie, the palette is Clarence and the mode
+  is Dark.
+
+- **SPEC-4.3.77**: The page's `color-scheme` follows the active mode, so native form controls, date pickers and
+  scrollbars match it, and every scrolling region (the page itself, the side navigation, wide tables, the job stream)
+  colors its scrollbar from the control-border and background tokens.
+
+- **SPEC-4.3.78**: Status is never carried by color alone: every status badge, banner and table cell pairs its color
+  with a text label and an inline SVG icon from one fixed set (success, failure, warning, information, running, paused,
+  cancelled), and decorative icons are hidden from assistive technology. Typed characters stand in for icons nowhere.
+
+#### Dashboard: in-flight views
+
+- **SPEC-4.3.79**: The in-flight list of `SPEC-4.3.57` has two views, chosen by a control beside its heading and kept
+  in the appearance cookie of `SPEC-4.3.76`. Comfortable (the default) shows one row per job with its issue key,
+  action, a horizontal timeline of the attempt's recorded steps (`SPEC-3.14.1`) with the current step marked as in
+  progress, the elapsed time and a link to the job stream. Compact shows the same jobs as a table of issue key, action,
+  current step in words, elapsed time and the stream link, with no timeline. Both views carry every field and highlight
+  that `SPEC-4.3.57` requires. Any motion in the timeline stops when the browser asks for reduced motion.
+
+#### Accessibility
+
+- **SPEC-4.3.80**: Every page meets Web Content Accessibility Guidelines 2.2 Level AA in each palette and mode. In particular: every form control has a
+  visible label tied to it, and a field error is tied to its field with `aria-describedby` and marks it
+  `aria-invalid`; every control is reachable and operable by keyboard alone with a visible focus indicator; interactive
+  targets are at least `24` by `24` CSS pixels; a live region announces the result of an action that updates the page
+  without a reload; and no page scrolls sideways at a width of `320px` except inside a table or the job stream.
 
 ### 4.4 Webhooks
 
