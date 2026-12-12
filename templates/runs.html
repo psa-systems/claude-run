@@ -1,0 +1,122 @@
+{% extends "base.html" %}
+{% block title %}Runs - claude-run{% endblock %}
+{% block bar_title %}Runs{% endblock %}
+{% block heading %}Runs{% endblock %}
+{% block desc %}Every run of every action, newest first.{% endblock %}
+{% block main %}
+<form role="search" method="get" action="/runs" class="filters" style="display:flex;flex-wrap:wrap;gap:12px;align-items:flex-end;margin-bottom:16px">
+  <div style="display:flex;flex-direction:column;gap:5px;flex:1 1 260px">
+    <label for="runs-q">Search run summaries</label>
+    <input id="runs-q" type="search" name="q" value="{{ search_q }}" autocomplete="off">
+  </div>
+  <div style="display:flex;flex-direction:column;gap:5px">
+    <label for="runs-action">Action</label>
+    <select id="runs-action" name="action">
+      <option value=""{% if view.action.is_empty() %} selected{% endif %}>All actions</option>
+      {% for a in action_options %}<option value="{{ a }}"{% if view.action.as_str() == a.as_str() %} selected{% endif %}>{{ a }}</option>{% endfor %}
+    </select>
+  </div>
+  <div style="display:flex;flex-direction:column;gap:5px">
+    <label for="runs-triggered">Started by</label>
+    <select id="runs-triggered" name="triggered">
+      <option value=""{% if view.triggered.is_empty() %} selected{% endif %}>Anything</option>
+      {% for t in triggered_options %}<option value="{{ t }}"{% if view.triggered.as_str() == t.as_str() %} selected{% endif %}>{{ t }}</option>{% endfor %}
+    </select>
+  </div>
+  <div style="display:flex;flex-direction:column;gap:5px">
+    <label for="runs-exit">Result</label>
+    <select id="runs-exit" name="exit">
+      <option value=""{% if view.exit.is_empty() %} selected{% endif %}>Any result</option>
+      <option value="success"{% if view.exit == "success" %} selected{% endif %}>Success</option>
+      <option value="failed"{% if view.exit == "failed" %} selected{% endif %}>Failed</option>
+      <option value="cancelled"{% if view.exit == "cancelled" %} selected{% endif %}>Cancelled</option>
+      <option value="paused"{% if view.exit == "paused" %} selected{% endif %}>Paused</option>
+      <option value="running"{% if view.exit == "running" %} selected{% endif %}>Running</option>
+    </select>
+  </div>
+  <div style="display:flex;flex-direction:column;gap:5px">
+    <label for="runs-outcome">Job outcome</label>
+    <select id="runs-outcome" name="outcome">
+      <option value=""{% if view.outcome.is_empty() %} selected{% endif %}>Any outcome</option>
+      <option value="failed"{% if view.outcome == "failed" %} selected{% endif %}>A job failed</option>
+      <option value="timedout"{% if view.outcome == "timedout" %} selected{% endif %}>A job timed out</option>
+    </select>
+  </div>
+  <input type="hidden" name="sort" value="{{ view.sort }}">
+  <input type="hidden" name="dir" value="{{ view.dir }}">
+  <label style="display:flex;gap:8px;align-items:center;min-height:36px"><input type="checkbox" name="in_stream" value="true"{% if in_stream %} checked{% endif %}> Also search stream logs</label>
+  <label style="display:flex;gap:8px;align-items:center;min-height:36px"><input type="checkbox" name="show_empty" value="true"{% if show_empty %} checked{% endif %}> Show empty runs</label>
+  <button class="btn primary" type="submit">Search</button>
+  {% if search.is_some() %}<a class="btn" href="/runs">Clear</a>{% endif %}
+</form>
+
+{% if let Some(sr) = search %}
+  <p class="dim" role="status">{{ sr.hits.len() }} job(s) match "{{ sr.q }}"{% if sr.in_stream %} in summaries or the stream logs of {{ sr.files_searched }} failed attempt(s){% if sr.capped %}, capped at {{ sr.max_files }} files{% endif %}{% endif %}.</p>
+  {% if !sr.unreadable.is_empty() %}
+  <div class="banner warn">{{ crate::web::shell::icon("warning")|safe }}<div><strong>{{ sr.unreadable.len() }} stream log(s) could not be read,</strong> so this search says nothing about them.</div></div>
+  {% endif %}
+  {% if !sr.hits.is_empty() %}
+  <div class="tbl"><table>
+    <caption class="sr">Search results</caption>
+    <thead><tr><th scope="col">Run</th><th scope="col">Action</th><th scope="col">Job</th><th scope="col">Attempt</th><th scope="col">When</th><th scope="col">Status</th><th scope="col">Match</th><th scope="col">Snippet</th></tr></thead>
+    <tbody>
+    {% for h in sr.hits %}
+      <tr>
+        <td class="mono"><a href="/runs/{{ h.run_id }}">#{{ h.run_id }}</a></td>
+        <td>{{ h.action_name }}</td>
+        <td class="mono"><a href="/runs/{{ h.run_id }}/jobs/{{ h.job_key }}/attempt/{{ h.attempt }}">{{ h.job_key }}</a></td>
+        <td class="mono">{{ h.attempt }}</td>
+        <td class="mono dim">{{ h.ts|datetime }}</td>
+        <td>{% if h.timed_out %}<span class="badge warn">{{ crate::web::shell::badge_icon("warn")|safe }}timed out</span>{% else if h.ok %}<span class="badge ok">{{ crate::web::shell::badge_icon("ok")|safe }}ok</span>{% else %}<span class="badge bad">{{ crate::web::shell::badge_icon("bad")|safe }}failed</span>{% endif %}</td>
+        <td>{% if h.matched_summary %}summary {% endif %}{% if h.matched_stream %}stream{% endif %}</td>
+        <td class="dim mono" style="font-size:12px">{{ h.snippet }}</td>
+      </tr>
+    {% endfor %}
+    </tbody>
+  </table></div>
+  {% endif %}
+{% else %}
+  {% if recent_runs.is_empty() %}
+  <div class="card"><span class="dim">No runs match.</span></div>
+  {% else %}
+  <div class="tbl"><table>
+    <caption class="sr">Runs, page {{ page.page }} of {{ page.total_pages }}</caption>
+    <thead><tr>
+      <th scope="col"><a class="sort-link" href="{{ self.sort_href("run") }}">Run{{ view.arrow("run")|safe }}</a></th>
+      <th scope="col"><a class="sort-link" href="{{ self.sort_href("action") }}">Action{{ view.arrow("action")|safe }}</a></th>
+      <th scope="col"><a class="sort-link" href="{{ self.sort_href("started") }}">Started{{ view.arrow("started")|safe }}</a></th>
+      <th scope="col"><a class="sort-link" href="{{ self.sort_href("duration") }}">Duration{{ view.arrow("duration")|safe }}</a></th>
+      <th scope="col">Started by</th>
+      <th scope="col"><a class="sort-link" href="{{ self.sort_href("jobs") }}">Jobs{{ view.arrow("jobs")|safe }}</a></th>
+      <th scope="col"><a class="sort-link" href="{{ self.sort_href("exit") }}">Result{{ view.arrow("exit")|safe }}</a></th>
+    </tr></thead>
+    <tbody>
+    {% for r in recent_runs %}
+      <tr>
+        <td class="mono"><a href="/runs/{{ r.id }}">#{{ r.id }}</a></td>
+        <td>{{ r.action_name }}</td>
+        <td class="mono dim">{{ r.started_at|datetime }}</td>
+        <td class="mono">{{ r.duration() }}</td>
+        <td class="dim">{{ r.triggered_by }}</td>
+        <td class="mono">{{ r.jobs_processed }}{% if r.failed_jobs > 0 %} <span class="badge bad">{{ crate::web::shell::badge_icon("bad")|safe }}{{ r.failed_jobs }} failed</span>{% endif %}</td>
+        <td>
+          {% match r.exit_code %}
+            {% when Some(0) %}<span class="badge ok">{{ crate::web::shell::badge_icon("ok")|safe }}success</span>
+            {% when Some(1) %}<span class="badge pause">{{ crate::web::shell::badge_icon("pause")|safe }}paused</span>
+            {% when Some(130) %}<span class="badge cancel">{{ crate::web::shell::badge_icon("cancel")|safe }}cancelled</span>
+            {% when Some(c) %}<span class="badge bad">{{ crate::web::shell::badge_icon("bad")|safe }}failed ({{ c }})</span>
+            {% when None %}<span class="badge run">{{ crate::web::shell::badge_icon("run")|safe }}running</span>
+          {% endmatch %}
+        </td>
+      </tr>
+    {% endfor %}
+    </tbody>
+  </table></div>
+  <nav class="pagination" aria-label="Pages" style="display:flex;gap:12px;align-items:center;margin:14px 0">
+    {% if page.has_prev %}<a class="btn" href="{{ self.prev_href() }}" rel="prev">Previous</a>{% else %}<span class="btn" aria-disabled="true">Previous</span>{% endif %}
+    <span class="dim">{{ page.start }}-{{ page.end }} of {{ page.total }}, page {{ page.page }} of {{ page.total_pages }}</span>
+    {% if page.has_next %}<a class="btn" href="{{ self.next_href() }}" rel="next">Next</a>{% else %}<span class="btn" aria-disabled="true">Next</span>{% endif %}
+  </nav>
+  {% endif %}
+{% endif %}
+{% endblock %}

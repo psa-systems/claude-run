@@ -1,7 +1,11 @@
 {% extends "base.html" %}
 {% block title %}{{ action.name }} - claude-run{% endblock %}
-{% block breadcrumb %}<a href="/">Dashboard</a><span class="sep">/</span><span class="current">{{ action.name }}</span>{% endblock %}
+{% block breadcrumb %}<a href="/actions">Actions</a><span aria-hidden="true">/</span><span class="current">{{ action.name }}</span>{% endblock %}
+{% block bar_title %}{{ action.name }}{% endblock %}
+{% block heading %}{{ action.name }}{% endblock %}
+{% block desc %}{% if action.synthetic %}Event-driven, read-only.{% else %}{% if let Some(k) = action.schedule_kind %}Schedule: {{ k }}{% if let Some(sp) = action.schedule_spec %} {{ sp }}{% endif %}.{% else %}Runs only when triggered.{% endif %}{% endif %}{% endblock %}
 {% block main %}
+<nav class="tabs" aria-label="Action sections"><a href="/actions/{{ action.name }}" aria-current="page">Overview</a><a href="/actions/{{ action.name }}/durations">Durations</a><a href="#events">Events</a></nav>
 
 <div id="poll-region"
      hx-get="/actions/{{ action.name }}?show_empty={{ show_empty }}"
@@ -9,12 +13,12 @@
      hx-select="#poll-region"
      hx-swap="outerHTML">
 
-<h2>{{ action.name }}</h2>
+
 
 <div class="card">
   {% if action.synthetic %}
   <dl class="kv">
-    <dt>Kind</dt>          <dd><span class="badge ok">event-driven</span> {{ action.name }} (read-only)</dd>
+    <dt>Kind</dt>          <dd><span class="badge ok">{{ crate::web::shell::badge_icon("ok")|safe }}event-driven</span> {{ action.name }} (read-only)</dd>
     {% if action.name == "webhook-comment" %}
     <dt>Source</dt>        <dd>{{ action.providers }} webhook deliveries; <code>/claude</code> comment commands.</dd>
     {% else %}
@@ -25,7 +29,7 @@
   <div class="row-actions" style="margin-top: 16px;">
     <a class="btn" href="/actions/{{ action.name }}/durations">Durations</a>
     <a class="btn" href="/logs?action={{ action.name }}">View logs</a>
-    <span class="badge neutral">read-only - no edit / delete / trigger</span>
+    <span class="badge neutral">{{ crate::web::shell::badge_icon("neutral")|safe }}read-only - no edit / delete / trigger</span>
   </div>
   {% else %}
   <dl class="kv">
@@ -38,7 +42,7 @@
       <dt>Parse error</dt> <dd style="color: var(--bad);">{{ e }}</dd>
     {% endif %}
     {% if let Some(p) = paused %}
-      <dt>Paused</dt>      <dd><span class="badge pause">paused</span> since {{ p.paused_at|datetime }}{% if let Some(r) = p.reason %} - {{ r }}{% endif %}</dd>
+      <dt>Paused</dt>      <dd><span class="badge pause">{{ crate::web::shell::badge_icon("pause")|safe }}paused</span> since {{ p.paused_at|datetime }}{% if let Some(r) = p.reason %} - {{ r }}{% endif %}</dd>
     {% endif %}
   </dl>
   <div class="row-actions" style="margin-top: 16px;">
@@ -78,12 +82,15 @@
 {# A count, not the log. The rows (with every filter) are on the
    global Logs screen; a diagnostic that re-fires every poll therefore costs one
    line here instead of burying the rest of the page. #}
-{% if event_count > 0 %}
-<h2>Input errors / warnings</h2>
+<h2 id="events" tabindex="-1">Events</h2>
 <div class="card">
-  <p class="dim" style="margin-top: 0;">{{ event_count }} poll/input-phase diagnostics (e.g. VCS probe failures) since this serve started. These skip a project's issues before any job is created, so they do not appear in the per-run job outcomes below. <a href="/logs?action={{ action.name }}">View logs</a> for every event.</p>
+  {% if event_count > 0 %}
+  <p style="margin-top: 0;"><strong>Input errors / warnings:</strong> {{ event_count }} poll/input-phase diagnostics (e.g. VCS probe failures) since this serve started. These skip a project's issues before any job is created, so they do not appear in the per-run job outcomes below.</p>
+  {% else %}
+  <p class="dim" style="margin-top: 0;">No input errors or warnings since this serve started.</p>
+  {% endif %}
+  <p style="margin-bottom:0"><a href="/logs?action={{ action.name }}">View logs</a> for every event of this action, with filters.</p>
 </div>
-{% endif %}
 
 <h2>Recent runs
   <label style="float: right; font-size: 11px; text-transform: none; letter-spacing: 0; font-weight: normal; cursor: pointer;">
@@ -114,12 +121,12 @@
           <td class="mono">{{ r.jobs_processed }}{% if r.failed_jobs > 0 %} <span style="color: var(--bad);">({{ r.failed_jobs }} failed)</span>{% endif %}</td>
           <td class="mono">
             {% match r.exit_code %}
-              {% when Some(0) %}<span class="badge ok">0</span>
+              {% when Some(0) %}<span class="badge ok">{{ crate::web::shell::badge_icon("ok")|safe }}0</span>
               {# Stopped by the global pause, not a failure. #}
-              {% when Some(1) %}<span class="badge pause">paused</span>
-              {% when Some(130) %}<span class="badge cancel">cancelled</span>
-              {% when Some(c) %}<span class="badge bad">{{ c }}</span>
-              {% when None %}<span class="badge warn">running</span>
+              {% when Some(1) %}<span class="badge pause">{{ crate::web::shell::badge_icon("pause")|safe }}paused</span>
+              {% when Some(130) %}<span class="badge cancel">{{ crate::web::shell::badge_icon("cancel")|safe }}cancelled</span>
+              {% when Some(c) %}<span class="badge bad">{{ crate::web::shell::badge_icon("bad")|safe }}{{ c }}</span>
+              {% when None %}<span class="badge warn">{{ crate::web::shell::badge_icon("run")|safe }}running</span>
             {% endmatch %}
           </td>
         </tr>

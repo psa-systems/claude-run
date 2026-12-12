@@ -1,0 +1,119 @@
+{% let tsh = crate::web::shell::ctx() %}{% if tsh.whats_new %}
+<div class="tour-dlg" id="tour" role="dialog" aria-modal="true" aria-labelledby="tour-t" aria-describedby="tour-b" hidden>
+  <div style="display:flex;justify-content:space-between;align-items:center">
+    <span class="dim" id="tour-count" aria-live="polite">What is new</span>
+    <button type="button" class="btn" data-tour="skip" style="min-height:28px;padding:3px 10px;font-size:13px">Skip</button>
+  </div>
+  <div class="mini" aria-hidden="true">
+    <i style="left:0;top:0;width:70px;height:110px;border-radius:0;background:var(--panel)"></i>
+    <i style="left:10px;top:10px;width:40px;height:5px;background:var(--line)"></i>
+    <i style="left:10px;top:24px;width:46px;height:5px;background:var(--line)"></i>
+    <i style="left:10px;top:36px;width:34px;height:5px;background:var(--line)"></i>
+    <i style="left:10px;top:48px;width:42px;height:5px;background:var(--line)"></i>
+    <i style="left:10px;top:62px;width:30px;height:5px;background:var(--line)"></i>
+    <i style="left:10px;top:84px;width:44px;height:5px;background:var(--line)"></i>
+    <i style="left:10px;top:96px;width:36px;height:5px;background:var(--line)"></i>
+    <i style="left:70px;top:0;width:330px;height:19px;border-radius:0;background:var(--panel);border-bottom:1px solid var(--line)"></i>
+    <i style="left:84px;top:28px;width:120px;height:9px"></i>
+    <i style="left:84px;top:50px;width:292px;height:7px"></i>
+    <i style="left:84px;top:62px;width:292px;height:7px"></i>
+    <i style="left:84px;top:86px;width:292px;height:16px"></i>
+    <span class="ring" id="tour-ring"></span>
+    <svg class="cur" id="tour-cur" width="14" height="18" viewBox="0 0 14 18"><path d="M1 1l11 9-5 .6 3 6-2 1-3-6-4 3z" fill="currentColor" stroke="var(--bg)" stroke-width="1.2" stroke-linejoin="round"/></svg>
+  </div>
+  <h2 id="tour-t"></h2>
+  <p class="body" id="tour-b"></p>
+  <p class="dim" style="margin:0;font-size:14px">Highlighted on the page: <strong id="tour-where" style="color:var(--fg)"></strong></p>
+  <div style="display:flex;align-items:center;gap:10px">
+    <div class="tour-dots" id="tour-dots" aria-hidden="true"></div>
+    <button type="button" class="btn" data-tour="back">Back</button>
+    <button type="button" class="btn primary" data-tour="next">Next</button>
+    <button type="button" class="btn primary" data-tour="done">Done</button>
+  </div>
+</div>
+<script>
+(function () {
+  // SPEC-4.3.73: the "what is new" tour, shown on the Overview until Skip or Done.
+  var S = [
+    { title: 'Navigation is on the side', body: 'Pages are grouped into Operate and Insights, with Admin, What is new and the version pinned at the bottom. Every old address still works.', where: 'Side menu', sel: 'nav.side', r: [4, 4, 62, 102] },
+    { title: 'Runs has its own page', body: 'Search, filters and the stream-log search are on Runs. Overview keeps the latest runs and a link to the rest.', where: 'Side menu, Runs', sel: 'nav.side a[href="/runs"]', r: [8, 21, 54, 10] },
+    { title: 'In flight, comfortable or compact', body: 'Pick Comfortable for a step timeline per job or Compact for one line per job. Your choice is remembered.', where: 'Overview, In flight', sel: '#inflight', r: [80, 46, 300, 28] },
+    { title: 'Colors and dark mode', body: 'Choose a palette and System, Light or Dark in the top bar. Clarence is the default.', where: 'Top bar', sel: 'header.hdr', r: [72, 2, 322, 15] },
+    { title: 'Fewer places to look', body: 'Secrets, API keys and the access check share one page. Settings, Accounts and System status sit under Admin. Sections you collapse stay collapsed.', where: 'Side menu, Admin', sel: '.side-foot a[href="/admin"]', r: [8, 80, 54, 10] }
+  ];
+  var dlg = document.getElementById('tour'), i = 0, raf = 0, prevFocus = null, lastSel = null;
+  var $ = function (id) { return document.getElementById(id); };
+  var reduce = matchMedia('(prefers-reduced-motion: reduce)');
+  var box = function () {
+    return $('tour-box') || document.body.appendChild(Object.assign(document.createElement('div'), { id: 'tour-box' }));
+  };
+  var clear = function () { cancelAnimationFrame(raf); var b = $('tour-box'); if (b) b.remove(); };
+  var show = function () {
+    var s = S[i];
+    $('tour-t').textContent = s.title; $('tour-b').textContent = s.body; $('tour-where').textContent = s.where;
+    $('tour-count').textContent = 'What is new, step ' + (i + 1) + ' of ' + S.length;
+    $('tour-dots').innerHTML = S.map(function (_, k) { return '<span' + (k === i ? ' class="on"' : '') + '></span>'; }).join('');
+    dlg.querySelector('[data-tour=back]').hidden = i === 0;
+    dlg.querySelector('[data-tour=next]').hidden = i === S.length - 1;
+    dlg.querySelector('[data-tour=done]').hidden = i !== S.length - 1;
+    var r = s.r;
+    Object.assign($('tour-ring').style, { left: r[0] + 'px', top: r[1] + 'px', width: r[2] + 'px', height: r[3] + 'px' });
+    $('tour-cur').style.setProperty('--tx', (r[0] + r[2] / 2) + 'px');
+    $('tour-cur').style.setProperty('--ty', (r[1] + r[3] / 2) + 'px');
+    clear();
+    var el = document.querySelector(s.sel);
+    if (!el) return;
+    if (el.tagName === 'DETAILS') el.open = true;
+    for (var d = el.closest('details'); d; d = d.parentElement && d.parentElement.closest('details')) d.open = true;
+    var r0 = el.getBoundingClientRect();
+    if (!r0.width || !r0.height) return;
+    var fresh = lastSel !== s.sel; lastSel = s.sel;
+    var side = el.closest('.side-scroll');
+    if (fresh && side && el !== side) {
+      var sr = side.getBoundingClientRect();
+      side.scrollTo({ top: side.scrollTop + (r0.top - sr.top) - side.clientHeight * 0.4 + r0.height / 2 });
+    }
+    var b = box();
+    b.className = el.matches('.side, .hdr, .side-scroll') ? 'flat' : '';
+    var place = function () {
+      var q = el.getBoundingClientRect();
+      Object.assign(b.style, { top: q.top + 'px', left: q.left + 'px', width: q.width + 'px', height: q.height + 'px' });
+      raf = requestAnimationFrame(place);
+    };
+    place();
+    if (fresh && !el.closest('.side, .hdr')) {
+      var head = document.querySelector('.hdr').getBoundingClientRect().height;
+      var q = el.getBoundingClientRect(), room = innerHeight - head;
+      var want = q.height > room * 0.8 ? q.top - head - 16 : q.top - head - (room * 0.42 - q.height / 2);
+      window.scrollTo({ top: Math.max(0, scrollY + want), behavior: reduce.matches ? 'auto' : 'smooth' });
+    }
+  };
+  var close = function (record) {
+    clear(); dlg.hidden = true; document.removeEventListener('keydown', keys, true);
+    if (record) window.crPref('whatsnew', '{{ tsh.whats_new_id() }}');
+    if (prevFocus && prevFocus.focus) prevFocus.focus();
+  };
+  var keys = function (e) {
+    if (e.key === 'Escape') { e.preventDefault(); close(true); return; }
+    if (e.key !== 'Tab') return;
+    var f = Array.prototype.filter.call(dlg.querySelectorAll('button'), function (x) { return !x.hidden; });
+    if (!f.length) return;
+    var a = document.activeElement;
+    if (!dlg.contains(a)) { e.preventDefault(); f[0].focus(); return; }
+    if (e.shiftKey && a === f[0]) { e.preventDefault(); f[f.length - 1].focus(); }
+    else if (!e.shiftKey && a === f[f.length - 1]) { e.preventDefault(); f[0].focus(); }
+  };
+  dlg.addEventListener('click', function (e) {
+    var t = e.target.closest('[data-tour]'); if (!t) return;
+    var k = t.dataset.tour;
+    if (k === 'next') { i = Math.min(S.length - 1, i + 1); show(); dlg.querySelector(i === S.length - 1 ? '[data-tour=done]' : '[data-tour=next]').focus(); }
+    else if (k === 'back') { i = Math.max(0, i - 1); show(); dlg.querySelector(i === 0 ? '[data-tour=next]' : '[data-tour=back]').focus(); }
+    else close(true);
+  });
+  prevFocus = document.activeElement;
+  dlg.hidden = false; show();
+  document.addEventListener('keydown', keys, true);
+  dlg.querySelector('[data-tour=next]').focus();
+})();
+</script>
+{% endif %}

@@ -37,7 +37,10 @@ reverse proxy (and whatever the proxy already enforces) and complete setup promp
 
 Once the instance has a browser login (an account, or the pre-setup `auth_username` pair), a signed-out browser at `/`
 sees a landing page with a **Sign in** button rather than a redirect to `/login`; every other page still redirects to
-`/login`, and API clients still get `401` (`SPEC-7.16.1` through `SPEC-7.16.3`).
+`/login`, and API clients still get `401` (`SPEC-7.16.1` through `SPEC-7.16.3`). That redirect carries the page asked
+for as `/login?next=<path>`, and a successful sign-in (and second factor) returns there. Only a relative path with one
+leading `/` is followed; anything else, including a path under `/api/`, lands on `/` (`SPEC-4.3.71`). **Log out** in the
+account menu posts to `/logout`; a `GET /logout` still works.
 
 Every account after the first comes from an invite, not from `/setup`. Any signed-in account can open **Accounts**
 (`/settings/accounts`) and create a single-use invite link, valid for 72 hours and shown exactly once. The invitee

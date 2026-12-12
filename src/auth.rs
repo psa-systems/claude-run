@@ -50,7 +50,7 @@ use crate::db::DbPool;
 use crate::web_admin::Account;
 use askama::Template;
 use axum::{
-    extract::{Extension, Form, Path, Request, State},
+    extract::{Extension, Form, Path, Query, Request, State},
     http::{header, HeaderMap, HeaderValue, Method, StatusCode},
     middleware::Next,
     response::{Html, IntoResponse, Redirect, Response},
@@ -458,7 +458,7 @@ pub fn protect(router: Router, gate: TokenGate) -> Router {
     let auth_routes = Router::new()
         .route("/login", get(login_page).post(login_submit))
         .route("/login/2fa", get(login_totp_page).post(login_totp_submit))
-        .route("/logout", get(logout))
+        .route("/logout", get(logout).post(logout))
         .route("/setup", get(setup_page).post(setup_submit))
         .route(
             "/account/2fa/setup",
@@ -469,7 +469,11 @@ pub fn protect(router: Router, gate: TokenGate) -> Router {
         .route("/settings/accounts/invite", post(create_invite_submit))
         .route("/settings/accounts/remove", post(remove_account_submit))
         .route("/settings/accounts/revoke", post(revoke_invite_submit))
-        .with_state(gate.clone());
+        .with_state(gate.clone())
+        .layer(axum::middleware::from_fn_with_state(
+            gate.pool.clone(),
+            crate::web::shell::layer,
+        ));
     router
         .merge(auth_routes)
         .layer(axum::middleware::from_fn_with_state(gate, require_token))
@@ -486,7 +490,14 @@ pub fn protect(router: Router, gate: TokenGate) -> Router {
 /// to present yet. On a valid session the resolved [`Account`] is attached to
 /// the request as an extension for downstream handlers; the legacy sentinel
 /// session carries none.
-async fn require_token(State(gate): State<TokenGate>, request: Request, next: Next) -> Response {
+async fn require_token(
+    State(gate): State<TokenGate>,
+    mut request: Request,
+    next: Next,
+) -> Response {
+    request
+        .extensions_mut()
+        .insert(crate::web::shell::GatePresent);
     // The webhook route authenticates itself via HMAC and Forgejo cannot send a
     // bearer token, so it is never gated here. The auth routes (and invite
     // acceptance) must be reachable unauthenticated or there is no way in. The
@@ -575,7 +586,8 @@ async fn require_token(State(gate): State<TokenGate>, request: Request, next: Ne
     // here (it returned above), so it still serves only `/setup`.
     if gate.has_browser_login().await && request.method() == Method::GET {
         if path == "/" && wants_html(&request) {
-            return render_landing();
+            let shell = crate::web::shell::signed_out(request.headers());
+            return crate::web::shell::scope(shell, async { render_landing() }).await;
         }
         if path == crate::web::MASCOT_PATH {
             return next.run(request).await;
@@ -584,7 +596,13 @@ async fn require_token(State(gate): State<TokenGate>, request: Request, next: Ne
     // Send browsers to the login form (when there is one) instead of a bare 401,
     // so a password manager can complete the sign-in. API clients still get 401.
     if gate.has_browser_login().await && request.method() == Method::GET && wants_html(&request) {
-        return Redirect::to("/login").into_response();
+        // SPEC-4.3.71: carry the page the browser asked for through the sign-in.
+        let target = request
+            .uri()
+            .path_and_query()
+            .map(|p| p.as_str().to_string())
+            .unwrap_or_default();
+        return Redirect::to(&login_url(&target)).into_response();
     }
     (
         StatusCode::UNAUTHORIZED,
@@ -613,12 +631,14 @@ struct LandingTpl {
 #[template(path = "login.html")]
 struct LoginTpl {
     error: Option<String>,
+    next: String,
 }
 
 #[derive(Template)]
 #[template(path = "login_2fa.html")]
 struct LoginTotpTpl {
     error: Option<String>,
+    next: String,
 }
 
 #[derive(Template)]
@@ -667,11 +687,22 @@ struct AccountsTpl {
 struct LoginForm {
     username: String,
     password: String,
+    #[serde(default)]
+    next: String,
+}
+
+/// SPEC-4.3.71: the return target a sign-in carries.
+#[derive(Deserialize, Default)]
+struct NextQuery {
+    #[serde(default)]
+    next: String,
 }
 
 #[derive(Deserialize)]
 struct LoginTotpForm {
     code: String,
+    #[serde(default)]
+    next: String,
 }
 
 #[derive(Deserialize)]
@@ -706,11 +737,34 @@ struct RevokeInviteForm {
 // SPEC-7.6.1 through SPEC-7.6.6: the login form is unreachable before the instance is configured.
 /// GET `/login`: render the sign-in form, or bounce to setup when the instance
 /// has no credential to sign in with.
-async fn login_page(State(gate): State<TokenGate>) -> Response {
+async fn login_page(State(gate): State<TokenGate>, Query(q): Query<NextQuery>) -> Response {
     if !gate.configured().await {
         return Redirect::to("/setup").into_response();
     }
-    render_login(None, StatusCode::OK)
+    render_login(None, StatusCode::OK, &q.next)
+}
+
+/// SPEC-4.3.71: a return target is a relative path with one leading `/`, never under `/api/`.
+pub fn safe_next(raw: &str) -> Option<&str> {
+    let ok = raw.starts_with('/')
+        && !raw.starts_with("//")
+        && !raw.starts_with("/\\")
+        && raw != "/api"
+        && !raw.starts_with("/api/")
+        && !raw.starts_with("/api?")
+        && !raw.chars().any(|c| c.is_control() || c == '\\');
+    ok.then_some(raw)
+}
+
+/// `/login`, with the return target when one is worth carrying.
+fn login_url(target: &str) -> String {
+    match safe_next(target) {
+        Some(t) if t != "/" => format!(
+            "/login?{}",
+            serde_urlencoded::to_string([("next", t)]).unwrap_or_default()
+        ),
+        _ => "/login".to_string(),
+    }
 }
 
 // SPEC-7.6.1 through SPEC-7.6.6/SPEC-7.10.1 through SPEC-7.10.4: DB-account login (falling back to the legacy pair),
@@ -760,6 +814,7 @@ async fn login_submit(State(gate): State<TokenGate>, Form(form): Form<LoginForm>
         return render_login(
             Some("Invalid username or password.".to_string()),
             StatusCode::UNAUTHORIZED,
+            &form.next,
         );
     }
     // An enrolled account owes a second factor before a session is granted; an
@@ -768,7 +823,14 @@ async fn login_submit(State(gate): State<TokenGate>, Form(form): Form<LoginForm>
     // loads.
     if let Some(account) = matched {
         if account.totp_enrolled() {
-            let mut resp = Redirect::to("/login/2fa").into_response();
+            let to = match safe_next(&form.next) {
+                Some(t) if t != "/" => format!(
+                    "/login/2fa?{}",
+                    serde_urlencoded::to_string([("next", t)]).unwrap_or_default()
+                ),
+                _ => "/login/2fa".to_string(),
+            };
+            let mut resp = Redirect::to(&to).into_response();
             if let Ok(v) = HeaderValue::from_str(&pending_2fa_set_cookie(
                 account.session_key(),
                 account.id,
@@ -778,15 +840,21 @@ async fn login_submit(State(gate): State<TokenGate>, Form(form): Form<LoginForm>
             }
             return resp;
         }
-        return redirect_with_session("/", account.session_key(), account.id);
+        let target = safe_next(&form.next).unwrap_or("/");
+        return redirect_with_session(target, account.session_key(), account.id);
     }
     let Some(token) = gate.token.as_ref() else {
         return render_login(
             Some("No session key is available; check the daemon log.".to_string()),
             StatusCode::INTERNAL_SERVER_ERROR,
+            &form.next,
         );
     };
-    redirect_with_session("/", token, LEGACY_ACCOUNT_ID)
+    redirect_with_session(
+        safe_next(&form.next).unwrap_or("/"),
+        token,
+        LEGACY_ACCOUNT_ID,
+    )
 }
 
 // SPEC-7.8.1 through SPEC-7.8.2/SPEC-7.10.1 through SPEC-7.10.4: the second-factor form requires a live pending-2FA
@@ -794,7 +862,11 @@ async fn login_submit(State(gate): State<TokenGate>, Form(form): Form<LoginForm>
 /// GET `/login/2fa`: render the second-factor form, or bounce to `/login` when
 /// there is no live pending-2FA cookie to redeem (a direct visit, an expired
 /// cookie, or an account that is not enrolled).
-async fn login_totp_page(State(gate): State<TokenGate>, request: Request) -> Response {
+async fn login_totp_page(
+    State(gate): State<TokenGate>,
+    Query(q): Query<NextQuery>,
+    request: Request,
+) -> Response {
     if !gate.configured().await {
         return Redirect::to("/setup").into_response();
     }
@@ -804,7 +876,7 @@ async fn login_totp_page(State(gate): State<TokenGate>, request: Request) -> Res
     if !account.totp_enrolled() {
         return Redirect::to("/login").into_response();
     }
-    render_login_totp(None, StatusCode::OK)
+    render_login_totp(None, StatusCode::OK, &q.next)
 }
 
 // SPEC-7.8.1 through SPEC-7.8.2: resolves and verifies the pending-2FA cookie against the named
@@ -855,6 +927,7 @@ async fn login_totp_submit(
         return render_login_totp(
             Some("This instance cannot verify a second factor (no database handle).".to_string()),
             StatusCode::INTERNAL_SERVER_ERROR,
+            &form.next,
         );
     };
     let Some(key) = gate.secrets_key.clone() else {
@@ -862,11 +935,13 @@ async fn login_totp_submit(
         return render_login_totp(
             Some("2FA verification is unavailable; check the daemon log.".to_string()),
             StatusCode::INTERNAL_SERVER_ERROR,
+            &form.next,
         );
     };
     match crate::web_admin::verify_totp_or_recovery(&pool, &key, &account, &form.code).await {
         Ok(true) => {
-            let mut resp = redirect_with_session("/", account.session_key(), account.id);
+            let target = safe_next(&form.next).unwrap_or("/");
+            let mut resp = redirect_with_session(target, account.session_key(), account.id);
             if let Ok(v) = HeaderValue::from_str(&pending_2fa_clear_cookie()) {
                 resp.headers_mut().append(header::SET_COOKIE, v);
             }
@@ -877,6 +952,7 @@ async fn login_totp_submit(
             let mut resp = render_login_totp(
                 Some("That code is not valid.".to_string()),
                 StatusCode::UNAUTHORIZED,
+                &form.next,
             );
             let cookie = if attempts >= PENDING_2FA_MAX_ATTEMPTS {
                 pending_2fa_clear_cookie()
@@ -893,6 +969,7 @@ async fn login_totp_submit(
             render_login_totp(
                 Some(format!("2FA verification failed: {e}")),
                 StatusCode::INTERNAL_SERVER_ERROR,
+                &form.next,
             )
         }
     }
@@ -1473,15 +1550,17 @@ fn render_landing() -> Response {
     }
 }
 
-fn render_login(error: Option<String>, status: StatusCode) -> Response {
-    match (LoginTpl { error }).render() {
+fn render_login(error: Option<String>, status: StatusCode, next: &str) -> Response {
+    let next = safe_next(next).unwrap_or("").to_string();
+    match (LoginTpl { error, next }).render() {
         Ok(html) => (status, Html(html)).into_response(),
         Err(_) => (StatusCode::INTERNAL_SERVER_ERROR, "login template error").into_response(),
     }
 }
 
-fn render_login_totp(error: Option<String>, status: StatusCode) -> Response {
-    match (LoginTotpTpl { error }).render() {
+fn render_login_totp(error: Option<String>, status: StatusCode, next: &str) -> Response {
+    let next = safe_next(next).unwrap_or("").to_string();
+    match (LoginTotpTpl { error, next }).render() {
         Ok(html) => (status, Html(html)).into_response(),
         Err(_) => (
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -1548,6 +1627,29 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
 
 #[cfg(test)]
 mod tests {
+
+    /// SPEC-4.3.71: only a relative path with one leading slash, never under `/api/`, is a return target.
+    #[test]
+    fn return_targets_are_relative_paths_outside_the_api() {
+        assert_eq!(super::safe_next("/runs/4?x=1"), Some("/runs/4?x=1"));
+        assert_eq!(super::safe_next("/"), Some("/"));
+        for bad in [
+            "",
+            "runs",
+            "//evil.example",
+            "https://evil.example/",
+            "/api/status",
+            "/api",
+            "/\\evil",
+            "/a\nb",
+        ] {
+            assert_eq!(super::safe_next(bad), None, "{bad:?}");
+        }
+        assert_eq!(super::login_url("/runs/4"), "/login?next=%2Fruns%2F4");
+        assert_eq!(super::login_url("/"), "/login");
+        assert_eq!(super::login_url("//evil"), "/login");
+    }
+
     use super::*;
     use axum::{body::Body, routing::get};
     use tower::ServiceExt; // for `oneshot`
@@ -1959,7 +2061,10 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(resp.status(), StatusCode::SEE_OTHER);
-        assert_eq!(resp.headers().get(header::LOCATION).unwrap(), "/login");
+        assert_eq!(
+            resp.headers().get(header::LOCATION).unwrap(),
+            "/login?next=%2Flogs"
+        );
     }
 
     async fn body_text(resp: Response) -> String {
@@ -2005,6 +2110,7 @@ mod tests {
             let href = href.split('"').next().unwrap();
             assert!(
                 href == "/"
+                    || href == "#main"
                     || href == "/login"
                     || href == repo
                     || href == crate::web::FAVICON_PATH

@@ -1,6 +1,9 @@
 {% extends "base.html" %}
 {% block title %}{{ heading }} - claude-run{% endblock %}
-{% block breadcrumb %}<a href="/">Dashboard</a>{% if let Some(n) = name %}<span class="sep">/</span><a href="/actions/{{ n }}">{{ n }}</a><span class="sep">/</span><span class="current">Edit (form)</span>{% else %}<span class="sep">/</span><span class="current">New YouTrack action</span>{% endif %}{% endblock %}
+{% block breadcrumb %}<a href="/actions">Actions</a><span aria-hidden="true">/</span>{% if let Some(n) = name %}<a href="/actions/{{ n }}">{{ n }}</a><span aria-hidden="true">/</span><span class="current">Edit</span>{% else %}<a href="/actions/new">New action</a><span aria-hidden="true">/</span><span class="current">YouTrack issues</span>{% endif %}{% endblock %}
+{% block bar_title %}{{ heading }}{% endblock %}
+{% block heading %}{{ heading }}{% endblock %}
+{% block desc %}Changes apply from the next run.{% endblock %}
 
 {% import "form_macros.html" as m %}
 
@@ -8,7 +11,7 @@
 
 {% call m::form_styles() %}
 
-<h2>{{ heading }}</h2>
+
 
 <div class="card" style="margin-bottom: 16px;">
   <span class="dim">Structured editor for a native <code>kind: youtrack</code> action. Token fields
@@ -18,7 +21,7 @@
 </div>
 
 {% if let Some(e) = error %}
-<div class="card" style="border-color: var(--bad); margin-bottom: 16px;">
+<div class="card" style="border-color: var(--bad); margin-bottom: 16px;">{{ crate::web::shell::icon("failure")|safe }} 
   <strong style="color: var(--bad);">Not saved - validation failed</strong>
   <pre class="stream" style="max-height: 240px; margin: 8px 0 0;">{{ e }}</pre>
 </div>

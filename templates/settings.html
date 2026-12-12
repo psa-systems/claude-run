@@ -1,6 +1,9 @@
 {% extends "base.html" %}
 {% block title %}Settings - claude-run{% endblock %}
-{% block breadcrumb %}<a href="/">Dashboard</a><span class="sep">/</span><span class="current">Settings</span>{% endblock %}
+{% block breadcrumb %}<a href="/admin">Admin</a><span aria-hidden="true">/</span><span class="current">Settings</span>{% endblock %}
+{% block bar_title %}Settings{% endblock %}
+{% block heading %}Settings{% endblock %}
+{% block desc %}Runtime settings. Each section saves on its own.{% endblock %}
 
 {% import "form_macros.html" as m %}
 
@@ -8,7 +11,7 @@
 
 {% call m::form_styles() %}
 
-<h2>Settings</h2>
+
 
 <div class="card" style="margin-bottom: 16px;">
   <span class="dim">Runtime configuration moved out of <code>config.toml</code>.
@@ -17,20 +20,20 @@
   keeps only bootstrap keys (<code>[web]</code>, <code>[daemon]</code> binary
   overrides). Secret values are never shown or stored here: fields ending in
   <code>_ref</code> name a credential on the
-  <a href="/secrets">Secrets</a> page. The <span class="badge neutral">live</span> /
-  <span class="badge neutral">next event</span> /
-  <span class="badge neutral">restart</span> badge on each section (and field) is
+  <a href="/secrets">Secrets</a> page. The <span class="badge neutral">{{ crate::web::shell::badge_icon("neutral")|safe }}live</span> /
+  <span class="badge neutral">{{ crate::web::shell::badge_icon("neutral")|safe }}next event</span> /
+  <span class="badge neutral">{{ crate::web::shell::badge_icon("neutral")|safe }}restart</span> badge on each section (and field) is
   when an edit takes effect.</span>
 </div>
 
 {% if let Some(s) = saved %}
-<div class="card" style="border-color: var(--ok); margin-bottom: 16px;">
+<div class="card" style="border-color: var(--ok); margin-bottom: 16px;">{{ crate::web::shell::icon("success")|safe }} 
   <strong style="color: var(--ok);">Saved {{ s }} settings.</strong>
 </div>
 {% endif %}
 
 <div class="card" style="margin-bottom: 16px;" id="section-auth">
-  <h3>Service auth <span class="badge neutral">apply: live</span></h3>
+  <h3>Service auth <span class="badge neutral">{{ crate::web::shell::badge_icon("neutral")|safe }}apply: live</span></h3>
   <span class="dim">The daemon's own logins to Claude, YouTrack, Forgejo and GitHub, used by
   the scheduler's own polling and by every action that does not carry its own
   <code>token_ref</code>. Values are written to the encrypted secrets store and to the
@@ -38,24 +41,24 @@
   again here. Saving applies to the next invocation, with no restart.</span>
 
   {% if let Some(e) = auth.error %}
-  <div class="card" style="border-color: var(--bad); margin: 12px 0;">
+  <div class="card" style="border-color: var(--bad); margin: 12px 0;">{{ crate::web::shell::icon("failure")|safe }} 
     <strong style="color: var(--bad);">Not saved:</strong> {{ e }}
   </div>
   {% endif %}
 
   <h4 style="margin: 16px 0 4px;">Claude
-    {% if auth.claude_login_expired %}<span class="badge bad">login expired</span>
-    {% else if auth.claude_ready %}<span class="badge ok">authenticated</span>
-    {% else %}<span class="badge bad">required</span>{% endif %}
+    {% if auth.claude_login_expired %}<span class="badge bad">{{ crate::web::shell::badge_icon("bad")|safe }}login expired</span>
+    {% else if auth.claude_ready %}<span class="badge ok">{{ crate::web::shell::badge_icon("ok")|safe }}authenticated</span>
+    {% else %}<span class="badge bad">{{ crate::web::shell::badge_icon("bad")|safe }}required</span>{% endif %}
   </h4>
   {% if auth.claude_login_expired %}
-  <div class="card" style="border-color: var(--bad); margin: 8px 0;">
+  <div class="card" style="border-color: var(--bad); margin: 8px 0;">{{ crate::web::shell::icon("failure")|safe }} 
     <strong style="color: var(--bad);">Actions are paused: the Claude login needs renewing.</strong>
     {% if let Some(m) = auth.claude_login_message %}<span class="dim">{{ m }}</span>{% endif %}
     <span class="dim">Sign in again below to resume.</span>
   </div>
   {% else if !auth.claude_ready %}
-  <div class="card" style="border-color: var(--bad); margin: 8px 0;">
+  <div class="card" style="border-color: var(--bad); margin: 8px 0;">{{ crate::web::shell::icon("failure")|safe }} 
     <strong style="color: var(--bad);">Actions are not running.</strong>
     <span class="dim">The runner spawns <code>claude</code> for every job, so with no Claude
     credential the scheduler stays idle and polls nothing. Sign in or store an API key below.</span>
@@ -71,7 +74,7 @@
       <li>Copy the code it shows and paste it here.</li>
     </ol>
     {% if let Some(e) = auth.login_error %}
-    <div class="card" style="border-color: var(--bad); margin: 8px 0;">
+    <div class="card" style="border-color: var(--bad); margin: 8px 0;">{{ crate::web::shell::icon("failure")|safe }} 
       <strong style="color: var(--bad);">{{ e }}</strong>
     </div>
     {% endif %}
@@ -89,7 +92,7 @@
   this page: you get an authorization link, approve it, and paste the code back). Or store an API
   key instead, which is the right credential for API-billed deployments.</span>
   {% if let Some(e) = auth.login_error %}
-  <div class="card" style="border-color: var(--bad); margin: 8px 0;">
+  <div class="card" style="border-color: var(--bad); margin: 8px 0;">{{ crate::web::shell::icon("failure")|safe }} 
     <strong style="color: var(--bad);">{{ e }}</strong>
   </div>
   {% endif %}
@@ -98,7 +101,7 @@
   </form>
   <form method="post" action="/settings/auth/claude" style="margin-top: 12px;">
     <label for="auth-api-key">API key
-      {% if auth.anthropic_key %}<span class="badge ok">stored</span>{% endif %}
+      {% if auth.anthropic_key %}<span class="badge ok">{{ crate::web::shell::badge_icon("ok")|safe }}stored</span>{% endif %}
     </label>
     <input id="auth-api-key" name="api_key" type="password" autocomplete="off"
            placeholder="sk-ant-..." required>
@@ -112,8 +115,8 @@
   {% endif %}
 
   <h4 style="margin: 20px 0 4px;">YouTrack
-    {% if let Some(url) = auth.youtrack_base_url %}<span class="badge ok">{{ url }}</span>
-    {% else %}<span class="badge neutral">not set</span>{% endif %}
+    {% if let Some(url) = auth.youtrack_base_url %}<span class="badge ok">{{ crate::web::shell::badge_icon("ok")|safe }}{{ url }}</span>
+    {% else %}<span class="badge neutral">{{ crate::web::shell::badge_icon("neutral")|safe }}not set</span>{% endif %}
   </h4>
   <span class="dim">Base URL and a permanent token. Equivalent to
   <code>yt auth login --base-url &lt;url&gt;</code>.</span>
@@ -128,8 +131,8 @@
   </form>
 
   <h4 style="margin: 20px 0 4px;">Forgejo
-    {% if let Some(host) = auth.forgejo_host %}<span class="badge ok">{{ host }}</span>
-    {% else %}<span class="badge neutral">not set</span>{% endif %}
+    {% if let Some(host) = auth.forgejo_host %}<span class="badge ok">{{ crate::web::shell::badge_icon("ok")|safe }}{{ host }}</span>
+    {% else %}<span class="badge neutral">{{ crate::web::shell::badge_icon("neutral")|safe }}not set</span>{% endif %}
   </h4>
   <span class="dim">Host and an application token with <code>write:repository</code> and
   <code>write:issue</code>. Equivalent to <code>fj auth add-key</code>.</span>
@@ -143,8 +146,8 @@
   </form>
 
   <h4 style="margin: 20px 0 4px;">GitHub
-    {% if let Some(host) = auth.github_host %}<span class="badge ok">{{ host }}</span>
-    {% else %}<span class="badge neutral">not set</span>{% endif %}
+    {% if let Some(host) = auth.github_host %}<span class="badge ok">{{ crate::web::shell::badge_icon("ok")|safe }}{{ host }}</span>
+    {% else %}<span class="badge neutral">{{ crate::web::shell::badge_icon("neutral")|safe }}not set</span>{% endif %}
   </h4>
   <span class="dim">Host (default github.com) and a personal access token. Equivalent to
   <code>gh auth login --with-token</code>. A classic token needs <code>repo</code>,
@@ -162,7 +165,7 @@
   </form>
 
   <h4 style="margin: 20px 0 4px;">Git commit identity
-    <span class="badge ok">{{ auth.git_author_name }} &lt;{{ auth.git_author_email }}&gt;</span>
+    <span class="badge ok">{{ crate::web::shell::badge_icon("ok")|safe }}{{ auth.git_author_name }} &lt;{{ auth.git_author_email }}&gt;</span>
   </h4>
   <span class="dim">Author name and email for the commits the agent makes inside a job's clone.
   Not a credential, so it is stored in the open. Defaults to
@@ -181,9 +184,9 @@
 </div>
 
 <div class="card yt-form" style="margin-bottom: 16px;" id="section-email">
-  <h3>Email (SMTP) <span class="badge neutral">apply: restart</span></h3>
+  <h3>Email (SMTP) <span class="badge neutral">{{ crate::web::shell::badge_icon("neutral")|safe }}apply: restart</span></h3>
   {% if let Some(e) = email.error %}
-  <div class="card" style="border-color: var(--bad); margin-bottom: 12px;">
+  <div class="card" style="border-color: var(--bad); margin-bottom: 12px;">{{ crate::web::shell::icon("failure")|safe }} 
     <strong style="color: var(--bad);">Test email failed:</strong>
     <pre class="stream" style="max-height: 160px; margin: 8px 0 0;">{{ e }}</pre>
   </div>
@@ -192,8 +195,8 @@
   shown as a one-time link. Set only through the <code>CLAUDE_RUN_SMTP_*</code> /
   <code>CLAUDE_RUN_PUBLIC_URL</code> environment variables on the daemon; there is no form to edit
   it here.
-  {% if email.configured %}<span class="badge ok">configured</span>
-  {% else %}<span class="badge neutral">not configured</span>{% endif %}</span>
+  {% if email.configured %}<span class="badge ok">{{ crate::web::shell::badge_icon("ok")|safe }}configured</span>
+  {% else %}<span class="badge neutral">{{ crate::web::shell::badge_icon("neutral")|safe }}not configured</span>{% endif %}</span>
   <div class="grid2" style="margin-top: 8px;">
     <div class="fld">
       <span>SMTP host (CLAUDE_RUN_SMTP_HOST)</span>
@@ -238,9 +241,9 @@
 
 {% for sec in sections %}
 <div class="card" style="margin-bottom: 16px;" id="section-{{ sec.path }}">
-  <h3>{{ sec.title }} <span class="badge neutral">apply: {{ sec.apply_badge }}</span></h3>
+  <h3>{{ sec.title }} <span class="badge neutral">{{ crate::web::shell::badge_icon("neutral")|safe }}apply: {{ sec.apply_badge }}</span></h3>
   {% if let Some(e) = sec.error %}
-  <div class="card" style="border-color: var(--bad); margin-bottom: 12px;">
+  <div class="card" style="border-color: var(--bad); margin-bottom: 12px;">{{ crate::web::shell::icon("failure")|safe }} 
     <strong style="color: var(--bad);">Rejected (nothing saved):</strong>
     <pre class="stream" style="max-height: 160px; margin: 8px 0 0;">{{ e }}</pre>
   </div>
@@ -252,7 +255,7 @@
       {% for f in sec.fields %}
       <tr>
         <td class="mono">{{ f.name }}</td>
-        <td><span class="badge neutral">{{ f.badge }}</span></td>
+        <td><span class="badge neutral">{{ crate::web::shell::badge_icon("neutral")|safe }}{{ f.badge }}</span></td>
         {% if sec.shows_used_by %}<td class="mono">{{ f.used_by|join(", ") }}</td>{% endif %}
         <td class="dim">{{ f.note }}</td>
       </tr>
@@ -286,7 +289,7 @@
       <button type="button" class="btn effort-btn" data-effort="">Default (clear)</button>
     </div>
     {% endif %}
-    <textarea name="json" rows="12" spellcheck="false"
+    <textarea name="json" aria-label="Settings JSON" rows="12" spellcheck="false"
               style="width: 100%; background: var(--well); color: var(--fg); border: 1px solid var(--border); border-radius: 4px; padding: 10px; font-family: var(--mono); font-size: 12px; line-height: 1.4;">{{ sec.json }}</textarea>
     <div style="margin-top: 8px;">
       <button class="btn" type="submit">Save {{ sec.title }}</button>

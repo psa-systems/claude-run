@@ -1,9 +1,12 @@
 {% extends "base.html" %}
 {% block title %}Status - claude-run{% endblock %}
-{% block breadcrumb %}<a href="/">Dashboard</a><span class="sep">/</span><span class="current">Status</span>{% endblock %}
+{% block breadcrumb %}<a href="/admin">Admin</a><span aria-hidden="true">/</span><span class="current">System status</span>{% endblock %}
+{% block bar_title %}System status{% endblock %}
+{% block heading %}System status{% endblock %}
+{% block desc %}What the daemon is doing, and the storage it uses.{% endblock %}
 {% block main %}
 
-<h2>Status</h2>
+
 
 <div class="card" style="margin-bottom: 16px;">
   <dl class="kv">
@@ -28,7 +31,7 @@
         <button class="btn" type="submit">Resume all activity</button>
       </form>
       <div>
-        <span class="badge pause">paused</span>
+        <span class="badge pause">{{ crate::web::shell::badge_icon("pause")|safe }}paused</span>
         Since {{ g.paused_at|datetime }}{% if let Some(r) = g.reason %} - {{ r }}{% endif %}.
         <div class="dim">No new run, trigger, or webhook delivery starts until you resume.
         The pause is stored in the database, so it survives a restart.</div>
@@ -40,7 +43,7 @@
             hx-on::after-request="if (event.detail.successful) window.location.reload()"
             class="row-actions" style="align-items: center;"
             hx-confirm="Pause all activity? No new run, trigger, or webhook delivery will start. A claude session already running is left to finish.">
-        <input type="text" name="reason" placeholder="Reason (optional)"
+        <input type="text" name="reason" aria-label="Pause reason" placeholder="Reason (optional)"
                style="background: var(--well); color: var(--fg); border: 1px solid var(--border); border-radius: 4px; padding: 6px 10px; font-family: var(--mono); font-size: 13px;">
         <button class="btn" type="submit">Pause all activity</button>
       </form>
@@ -122,7 +125,7 @@
           <td class="mono">{{ w.branch }}</td>
           <td>{{ w.pr }}</td>
           <td class="mono">#{{ w.run_id }} on {{ w.peer }}</td>
-          <td>{% if w.duplicate %}<span class="badge bad">also in flight here</span>{% endif %}</td>
+          <td>{% if w.duplicate %}<span class="badge bad">{{ crate::web::shell::badge_icon("bad")|safe }}also in flight here</span>{% endif %}</td>
         </tr>
         {% endfor %}
       </tbody>
@@ -188,7 +191,7 @@
 <div class="card" style="margin-top: 16px;">
   {% if docker_run_in_flight %}
     <div class="dim" style="margin-bottom: 12px;">
-      <span class="badge warn">run in flight</span>
+      <span class="badge warn">{{ crate::web::shell::badge_icon("warn")|safe }}run in flight</span>
       Pruning is refused until every run finishes.
     </div>
   {% endif %}

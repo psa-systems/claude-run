@@ -4,7 +4,7 @@
    or revoked. Renders nothing when ready, so a ready daemon's poll is an empty
    swap. #}
 {% if let Some(reason) = reason %}
-  <div class="card" style="border-color: var(--bad); margin-bottom: 16px;">
+  <div class="card" style="border-color: var(--bad); margin-bottom: 16px;">{{ crate::web::shell::icon("failure")|safe }} 
     {% if login_required %}
       <strong style="color: var(--bad);">Claude login required: actions are paused.</strong>
     {% else %}
