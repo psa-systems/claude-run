@@ -14936,7 +14936,7 @@ mod tests {
                 "dev.a8n.run",
                 "contoso/audits",
                 558,
-                "audit/SF-logic-2026-11-04",
+                "audit/example-logic-2026-11-04",
                 "open",
                 false,
                 now,
