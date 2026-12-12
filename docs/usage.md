@@ -97,12 +97,28 @@ tools with `Authorization: Bearer <token>` against `https://<public_url>/mcp`.
 
 ## Web UI pages
 
-The daemon's TCP web UI (loopback by default; see [Web UI / API auth](auth.md#web-ui--api-auth)) is more than the Dashboard. The pages an operator
+The daemon's TCP web UI (loopback by default; see [Web UI / API auth](auth.md#web-ui--api-auth)) is more than the Overview. The pages an operator
 will want to know about:
+
+- **Layout.** Every signed-in page shares one layout (`SPEC-4.3.64` through `SPEC-4.3.67`): a side navigation with an
+  **Operate** group (Overview `/`, Runs `/runs`, Actions `/actions`, Logs `/logs`) and an **Insights** group (Reports
+  `/reports`), and a footer pinned at its bottom with **Admin** (`/admin`), **What is new**, **API (JSON)** and the
+  version. Each group collapses; the group an account uses least starts collapsed (never the one holding the current
+  page), and a group someone opens or closes stays that way for that account. Below 761px wide the navigation sits
+  behind a **Menu** button. The top bar shows the activity status (a link to `/status`), the appearance controls and the
+  account menu (Accounts, What is new, Log out), and condenses once the page scrolls. `/admin` lists Settings, Secrets
+  and access, Accounts and System status. Every path that existed before still answers at the same path and method.
+- **Appearance** (`SPEC-4.3.74` through `SPEC-4.3.77`). Six palettes (Clarence, the default, Graphite, Phosphor, Dusk,
+  Gruvbox and High contrast), each in a light and a dark variant, and a System / Light / Dark mode (Dark by default).
+  The choice lives in the `claude_run_ui` cookie, which the server reads on every request, signed in or not, so the
+  first paint is already right. The colors are defined once, in `src/web/palette.rs`; a unit test checks every text,
+  status, border and focus pair against the WCAG 2.2 AA contrast minimums in all twelve variants.
+- **What is new.** After an upgrade that declares one, the Overview opens a short tour of what changed, once per
+  account. The account menu and the navigation footer reopen it at any time.
 
 - **Landing page** (`/`, signed out). On an instance behind the web login, a signed-out browser at `/` sees a short
   page describing claude-run, with Clarence (the mascot), **Sign in** and a link to the documentation, instead of
-  being sent straight to `/login`. It shows no instance data. Signed in, `/` is the Dashboard; an instance with no
+  being sent straight to `/login`. It shows no instance data. Signed in, `/` is the Overview; an instance with no
   account yet still serves only `/setup`. The mascot is `assets/mascot.png` (served at `/static/mascot.png`); replace
   it and rebuild to change the art. See `SPEC-7.16.1` through `SPEC-7.16.3`.
 - **Favicon, touch icon and brand mark.** Every page links a favicon (`assets/favicon.ico`, served at
@@ -110,7 +126,11 @@ will want to know about:
   `/static/apple-touch-icon.png`); the header shows a small brand mark (`assets/brand-mark.png`, served at
   `/static/brand-mark.png`) before the app name. Unlike the mascot, these three carry no instance data and stay
   reachable in every gate state, including on `/login` and `/setup` while signed out. See `SPEC-4.3.38` through `SPEC-4.3.39`.
-- **Dashboard** (`/`) leads with the conditions that make work stop without anything failing: the global-pause card, the
+- **Runs** (`/runs`) lists every run newest first, with the same run search, filters and stream-log search as the
+  Overview's recent-runs table, under the same query parameters, and pages with plain links.
+- **Actions** (`/actions`) lists every action and listener with its kind, schedule, pause state, readiness,
+  dependency gates, last result and next run, with the Trigger, Pause and Resume controls. `POST /actions` is unchanged.
+- **Overview** (`/`, formerly the Dashboard) leads with the conditions that make work stop without anything failing: the global-pause card, the
   24h diagnostics banner (see "Access check"), the stale-dependency-gate banner,
   and the attempt-cap banner. The diagnostics banner is one line: how many `warn`/`error`
   events the last 24h holds, how many of those
@@ -171,14 +191,15 @@ will want to know about:
 - **Action detail** (`/actions/<name>`) carries an **Input errors / warnings** line: how many
   input / poll-phase diagnostics (probe failures, no-VCS drops) this action has recorded since the current serve
   started, linking to the Logs screen filtered to it. It is a signal, not a log.
-- **Logs** (`/logs`) is the one diagnostics screen, in the top nav: every `run_events` row for
+- **Logs** (`/logs`) is the one diagnostics screen, in the side navigation: every `run_events` row for
   every action, undeduplicated and paginated (50 per page), filterable by a whitelisted Level / Action / Context /
   message substring and a current-serve / last-24h / all-time window. Above the table, two summary cards count the last
   24h of `warn` and `error` events grouped by `context` and by `action_name`, and each row links back to the same page
   with that filter applied over the same window. `?action=<name>` narrows it to one action, which is where the
-  Dashboard banner, the action page's **View logs** buttons, and the permanent redirect from the former
+  Overview banner, the action page's **View logs** buttons, and the permanent redirect from the former
   `/actions/<name>/events` URL all land.
-- **Access** (`/access`) runs the access check on demand: "Check all" probes every enabled `youtrack`
+- **Secrets and access** (`/secrets`, reached from Admin) holds secrets, API keys and the access check as three tabs;
+  `/access` opens the same page on the access-check tab. The access check (`/access`) runs on demand: "Check all" probes every enabled `youtrack`
   action, and the form probes a named repo (`owner/name`, optional host) and/or a YouTrack project key. Results are one
   row per probe. `/secrets` grows a per-secret **Check** button that lands here with that credential's identity probe
   already run. See "Access check".
@@ -244,8 +265,8 @@ For a GitHub-bound project, the VCS binding probe resolving to an empty repo (no
 token can read the project but lacks **Update Project** permission, which is what gates YouTrack's own visibility into
 the GitHub VCS integration's resolved path (see [Service auth](auth.md#service-auth-settings---auth)); it is not a broken or missing VCS integration.
 
-**Dashboard banner.** A poll-time repo-access preflight failure is recorded as a `run_events` row; the
-Dashboard counts those from the last 24 hours in its diagnostics banner and links to `/access`, so the operator is told
+**Overview banner.** A poll-time repo-access preflight failure is recorded as a `run_events` row; the
+The Overview counts those from the last 24 hours in its diagnostics banner and links to `/access`, so the operator is told
 rather than having to go looking. A later poll whose preflight passes records a recovery marker for the same repo and
 that count drops to zero; the marker is written only on that fail -> pass transition, so a healthy poll adds nothing to
 the event log. The banner shows the count, not a table: one repeating failure would fill the operator's

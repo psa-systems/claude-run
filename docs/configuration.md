@@ -136,7 +136,7 @@ login), `[mcp]` (the troubleshooting MCP tools over HTTP, see
 user-level `CLAUDE.md` / credentials from; defaults to `<CLAUDE_RUN_CONFIG_DIR>/claude-agent-home`, seeded at serve
 start with the slim bot `CLAUDE.md`, and with a symlink to the host `~/.claude/.credentials.json` when the host has
 one). Everything runtime-tunable, namely issue minting (`[mint]`), the webhook sources (`[webhook]`), and the log filter (`[daemon].log_filter`), now lives in the database
-and is edited in the app on the **Settings** page (`/settings`, in the nav next to Dashboard), behind the same auth gate
+and is edited in the app on the **Settings** page (`/settings`, reached from Admin in the side navigation), behind the same auth gate
 as the rest of the web UI. A `config.toml` containing only `[web]` and `[daemon]` binary overrides is a complete, valid
 configuration, and so is an empty one.
 

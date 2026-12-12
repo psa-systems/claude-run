@@ -1,0 +1,15 @@
+{% extends "base.html" %}
+{% block title %}Admin - claude-run{% endblock %}
+{% block bar_title %}Admin{% endblock %}
+{% block heading %}Admin{% endblock %}
+{% block desc %}Everything that configures claude-run.{% endblock %}
+{% block main %}
+<ul class="admin-list" style="list-style:none;margin:0;padding:0;display:grid;gap:12px;grid-template-columns:repeat(auto-fill,minmax(min(300px,100%),1fr))">
+  {% for e in entries %}
+  <li><a class="card" href="{{ e.1 }}" style="display:flex;gap:14px;align-items:flex-start;text-decoration:none;color:var(--fg);height:100%">
+    <span style="color:var(--accent);margin-top:2px">{{ crate::web::shell::icon(e.3)|safe }}</span>
+    <span><strong style="display:block;font-size:16px">{{ e.0 }}</strong><span class="dim">{{ e.2 }}</span></span>
+  </a></li>
+  {% endfor %}
+</ul>
+{% endblock %}

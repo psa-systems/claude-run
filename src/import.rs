@@ -65,6 +65,8 @@ pub const TABLES: &[&str] = &[
     "peer_work_events",
     "run_summaries",
     "peer_cursors",
+    "web_ui_prefs",
+    "web_page_visits",
 ];
 
 /// sqlx's own bookkeeping table. The target ran its own migration set before
@@ -846,6 +848,26 @@ mod tests {
         .bind(7i64)
         .bind("2026-09-01T00:00:00Z")
         .bind(None::<String>)
+        .execute(pool)
+        .await
+        .unwrap();
+        sqlx::query(sqlx::AssertSqlSafe(q(
+            "INSERT INTO web_ui_prefs (account_id, key, value, updated_at) VALUES (?, ?, ?, ?)",
+        )))
+        .bind(1i64)
+        .bind("nav:Insights")
+        .bind("closed")
+        .bind("2026-09-01T00:00:00Z")
+        .execute(pool)
+        .await
+        .unwrap();
+        sqlx::query(sqlx::AssertSqlSafe(q(
+            "INSERT INTO web_page_visits (account_id, day, nav_group, visits) VALUES (?, ?, ?, ?)",
+        )))
+        .bind(1i64)
+        .bind("2026-09-01")
+        .bind("Operate")
+        .bind(3i64)
         .execute(pool)
         .await
         .unwrap();

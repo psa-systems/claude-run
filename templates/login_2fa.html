@@ -1,39 +1,14 @@
-<!doctype html>
-<html lang="en">
-<head>
-  <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1">
-  <link rel="icon" href="/static/favicon.ico" sizes="any">
-  <link rel="apple-touch-icon" href="/static/apple-touch-icon.png">
-  <title>claude-run login</title>
-  <style>
-    :root {
-      {% include "color_tokens.html" %}
-    }
-    * { box-sizing: border-box; }
-    html, body { margin: 0; padding: 0; height: 100%; background: var(--bg); color: var(--fg); font-family: system-ui, sans-serif; font-size: 14px; }
-    .wrap { min-height: 100%; display: flex; align-items: center; justify-content: center; padding: 24px; }
-    .card { background: var(--panel); border: 1px solid var(--border); border-radius: 8px; padding: 28px; width: 100%; max-width: 360px; }
-    h1 { margin: 0 0 4px; font-size: 18px; font-weight: 600; }
-    .sub { color: var(--fg-dim); font-size: 12px; margin: 0 0 20px; }
-    label { display: block; color: var(--fg-dim); font-size: 12px; margin: 14px 0 4px; }
-    input { width: 100%; background: var(--panel-2); color: var(--fg); border: 1px solid var(--border); border-radius: 4px; padding: 9px 10px; font-size: 14px; letter-spacing: 2px; }
-    input:focus { outline: none; border-color: var(--accent); }
-    button { width: 100%; margin-top: 20px; background: var(--accent); color: var(--accent-ink); border: none; border-radius: 4px; padding: 10px; font-size: 14px; font-weight: 600; cursor: pointer; }
-    button:hover { filter: brightness(1.08); }
-    .err { background: rgba(255, 138, 125, 0.12); color: var(--bad); border: 1px solid rgba(255, 138, 125, 0.3); border-radius: 4px; padding: 8px 10px; font-size: 13px; margin-bottom: 8px; }
-  </style>
-</head>
-<body>
-  <div class="wrap">
-    <form class="card" method="post" action="/login/2fa">
-      <h1>Second factor</h1>
-      <p class="sub">Enter a code from your authenticator app, or a recovery code.</p>
-      {% if let Some(e) = error %}<div class="err">{{ e }}</div>{% endif %}
-      <label for="code">Code</label>
-      <input id="code" name="code" type="text" inputmode="numeric" autocomplete="one-time-code" autofocus required>
-      <button type="submit">Verify</button>
-    </form>
-  </div>
-</body>
-</html>
+{% extends "bare.html" %}
+{% block title %}claude-run login{% endblock %}
+{% block main %}
+<form class="auth" method="post" action="/login/2fa">
+  <div class="brand"><img src="/static/brand-mark.png" alt="" width="28" height="28"><span>claude-run</span></div>
+  <h1>Second factor</h1>
+  <p class="sub">Enter a code from your authenticator app, or a recovery code.</p>
+  {% if let Some(e) = error %}<div class="err" id="form-err" role="alert">{{ crate::web::shell::icon("failure")|safe }}<span>{{ e }}</span></div>{% endif %}
+  <input type="hidden" name="next" value="{{ next }}">
+  <label for="code">Code</label>
+  <input id="code" name="code" type="text" inputmode="numeric" autocomplete="one-time-code" autofocus required{% if error.is_some() %} aria-invalid="true" aria-describedby="form-err"{% endif %}>
+  <button type="submit">Verify</button>
+</form>
+{% endblock %}

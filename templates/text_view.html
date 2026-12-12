@@ -1,0 +1,20 @@
+{% extends "base.html" %}
+{% block title %}{{ title }} - {{ key }} - run #{{ run_id }} - claude-run{% endblock %}
+{% block bar_title %}{{ title }}{% endblock %}
+{% block breadcrumb %}<a href="/runs">Runs</a><span aria-hidden="true">/</span><a href="/runs/{{ run_id }}">Run {{ run_id }}</a><span aria-hidden="true">/</span><a href="/runs/{{ run_id }}/jobs/{{ key }}/attempt/{{ attempt }}">{{ key }}, attempt {{ attempt }}</a><span aria-hidden="true">/</span><span class="current">{{ title }}</span>{% endblock %}
+{% block heading %}{{ title }}{% endblock %}
+{% block desc %}{{ key }}, attempt {{ attempt }} of run {{ run_id }}.{% endblock %}
+{% block page_actions %}<button type="button" class="btn" id="copy-text">Copy</button><a class="btn" href="{{ raw_href }}">Raw text</a>{% endblock %}
+{% block main %}
+<pre class="stream" id="text-body" tabindex="0">{{ content }}</pre>
+<script>
+document.getElementById('copy-text').addEventListener('click', function () {
+  var b = this;
+  navigator.clipboard.writeText(document.getElementById('text-body').textContent).then(function () {
+    document.getElementById('live').textContent = 'Copied to the clipboard.';
+    b.textContent = 'Copied';
+    setTimeout(function () { b.textContent = 'Copy'; }, 1500);
+  });
+});
+</script>
+{% endblock %}

@@ -1,17 +1,20 @@
 {% extends "base.html" %}
 {% block title %}Reports - claude-run{% endblock %}
-{% block breadcrumb %}<a href="/">Dashboard</a><span class="sep">/</span><span class="current">Reports</span>{% endblock %}
+{% block breadcrumb %}{% endblock %}
+{% block bar_title %}Reports{% endblock %}
+{% block heading %}Reports{% endblock %}
+{% block desc %}Spend, runs, Claude plan usage and where the time goes.{% endblock %}
 {% block main %}
 
 {# Historical reporting. Spend is the primary metric and renders
    first. Bars are server-computed CSS widths; the GET form drives the range +
    action filter (no HTMX needed, the page is a plain reload). #}
 
-<h2>Reports</h2>
+
 <form method="get" action="/reports" style="display: flex; gap: 12px; align-items: flex-end; flex-wrap: wrap; margin-bottom: 8px;">
   <label style="display: flex; flex-direction: column; gap: 4px; font-size: 12px; color: var(--fg-dim);">
     Range
-    <select name="range" class="btn">
+    <select name="range" aria-label="Range" class="btn">
       <option value="all" {% if range == "all" %}selected{% endif %}>All time</option>
       <option value="30d" {% if range == "30d" %}selected{% endif %}>Last 30 days</option>
       <option value="90d" {% if range == "90d" %}selected{% endif %}>Last 90 days</option>
@@ -19,7 +22,7 @@
   </label>
   <label style="display: flex; flex-direction: column; gap: 4px; font-size: 12px; color: var(--fg-dim);">
     Action
-    <select name="action" class="btn">
+    <select name="action" aria-label="Filter by action" class="btn">
       <option value="" {% if action.is_none() %}selected{% endif %}>All actions</option>
       {% for a in actions %}
         <option value="{{ a }}" {% if let Some(sel) = action %}{% if sel == a %}selected{% endif %}{% endif %}>{{ a }}</option>
@@ -29,7 +32,7 @@
   {% if peering %}
   <label style="display: flex; flex-direction: column; gap: 4px; font-size: 12px; color: var(--fg-dim);">
     Instance
-    <select name="instance" class="btn">
+    <select name="instance" aria-label="Instance" class="btn">
       <option value="all" {% if instance == "all" %}selected{% endif %}>All instances</option>
       <option value="local" {% if instance == "local" %}selected{% endif %}>This instance</option>
       {% for n in peer_names %}
@@ -51,7 +54,7 @@
   </div>
   {% for n in peer_notes %}
   <div class="card" style="margin-bottom: 8px;">
-    <span class="badge warn">{{ n.state }}</span>
+    <span class="badge warn">{{ crate::web::shell::badge_icon("warn")|safe }}{{ n.state }}</span>
     Peer {{ n.name }} ({{ n.sync }}): last sync
     {% if let Some(t) = n.last_sync %}{{ t|datetime }}{% else %}never{% endif %}.
     Its figures may lack recent runs, so the totals below may be incomplete.
@@ -226,7 +229,10 @@
   </tbody>
 </table>
 
-<h2>Where the time goes</h2>
+<div style="display:flex;justify-content:space-between;align-items:center;gap:12px;margin:28px 0 12px"><h2 style="margin:0">Where the time goes</h2><button type="button" class="btn" data-expand-all>Expand all</button></div>
+<details class="col" data-pref="rep-kinds"{% if crate::web::shell::open("rep-kinds", false) %} open{% endif %}>
+<summary>{{ crate::web::shell::icon("chev")|safe }}<span>Time by kind</span><span class="fig">{{ time_by_kind.len() }} kinds</span></summary>
+<div class="body">
 {% if attempts_with_no_step_data > 0 %}
   <div class="card"><span class="dim">{{ attempts_with_no_step_data }} attempt(s) in this window have no step data (recorded before step timing shipped, or a step write failed) and are excluded from the series below.</span></div>
 {% endif %}
@@ -247,7 +253,11 @@
   </table>
 {% endif %}
 
-<h3>Checks</h3>
+</div>
+</details>
+<details class="col" data-pref="rep-checks"{% if crate::web::shell::open("rep-checks", false) %} open{% endif %}>
+<summary>{{ crate::web::shell::icon("chev")|safe }}<span>Checks</span><span class="fig">{{ checks.len() }} labels</span></summary>
+<div class="body">
 {% if checks.is_empty() %}
   <div class="card"><span class="dim">No check steps recorded in this window.</span></div>
 {% else %}
@@ -266,7 +276,11 @@
   </table>
 {% endif %}
 
-<h3>Stages</h3>
+</div>
+</details>
+<details class="col" data-pref="rep-stages"{% if crate::web::shell::open("rep-stages", false) %} open{% endif %}>
+<summary>{{ crate::web::shell::icon("chev")|safe }}<span>Stages</span><span class="fig">{{ stages.len() }} stages</span></summary>
+<div class="body">
 {% if stages_no_step_data > 0 %}
   <div class="card"><span class="dim">No step data: {{ stages_no_step_data }} attempt(s) are excluded from the stage statistics.</span></div>
 {% endif %}
@@ -284,7 +298,11 @@
   </tbody>
 </table>
 
-<h3>Postgres</h3>
+</div>
+</details>
+<details class="col" data-pref="rep-postgres"{% if crate::web::shell::open("rep-postgres", false) %} open{% endif %}>
+<summary>{{ crate::web::shell::icon("chev")|safe }}<span>Postgres</span><span class="fig">{{ postgres.starts }} starts, {{ postgres.never_healthy }} never healthy</span></summary>
+<div class="body">
 {% if postgres.attempts_with_no_step_data > 0 %}
   <div class="card"><span class="dim">No step data: {{ postgres.attempts_with_no_step_data }} attempt(s) are excluded from the Postgres statistics.</span></div>
 {% endif %}
@@ -308,8 +326,12 @@
   </table>
 {% endif %}
 
-<h3>Funnel</h3>
-{% if let Some(m) = funnel.mismatch %}<div class="card" role="alert" style="border-left: 4px solid var(--bad);"><strong>Funnel mismatch:</strong> {{ m }}</div>
+</div>
+</details>
+<details class="col" data-pref="rep-funnel"{% if crate::web::shell::open("rep-funnel", false) %} open{% endif %}>
+<summary>{{ crate::web::shell::icon("chev")|safe }}<span>Funnel</span><span class="fig">{{ funnel.issues_in_range }} issues, {{ funnel.counts.first_attempt }} done on the first attempt</span></summary>
+<div class="body">
+{% if let Some(m) = funnel.mismatch %}<div class="banner bad" role="alert">{{ crate::web::shell::icon("failure")|safe }}<div><strong>Funnel mismatch:</strong> {{ m }}</div></div>
   {% endif %}
 {% if funnel.attempts_with_no_step_data > 0 %}
   <div class="card"><span class="dim">No step data: {{ funnel.attempts_with_no_step_data }} attempt(s) have no recorded steps; they are counted in the funnel by outcome.</span></div>
@@ -327,7 +349,11 @@
   </tbody>
 </table>
 
-<h3>Failure causes</h3>
+</div>
+</details>
+<details class="col" data-pref="rep-causes"{% if crate::web::shell::open("rep-causes", false) %} open{% endif %}>
+<summary>{{ crate::web::shell::icon("chev")|safe }}<span>Failure causes</span><span class="fig">{{ failure_causes.causes.len() }} causes</span></summary>
+<div class="body">
 {% if failure_causes.attempts_with_no_step_data > 0 %}
   <div class="card"><span class="dim">No step data: {{ failure_causes.attempts_with_no_step_data }} attempt(s) have no recorded steps; failed ones are classified from their recorded outcome.</span></div>
 {% endif %}
@@ -349,4 +375,6 @@
   </p>
 {% endif %}
 
+</div>
+</details>
 {% endblock %}

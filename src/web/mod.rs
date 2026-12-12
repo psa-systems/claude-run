@@ -38,6 +38,8 @@ use crate::state;
 pub mod comment_webhooks;
 pub mod env_form;
 pub mod native_forms;
+pub mod palette;
+pub mod shell;
 pub mod webhooks;
 
 /// SPEC-6.3.1 through SPEC-6.3.2: custom Askama filters. `{{ ts | datetime }}` renders a stored
@@ -96,9 +98,13 @@ pub struct WebState {
 /// `/invite/{token}`, `/settings/accounts`) are mounted elsewhere (`src/auth.rs`
 /// / `src/web_admin.rs`), not in this router.
 pub fn router(api: Arc<AppState>, paths: Paths) -> Router {
+    let pool = api.pool.clone();
     let st = WebState { api, paths };
     Router::new()
         .route("/", get(dashboard))
+        .route("/runs", get(runs_page))
+        .route("/admin", get(admin_page))
+        .route("/ui/prefs", post(shell::prefs_save))
         // The new-action page is a kind picker; raw YAML is the
         // explicit escape hatch at `/actions/new/raw` rather than the default.
         .route("/actions/new", get(action_new_page))
@@ -118,10 +124,7 @@ pub fn router(api: Arc<AppState>, paths: Paths) -> Router {
         // A GET of a POST-only path that can render a full page
         // redirects there instead of 405ing when the browser re-requests the
         // URL left in its address bar (reload, history nav, session restore).
-        .route(
-            "/actions",
-            get(redirect_to_actions_new_raw).post(action_create),
-        )
+        .route("/actions", get(actions_list_page).post(action_create))
         .route("/actions/{name}", get(action_detail))
         .route("/actions/{name}/durations", get(action_durations))
         // The log page is global and lives at `/logs`. This route is
@@ -297,6 +300,11 @@ pub fn router(api: Arc<AppState>, paths: Paths) -> Router {
         .route(FAVICON_PATH, get(favicon_handler))
         .route(APPLE_TOUCH_ICON_PATH, get(apple_touch_icon_handler))
         .route(BRAND_MARK_PATH, get(brand_mark_handler))
+        .fallback(not_found_page)
+        .layer(axum::middleware::from_fn_with_state(
+            Some(pool),
+            shell::layer,
+        ))
         .with_state(st)
 }
 
@@ -1451,12 +1459,46 @@ async fn search_jobs(
 struct InflightRow {
     action: String,
     job_key: String,
+    /// SPEC-4.3.79: link to the attempt's job stream.
+    stream_href: String,
+    /// SPEC-4.3.79: timeline segments, the last one the step in progress.
+    segments: Vec<TimelineSegment>,
     stage: String,
     step: String,
     elapsed: String,
     median: String,
     /// `at-risk`, `over-median` or empty: the row's highlight class.
     highlight: &'static str,
+}
+
+/// SPEC-4.3.79: one step on an in-flight job's timeline.
+#[derive(Debug, Clone, PartialEq)]
+struct TimelineSegment {
+    label: String,
+    pct: u32,
+    class: &'static str,
+}
+
+/// SPEC-4.3.79: recorded steps plus the running remainder, as width shares.
+fn timeline(j: &crate::report::InflightJob) -> Vec<TimelineSegment> {
+    let done: i64 = j.steps.iter().map(|s| s.secs).sum();
+    let running = (j.elapsed_secs - done).max(1);
+    let total = (done + running).max(1) as f64;
+    let mut out: Vec<TimelineSegment> = j
+        .steps
+        .iter()
+        .map(|s| TimelineSegment {
+            label: format!("{} / {}, {}", s.kind, s.label, clock(s.secs)),
+            pct: ((s.secs as f64 / total) * 100.0).round().max(1.0) as u32,
+            class: if s.ok { "done" } else { "failed" },
+        })
+        .collect();
+    out.push(TimelineSegment {
+        label: format!("in progress, {}", clock(running)),
+        pct: ((running as f64 / total) * 100.0).round().max(2.0) as u32,
+        class: "now",
+    });
+    out
 }
 
 /// SPEC-4.3.57 through SPEC-4.3.61: one bar of the 7-day mean attempt duration graph.
@@ -1490,6 +1532,11 @@ fn inflight_row(j: &crate::report::InflightJob) -> InflightRow {
     InflightRow {
         action: j.action.clone(),
         job_key: j.job_key.clone(),
+        stream_href: format!(
+            "/runs/{}/jobs/{}/attempt/{}",
+            j.run_id, j.job_key, j.attempt
+        ),
+        segments: timeline(j),
         stage: j.stage.clone(),
         step: j
             .current_step
@@ -3813,13 +3860,6 @@ async fn action_new_raw_page(State(s): State<WebState>) -> Result<Html<String>, 
         env_fields: Vec::new(),
     };
     Ok(Html(tpl.render().map_err(WebError::from)?))
-}
-
-/// A GET of `/actions` redirects to the raw-YAML new-action
-/// page that posts here, instead of 405ing when the browser re-requests a
-/// URL that `action_create`'s own error path can leave in the address bar.
-async fn redirect_to_actions_new_raw() -> Redirect {
-    Redirect::to("/actions/new/raw")
 }
 
 /// SPEC-4.3.8 through SPEC-4.3.12: "Creating an action from raw YAML rejects a name that is not
@@ -7749,6 +7789,23 @@ struct RunDetailTpl {
     /// section (which would strip the controls needed to reset it).
     has_planned: bool,
     has_outcomes: bool,
+    /// SPEC-4.3.72: the run's recorded steps, shown as a closed disclosure.
+    steps: Vec<crate::report::RunStep>,
+}
+
+impl RunDetailTpl {
+    fn steps_total(&self) -> String {
+        fmt_secs(self.steps.iter().map(|s| s.secs).sum::<u64>())
+    }
+}
+
+/// Seconds as a short duration, e.g. `1h 2m`, `3m 4s`, `5s`.
+fn fmt_secs(secs: impl std::borrow::Borrow<u64>) -> String {
+    match *secs.borrow() {
+        s if s >= 3600 => format!("{}h {}m", s / 3600, (s % 3600) / 60),
+        s if s >= 60 => format!("{}m {}s", s / 60, s % 60),
+        s => format!("{s}s"),
+    }
 }
 
 /// SPEC-4.3.32 through SPEC-4.3.37: "Run-detail sort/filter state for its two tables (Jobs in
@@ -7858,13 +7915,14 @@ impl RunDetailSort {
 
 /// SPEC-4.3.32 through SPEC-4.3.37: up/down triangle for the column `col` given the active `sort`/`dir`, or the
 /// empty string when `col` is not the sorted column.
+/// SPEC-4.3.78: the sort direction as an SVG icon plus words, never a typed glyph.
 fn arrow(sort: &str, dir: &str, col: &str) -> &'static str {
     if sort != col {
         ""
     } else if dir == "desc" {
-        " \u{25BC}"
+        r#" <svg class="ic" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="m6 9 6 6 6-6"/></svg><span class="sr">(sorted descending)</span>"#
     } else {
-        " \u{25B2}"
+        r#" <svg class="ic" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="m6 15 6-6 6 6"/></svg><span class="sr">(sorted ascending)</span>"#
     }
 }
 
@@ -8307,6 +8365,7 @@ async fn run_detail(
         sort,
         has_planned,
         has_outcomes,
+        steps: crate::report::run_steps(pool, id).await?,
     };
     Ok(Html(tpl.render().map_err(WebError::from)?).into_response())
 }
@@ -8406,6 +8465,7 @@ async fn job_stream_page(
 async fn job_review_evidence(
     State(s): State<WebState>,
     AxumPath((id, key, attempt)): AxumPath<(i64, String, u32)>,
+    Query(params): Query<std::collections::HashMap<String, String>>,
 ) -> Result<Response, WebError> {
     let action_name: Option<String> = sqlx::query_scalar(sqlx::AssertSqlSafe(
         crate::db::q(&s.api.pool, "SELECT action_name FROM runs WHERE id = ?").into_owned(),
@@ -8432,12 +8492,7 @@ async fn job_review_evidence(
         tracing::error!(path = %canon_path.display(), error = %e, "review evidence file unreadable");
         not_found()
     })?;
-    let mut resp = Response::new(Body::from(content));
-    resp.headers_mut().insert(
-        header::CONTENT_TYPE,
-        HeaderValue::from_static("text/plain; charset=utf-8"),
-    );
-    Ok(resp)
+    text_view_response(content, "Review evidence", id, &key, attempt, &params)
 }
 
 /// SPEC-4.3.32 through SPEC-4.3.37: serves an attempt's stored SPEC-3.3.20 through SPEC-3.3.25
@@ -8450,6 +8505,7 @@ async fn job_review_evidence(
 async fn job_gate_output(
     State(s): State<WebState>,
     AxumPath((id, key, attempt)): AxumPath<(i64, String, u32)>,
+    Query(params): Query<std::collections::HashMap<String, String>>,
 ) -> Result<Response, WebError> {
     let action_name: Option<String> = sqlx::query_scalar(sqlx::AssertSqlSafe(
         crate::db::q(&s.api.pool, "SELECT action_name FROM runs WHERE id = ?").into_owned(),
@@ -8478,12 +8534,7 @@ async fn job_gate_output(
         tracing::error!(path = %canon_path.display(), error = %e, "gate-output file unreadable");
         not_found()
     })?;
-    let mut resp = Response::new(Body::from(content));
-    resp.headers_mut().insert(
-        header::CONTENT_TYPE,
-        HeaderValue::from_static("text/plain; charset=utf-8"),
-    );
-    Ok(resp)
+    text_view_response(content, "Checks output", id, &key, attempt, &params)
 }
 
 // SPEC-4.3.32 through SPEC-4.3.37: "The live job stream is a server-sent events feed over the
@@ -8809,11 +8860,448 @@ impl From<askama::Error> for WebError {
     }
 }
 
-/// SPEC-4.3.40: a `WebError` becomes a plain-text response at its status code.
+/// SPEC-4.3.40: an HTML page for a browser, plain text for anything else and every `/api/` path.
 impl IntoResponse for WebError {
     fn into_response(self) -> Response {
+        if let Some(sh) = shell::try_ctx() {
+            if sh.wants_html && sh.path != "/api" && !sh.path.starts_with("/api/") {
+                if let Some(html) = render_error_page(&sh, self.status, &self.message) {
+                    return (self.status, Html(html)).into_response();
+                }
+            }
+        }
         (self.status, self.message).into_response()
     }
+}
+
+/// SPEC-4.3.40: a plain-text error answered to a browser page request becomes the
+/// error page, so a handler that returns a bare status and message is covered too.
+pub(crate) async fn html_error_fallback(sh: &shell::Shell, resp: Response) -> Response {
+    use axum::http::header::{CONTENT_LENGTH, CONTENT_TYPE};
+    let status = resp.status();
+    let plain = resp
+        .headers()
+        .get(CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.starts_with("text/plain"));
+    let api = sh.path == "/api" || sh.path.starts_with("/api/");
+    if !(status.is_client_error() || status.is_server_error()) || !plain || !sh.wants_html || api {
+        return resp;
+    }
+    let (mut parts, body) = resp.into_parts();
+    let message = match axum::body::to_bytes(body, 64 * 1024).await {
+        Ok(b) => String::from_utf8_lossy(&b).into_owned(),
+        Err(_) => status.canonical_reason().unwrap_or("Error").to_string(),
+    };
+    parts.headers.remove(CONTENT_LENGTH);
+    let Some(html) = render_error_page(sh, status, &message) else {
+        return Response::from_parts(parts, axum::body::Body::from(message));
+    };
+    parts.headers.insert(
+        CONTENT_TYPE,
+        axum::http::HeaderValue::from_static("text/html; charset=utf-8"),
+    );
+    Response::from_parts(parts, axum::body::Body::from(html))
+}
+
+/// SPEC-4.3.40: the error page body, in the layout that matches the session.
+fn render_error_page(sh: &shell::Shell, status: StatusCode, message: &str) -> Option<String> {
+    let path = sh.path.trim_end_matches('/');
+    let up = match path.rfind('/') {
+        Some(0) | None => "/".to_string(),
+        Some(i) => path[..i].to_string(),
+    };
+    let tpl = ErrorTpl {
+        version: crate::VERSION,
+        status: status.as_u16(),
+        reason: status.canonical_reason().unwrap_or("Error").to_string(),
+        message: message.to_string(),
+        up,
+        home: if sh.signed_in { "/" } else { "/login" },
+    };
+    let out = if sh.signed_in {
+        tpl.render()
+    } else {
+        ErrorBareTpl { e: tpl }.render()
+    };
+    match out {
+        Ok(html) => Some(html),
+        Err(e) => {
+            tracing::error!(error = %e, "rendering the error page failed");
+            None
+        }
+    }
+}
+
+#[derive(Template)]
+#[template(path = "error.html")]
+struct ErrorTpl {
+    version: &'static str,
+    status: u16,
+    reason: String,
+    message: String,
+    up: String,
+    home: &'static str,
+}
+
+#[derive(Template)]
+#[template(path = "error_bare.html")]
+struct ErrorBareTpl {
+    e: ErrorTpl,
+}
+
+/// SPEC-4.3.40: a path no route matches.
+async fn not_found_page(uri: axum::http::Uri) -> WebError {
+    WebError::not_found(format!("There is no page at {}.", uri.path()))
+}
+
+// ---- app shell pages (SPEC-4.3.64 through SPEC-4.3.70) ---------------------
+
+#[derive(Template)]
+#[template(path = "admin.html")]
+struct AdminTpl {
+    version: &'static str,
+    entries: Vec<(&'static str, &'static str, &'static str, &'static str)>,
+}
+
+/// SPEC-4.3.64: `GET /admin`, the page listing every admin page.
+async fn admin_page() -> Result<Html<String>, WebError> {
+    let tpl = AdminTpl {
+        version: crate::VERSION,
+        entries: vec![
+            (
+                "Settings",
+                "/settings",
+                "Runtime, tracker, git identity, notifications and Claude sign-in.",
+                "sliders",
+            ),
+            (
+                "Secrets and access",
+                "/secrets",
+                "Stored tokens, API keys, and a check that each token reaches what it needs.",
+                "key",
+            ),
+            (
+                "Accounts",
+                "/settings/accounts",
+                "People who can sign in, and invitations.",
+                "users",
+            ),
+            (
+                "System status",
+                "/status",
+                "Version, global pause, activity and storage.",
+                "pulse",
+            ),
+        ],
+    };
+    Ok(Html(tpl.render()?))
+}
+
+/// SPEC-4.3.69: one row of `GET /actions`.
+struct ActionListRow {
+    view: ActionView,
+    kind: String,
+    gated: i64,
+    last_exit: Option<Option<i64>>,
+    next_run: String,
+}
+
+#[derive(Template)]
+#[template(path = "actions.html")]
+struct ActionsTpl {
+    version: &'static str,
+    rows: Vec<ActionListRow>,
+    ready: bool,
+    not_ready_reason: String,
+}
+
+/// SPEC-4.3.69: when a schedule fires next, in words.
+fn next_run_label(kind: Option<&str>, spec: Option<&str>, last: Option<&str>) -> String {
+    let now = chrono::Utc::now();
+    let last = last
+        .and_then(|t| chrono::DateTime::parse_from_rfc3339(t).ok())
+        .map(|t| t.with_timezone(&chrono::Utc));
+    let at = match (kind, spec) {
+        (Some("interval"), Some(spec)) => match humantime::parse_duration(spec) {
+            Ok(d) => last
+                .map(|l| l + chrono::Duration::from_std(d).unwrap_or_default())
+                .unwrap_or(now),
+            Err(_) => return "invalid schedule".into(),
+        },
+        (Some("cron"), Some(spec)) => {
+            let spec = if spec.split_whitespace().count() == 5 {
+                format!("0 {spec}")
+            } else {
+                spec.to_string()
+            };
+            match <cron::Schedule as std::str::FromStr>::from_str(&spec) {
+                Ok(c) => match c.after(&now).next() {
+                    Some(t) => t,
+                    None => return "never".into(),
+                },
+                Err(_) => return "invalid schedule".into(),
+            }
+        }
+        _ => return "manual only".into(),
+    };
+    if at <= now {
+        "on the next tick".into()
+    } else {
+        crate::settings::format_datetime(&at.to_rfc3339(), &crate::settings::current_preferences())
+    }
+}
+
+/// SPEC-4.3.69: `GET /actions`, every configured action with its controls.
+async fn actions_list_page(State(s): State<WebState>) -> Result<Html<String>, WebError> {
+    let pool = &s.api.pool;
+    let (webhook_providers, comment_webhook_providers) = listener_providers(&s).await;
+    let actions = enriched_actions(pool, webhook_providers, comment_webhook_providers).await?;
+    let dir = s.paths.actions_dir();
+    let mut rows = Vec::with_capacity(actions.len());
+    for view in actions {
+        let kind = if view.synthetic {
+            "event-driven".to_string()
+        } else {
+            let name = view.name.clone();
+            let dir = dir.clone();
+            crate::blocking::in_place(move || crate::action::load(&name, &dir))
+                .map(|l| l.action.kind.as_str().to_string())
+                .unwrap_or_else(|_| "unknown".to_string())
+        };
+        let gated: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(
+            crate::db::q(
+                pool,
+                "SELECT COUNT(*) FROM dependency_gate WHERE action_name = ?",
+            )
+            .into_owned(),
+        ))
+        .bind(&view.name)
+        .fetch_one(pool)
+        .await?;
+        let last_exit: Option<Option<i64>> = sqlx::query_scalar(sqlx::AssertSqlSafe(
+            crate::db::q(
+                pool,
+                "SELECT exit_code FROM runs WHERE action_name = ? ORDER BY id DESC LIMIT 1",
+            )
+            .into_owned(),
+        ))
+        .bind(&view.name)
+        .fetch_optional(pool)
+        .await?;
+        let next_run = if view.synthetic {
+            "on each delivery".to_string()
+        } else if !view.enabled {
+            "disabled".to_string()
+        } else {
+            next_run_label(
+                view.schedule_kind.as_deref(),
+                view.schedule_spec.as_deref(),
+                view.last_run_started.as_deref(),
+            )
+        };
+        rows.push(ActionListRow {
+            view,
+            kind,
+            gated,
+            last_exit,
+            next_run,
+        });
+    }
+    let readiness = s.api.readiness.as_ref().map(|r| r.check());
+    let tpl = ActionsTpl {
+        version: crate::VERSION,
+        rows,
+        ready: readiness.as_ref().is_none_or(|r| r.ready),
+        not_ready_reason: readiness.and_then(|r| r.reason()).unwrap_or_default(),
+    };
+    Ok(Html(tpl.render()?))
+}
+
+#[derive(Template)]
+#[template(path = "runs.html")]
+struct RunsTpl {
+    version: &'static str,
+    view: RunsView,
+    action_options: Vec<String>,
+    triggered_options: Vec<String>,
+    recent_runs: Vec<RunRow>,
+    page: PageNav,
+    search: Option<SearchView>,
+    search_q: String,
+    in_stream: bool,
+    show_empty: bool,
+}
+
+impl RunsTpl {
+    fn base_params(&self) -> Vec<(&'static str, String)> {
+        let mut p = vec![
+            ("sort", self.view.sort.clone()),
+            ("dir", self.view.dir.clone()),
+            ("action", self.view.action.clone()),
+            ("triggered", self.view.triggered.clone()),
+            ("exit", self.view.exit.clone()),
+            ("outcome", self.view.outcome.clone()),
+        ];
+        if !self.search_q.is_empty() {
+            p.push(("q", self.search_q.clone()));
+        }
+        if self.in_stream {
+            p.push(("in_stream", "true".into()));
+        }
+        if self.show_empty {
+            p.push(("show_empty", "true".into()));
+        }
+        p
+    }
+
+    /// SPEC-4.3.68: a real link to page `n` of the current view.
+    fn page_href(&self, n: i64) -> String {
+        let mut p = self.base_params();
+        p.push(("page", n.to_string()));
+        format!(
+            "/runs?{}",
+            serde_urlencoded::to_string(p).unwrap_or_default()
+        )
+    }
+
+    fn prev_href(&self) -> String {
+        self.page_href(self.page.page - 1)
+    }
+
+    fn next_href(&self) -> String {
+        self.page_href(self.page.page + 1)
+    }
+
+    /// A real link that sorts by `col`.
+    fn sort_href(&self, col: &str) -> String {
+        let mut p = self.base_params();
+        let dir = self.view.dir_for(col).to_string();
+        for (k, v) in p.iter_mut() {
+            match *k {
+                "sort" => *v = col.to_string(),
+                "dir" => *v = dir.clone(),
+                _ => {}
+            }
+        }
+        format!(
+            "/runs?{}",
+            serde_urlencoded::to_string(p).unwrap_or_default()
+        )
+    }
+}
+
+const RUNS_PAGE_SIZE: i64 = 25;
+
+/// SPEC-4.3.68: `GET /runs`, every run newest first with the run search.
+async fn runs_page(
+    State(s): State<WebState>,
+    Query(q): Query<DashboardQuery>,
+) -> Result<Html<String>, WebError> {
+    let pool = &s.api.pool;
+    let action_options = distinct_run_actions(pool).await?;
+    let triggered_options = distinct_triggered_by(pool).await?;
+    let view = RunsView {
+        sort: whitelisted(
+            &q.sort,
+            &[
+                "run", "action", "started", "ended", "duration", "jobs", "failed", "exit",
+            ],
+        ),
+        dir: if q.dir == "asc" { "asc" } else { "desc" }.to_string(),
+        action: whitelist_member(&q.action, &action_options),
+        triggered: whitelist_member(&q.triggered, &triggered_options),
+        exit: whitelisted(
+            &q.exit,
+            &["success", "failed", "cancelled", "paused", "running"],
+        ),
+        outcome: whitelisted(&q.outcome, &["failed", "timedout"]),
+    };
+    let total = count_recent_runs(pool, q.show_empty, &view).await?;
+    let total_pages = ((total + RUNS_PAGE_SIZE - 1) / RUNS_PAGE_SIZE).max(1);
+    let page = q.page.unwrap_or(1).clamp(1, total_pages);
+    let offset = (page - 1) * RUNS_PAGE_SIZE;
+    let recent_runs = fetch_recent_runs(pool, RUNS_PAGE_SIZE, offset, q.show_empty, &view).await?;
+    let page_nav = PageNav {
+        page,
+        total_pages,
+        total,
+        start: if recent_runs.is_empty() {
+            0
+        } else {
+            offset + 1
+        },
+        end: offset + recent_runs.len() as i64,
+        has_prev: page > 1,
+        has_next: page < total_pages,
+    };
+    let search_q = q.q.trim().to_string();
+    let search = if search_q.is_empty() {
+        None
+    } else {
+        Some(search_jobs(pool, &s.paths, &search_q, q.in_stream).await?)
+    };
+    let tpl = RunsTpl {
+        version: crate::VERSION,
+        view,
+        action_options,
+        triggered_options,
+        recent_runs,
+        page: page_nav,
+        search,
+        search_q,
+        in_stream: q.in_stream,
+        show_empty: q.show_empty,
+    };
+    Ok(Html(tpl.render()?))
+}
+
+#[derive(Template)]
+#[template(path = "text_view.html")]
+struct TextViewTpl {
+    version: &'static str,
+    title: &'static str,
+    run_id: i64,
+    key: String,
+    attempt: u32,
+    content: String,
+    raw_href: String,
+}
+
+/// SPEC-4.3.64: a stored text file as plain text, or inside the layout for a browser.
+fn text_view_response(
+    content: String,
+    title: &'static str,
+    id: i64,
+    key: &str,
+    attempt: u32,
+    params: &std::collections::HashMap<String, String>,
+) -> Result<Response, WebError> {
+    let raw = params.get("raw").is_some_and(|v| v == "1");
+    let html = shell::try_ctx().is_some_and(|sh| sh.wants_html);
+    if html && !raw {
+        let leaf = if title == "Checks output" {
+            "gate-output"
+        } else {
+            "review-evidence"
+        };
+        let tpl = TextViewTpl {
+            version: crate::VERSION,
+            title,
+            run_id: id,
+            key: key.to_string(),
+            attempt,
+            content,
+            raw_href: format!("/runs/{id}/jobs/{key}/attempt/{attempt}/{leaf}?raw=1"),
+        };
+        return Ok(Html(tpl.render()?).into_response());
+    }
+    let mut resp = Response::new(Body::from(content));
+    resp.headers_mut().insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("text/plain; charset=utf-8"),
+    );
+    Ok(resp)
 }
 
 #[cfg(test)]
@@ -8823,62 +9311,45 @@ mod tests {
         render_summary_markdown,
     };
 
-    /// The dark palette's tokens (`--bg`, `--accent`, etc.) are
-    /// defined with a literal value exactly once, in `color_tokens.html`;
-    /// every other page that needs them pulls them in with
-    /// `{% include "color_tokens.html" %}` instead of restating the hex
-    /// values, so the palette can't drift between pages the way the old
-    /// per-page `:root` blocks did. `landing.html` is the one page excepted:
-    /// it is the only page with its own light scheme, so it keeps its own
-    /// token block (kept in step with the shared palette by hand, not
-    /// checked here).
+    /// SPEC-4.3.74: colors come only from the token set in `palette.rs`; no
+    /// template carries a literal color, and every standalone page pulls the tokens in.
     #[test]
-    fn color_tokens_are_defined_once_and_shared() {
-        const TOKEN_FILE: &str = include_str!("../../templates/color_tokens.html");
-        let includers: &[(&str, &str)] = &[
-            ("base.html", include_str!("../../templates/base.html")),
-            ("login.html", include_str!("../../templates/login.html")),
-            (
-                "login_2fa.html",
-                include_str!("../../templates/login_2fa.html"),
-            ),
-            ("setup.html", include_str!("../../templates/setup.html")),
-            (
-                "totp_setup.html",
-                include_str!("../../templates/totp_setup.html"),
-            ),
-            (
-                "totp_recovery_codes.html",
-                include_str!("../../templates/totp_recovery_codes.html"),
-            ),
-            (
-                "invite_accept.html",
-                include_str!("../../templates/invite_accept.html"),
-            ),
-        ];
-
-        let token_names: Vec<&str> = TOKEN_FILE
-            .lines()
-            .filter_map(|l| l.trim().split_once(':').map(|(name, _)| name.trim()))
-            .filter(|name| name.starts_with("--"))
-            .collect();
-        assert!(
-            !token_names.is_empty(),
-            "color_tokens.html defines no tokens"
-        );
-
-        for (path, src) in includers {
-            assert!(
-                src.contains(r#"{% include "color_tokens.html" %}"#),
-                "{path} does not include color_tokens.html"
-            );
-            for name in &token_names {
-                assert!(
-                    !src.contains(&format!("{name}:")),
-                    "{path} redefines {name} instead of including color_tokens.html"
-                );
+    fn templates_use_only_the_shared_color_tokens() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("templates");
+        let mut offenders = Vec::new();
+        for entry in std::fs::read_dir(&dir).unwrap() {
+            let path = entry.unwrap().path();
+            let src = std::fs::read_to_string(&path).unwrap();
+            let name = path.file_name().unwrap().to_string_lossy().to_string();
+            let bytes = src.as_bytes();
+            for (i, _) in src.match_indices('#') {
+                if i > 0 && bytes[i - 1] == b'&' {
+                    continue;
+                }
+                let hex = src[i + 1..]
+                    .chars()
+                    .take_while(|c| c.is_ascii_hexdigit())
+                    .count();
+                let next = src[i + 1 + hex..].chars().next().unwrap_or(' ');
+                if matches!(hex, 3 | 6 | 8) && !next.is_ascii_alphanumeric() && next != '-' {
+                    offenders.push(format!("{name}: {}", &src[i..i + 1 + hex]));
+                }
+            }
+            if src.contains("rgba(") || src.contains("rgb(") {
+                offenders.push(format!("{name}: rgb()"));
+            }
+            let standalone = src.contains("<!doctype html>");
+            let tokens = src.contains(r#"{% include "shell_head.html" %}"#)
+                || src.contains(r#"{% include "color_tokens.html" %}"#);
+            if standalone && !tokens {
+                offenders.push(format!("{name}: standalone page without the color tokens"));
             }
         }
+        assert!(
+            offenders.is_empty(),
+            "literal colors:\n{}",
+            offenders.join("\n")
+        );
     }
 
     /// SPEC-7.16.1 through SPEC-7.16.3: the landing page's mascot is served as PNG from the
@@ -9029,6 +9500,7 @@ mod tests {
             sort: super::RunDetailSort::default(),
             has_planned: false,
             has_outcomes: true,
+            steps: vec![],
         };
         let html = tpl.render().expect("render run_detail");
         assert!(
@@ -9256,6 +9728,7 @@ mod tests {
             sort: super::RunDetailSort::default(),
             has_planned: true,
             has_outcomes: true,
+            steps: vec![],
         };
         let html = tpl.render().expect("render run_detail");
         let anchor = format!("<a href=\"{href}\" target=\"_blank\" rel=\"noopener\">PROJ-222</a>");
@@ -9345,6 +9818,7 @@ mod tests {
             sort,
             has_planned: false,
             has_outcomes: true,
+            steps: vec![],
         };
         let html = tpl.render().expect("render run_detail");
         // Poll URL carries the active selection (askama escapes `&` to `&amp;`).
@@ -9358,7 +9832,7 @@ mod tests {
             "sort links missing: {html}"
         );
         assert!(
-            html.contains("$ \u{25BC}"),
+            html.contains("$ <svg") && html.contains("(sorted descending)"),
             "descending arrow on the cost column missing: {html}"
         );
         // The OK filter dropdown marks the active value selected.
@@ -9545,8 +10019,10 @@ mod tests {
             run_id: 1,
             action: "youtrack".into(),
             job_key: key.into(),
+            attempt: 1,
             stage: "initial".into(),
             current_step: Some("coding / coding".into()),
+            steps: vec![],
             elapsed_secs: elapsed,
             median_secs: median,
             timeout_secs: Some(1000),
@@ -9720,7 +10196,7 @@ mod tests {
             "sort links missing: {html}"
         );
         assert!(
-            html.contains("Duration \u{25BC}"),
+            html.contains("Duration <svg") && html.contains("(sorted descending)"),
             "descending arrow on the duration column missing: {html}"
         );
         // Filter dropdowns render with data-derived options and active selection.
@@ -10089,11 +10565,11 @@ mod tests {
             action_create, action_delete, action_detail, action_durations, action_edit_page,
             action_edit_save, action_env_save, action_events_redirect, action_export,
             action_to_youtrack_form, auth_claude_banner, auth_login_code, auth_login_start,
-            auth_save_claude_checked, dashboard, logs, redirect_to_action_edit,
-            redirect_to_actions_new_raw, settings_page, settings_save, youtrack_create,
-            youtrack_edit_page, youtrack_edit_save, youtrack_form_to_yaml, youtrack_new_page,
-            ActionDetailQuery, ActionForm, AuthClaudeForm, AuthCodeForm, DashboardQuery,
-            EventsView, LogsQuery, SettingsForm, WebState, YoutrackEditForm,
+            auth_save_claude_checked, dashboard, logs, redirect_to_action_edit, settings_page,
+            settings_save, youtrack_create, youtrack_edit_page, youtrack_edit_save,
+            youtrack_form_to_yaml, youtrack_new_page, ActionDetailQuery, ActionForm,
+            AuthClaudeForm, AuthCodeForm, DashboardQuery, EventsView, LogsQuery, SettingsForm,
+            WebState, YoutrackEditForm,
         };
         use crate::api::AppState;
         use crate::cancel::RunRegistry;
@@ -10475,8 +10951,8 @@ mod tests {
             assert_eq!(resp.status(), StatusCode::OK);
             let body = body_string(resp).await;
             // The nav entry and the page's own heading / filters.
-            assert!(body.contains(r#"<a href="/logs">Logs</a>"#));
-            assert!(body.contains("<h2>Logs</h2>"));
+            assert!(body.contains(r#"<a class="nl" href="/logs" aria-current="page">"#));
+            assert!(body.contains("<h1>Logs</h1>"));
             assert!(body.contains(r#"name="level""#));
             assert!(body.contains(r#"name="action""#));
             assert!(body.contains(r#"name="context""#));
@@ -11063,7 +11539,8 @@ mod tests {
             assert!(!body.contains(widgets_row), "{body}");
             assert!(body.contains(gizmos_row), "{body}");
             assert!(
-                body.contains(r#"<span class="badge neutral">code_fix</span>"#),
+                body.contains(r#"<span class="badge neutral">"#)
+                    && body.contains("code_fix</span>"),
                 "{body}"
             );
 
@@ -11401,12 +11878,26 @@ mod tests {
         }
 
         #[tokio::test]
-        async fn get_actions_redirects_instead_of_405ing() {
-            // `action_create`'s own error path can leave `/actions`
-            // in the address bar; a GET there must redirect, not 405.
-            let resp = redirect_to_actions_new_raw().await.into_response();
-            assert_eq!(resp.status(), StatusCode::SEE_OTHER);
-            assert_eq!(resp.headers().get("location").unwrap(), "/actions/new/raw");
+        async fn get_actions_lists_actions_with_a_new_action_link() {
+            // SPEC-4.3.69: `GET /actions` is the action list; `POST /actions` is unchanged.
+            use tower::ServiceExt;
+            let tmp = tempfile::tempdir().unwrap();
+            let s = web_state(tmp.path()).await;
+            let app = super::super::router(s.api.clone(), s.paths.clone());
+            let resp = app
+                .oneshot(
+                    axum::http::Request::builder()
+                        .uri("/actions")
+                        .header("accept", "text/html")
+                        .body(axum::body::Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::OK);
+            let body = body_string(resp).await;
+            assert!(body.contains(r#"href="/actions/new""#));
+            assert!(body.contains("<h1>Actions</h1>"));
         }
 
         #[tokio::test]
@@ -14578,8 +15069,11 @@ mod tests {
             for field in ["name=\"repo\"", "name=\"host\"", "name=\"project\""] {
                 assert!(body.contains(field), "{field} missing: {body}");
             }
-            // And the page is reachable from the nav on every page.
-            assert!(body.contains("<a href=\"/access\">Access</a>"), "{body}");
+            // And the page sits under the Secrets and access tabs.
+            assert!(
+                body.contains(r#"href="/access" aria-current="page""#),
+                "{body}"
+            );
         }
 
         /// `/secrets` offers a per-secret identity probe.
@@ -16342,10 +16836,14 @@ mod tests {
             std::fs::create_dir_all(path.parent().unwrap()).unwrap();
             std::fs::write(&path, "the full sweep goes here").unwrap();
 
-            let resp = job_review_evidence(State(s), AxumPath((1, "PROJ-1".to_string(), 1)))
-                .await
-                .unwrap()
-                .into_response();
+            let resp = job_review_evidence(
+                State(s),
+                AxumPath((1, "PROJ-1".to_string(), 1)),
+                axum::extract::Query(Default::default()),
+            )
+            .await
+            .unwrap()
+            .into_response();
             assert_eq!(resp.status(), StatusCode::OK);
             let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
                 .await
@@ -16372,10 +16870,14 @@ mod tests {
             )
             .unwrap();
 
-            let resp = job_review_evidence(State(s), AxumPath((1, "PROJ-1".to_string(), 1)))
-                .await
-                .unwrap()
-                .into_response();
+            let resp = job_review_evidence(
+                State(s),
+                AxumPath((1, "PROJ-1".to_string(), 1)),
+                axum::extract::Query(Default::default()),
+            )
+            .await
+            .unwrap()
+            .into_response();
             assert_eq!(resp.status(), StatusCode::OK);
             let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
                 .await
@@ -16397,10 +16899,14 @@ mod tests {
             let stream = ClaudeInvoker::review_stream_log_path(&logs, "act", "PROJ-1", 1);
             std::fs::write(ClaudeInvoker::review_retry_sibling(&stream), "").unwrap();
 
-            let resp = job_review_evidence(State(s), AxumPath((1, "PROJ-1".to_string(), 1)))
-                .await
-                .unwrap_err()
-                .into_response();
+            let resp = job_review_evidence(
+                State(s),
+                AxumPath((1, "PROJ-1".to_string(), 1)),
+                axum::extract::Query(Default::default()),
+            )
+            .await
+            .unwrap_err()
+            .into_response();
             assert_eq!(resp.status(), StatusCode::NOT_FOUND);
         }
 
@@ -16410,10 +16916,14 @@ mod tests {
             let s = web_state(tmp.path()).await;
             seed_run(&s.api.pool, 1).await;
 
-            let resp = job_review_evidence(State(s), AxumPath((1, "PROJ-1".to_string(), 1)))
-                .await
-                .unwrap_err()
-                .into_response();
+            let resp = job_review_evidence(
+                State(s),
+                AxumPath((1, "PROJ-1".to_string(), 1)),
+                axum::extract::Query(Default::default()),
+            )
+            .await
+            .unwrap_err()
+            .into_response();
             assert_eq!(resp.status(), StatusCode::NOT_FOUND);
         }
 
@@ -16422,10 +16932,14 @@ mod tests {
             let tmp = tempfile::tempdir().unwrap();
             let s = web_state(tmp.path()).await;
 
-            let resp = job_review_evidence(State(s), AxumPath((99, "PROJ-1".to_string(), 1)))
-                .await
-                .unwrap_err()
-                .into_response();
+            let resp = job_review_evidence(
+                State(s),
+                AxumPath((99, "PROJ-1".to_string(), 1)),
+                axum::extract::Query(Default::default()),
+            )
+            .await
+            .unwrap_err()
+            .into_response();
             assert_eq!(resp.status(), StatusCode::NOT_FOUND);
         }
 
@@ -16453,10 +16967,14 @@ mod tests {
             std::fs::write(&secret, "outside the logs directory").unwrap();
             let traversal_key = "../../../escaped".to_string();
 
-            let resp = job_review_evidence(State(s), AxumPath((1, traversal_key, 1)))
-                .await
-                .unwrap_err()
-                .into_response();
+            let resp = job_review_evidence(
+                State(s),
+                AxumPath((1, traversal_key, 1)),
+                axum::extract::Query(Default::default()),
+            )
+            .await
+            .unwrap_err()
+            .into_response();
             assert_eq!(resp.status(), StatusCode::NOT_FOUND);
         }
     }
@@ -16531,10 +17049,14 @@ mod tests {
             std::fs::create_dir_all(path.parent().unwrap()).unwrap();
             std::fs::write(&path, "test result::FAIL some_test").unwrap();
 
-            let resp = job_gate_output(State(s), AxumPath((1, "DEMO-1".to_string(), 1)))
-                .await
-                .unwrap()
-                .into_response();
+            let resp = job_gate_output(
+                State(s),
+                AxumPath((1, "DEMO-1".to_string(), 1)),
+                axum::extract::Query(Default::default()),
+            )
+            .await
+            .unwrap()
+            .into_response();
             assert_eq!(resp.status(), StatusCode::OK);
             let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
                 .await
@@ -16548,10 +17070,14 @@ mod tests {
             let s = web_state(tmp.path()).await;
             seed_run(&s.api.pool, 1).await;
 
-            let resp = job_gate_output(State(s), AxumPath((1, "DEMO-1".to_string(), 1)))
-                .await
-                .unwrap_err()
-                .into_response();
+            let resp = job_gate_output(
+                State(s),
+                AxumPath((1, "DEMO-1".to_string(), 1)),
+                axum::extract::Query(Default::default()),
+            )
+            .await
+            .unwrap_err()
+            .into_response();
             assert_eq!(resp.status(), StatusCode::NOT_FOUND);
         }
 
@@ -16560,10 +17086,14 @@ mod tests {
             let tmp = tempfile::tempdir().unwrap();
             let s = web_state(tmp.path()).await;
 
-            let resp = job_gate_output(State(s), AxumPath((99, "DEMO-1".to_string(), 1)))
-                .await
-                .unwrap_err()
-                .into_response();
+            let resp = job_gate_output(
+                State(s),
+                AxumPath((99, "DEMO-1".to_string(), 1)),
+                axum::extract::Query(Default::default()),
+            )
+            .await
+            .unwrap_err()
+            .into_response();
             assert_eq!(resp.status(), StatusCode::NOT_FOUND);
         }
 
@@ -16584,10 +17114,14 @@ mod tests {
             // a `key` of `../../escaped` walks back out of `act/streams/`.
             let traversal_key = "../../escaped".to_string();
 
-            let resp = job_gate_output(State(s), AxumPath((1, traversal_key, 1)))
-                .await
-                .unwrap_err()
-                .into_response();
+            let resp = job_gate_output(
+                State(s),
+                AxumPath((1, traversal_key, 1)),
+                axum::extract::Query(Default::default()),
+            )
+            .await
+            .unwrap_err()
+            .into_response();
             assert_eq!(resp.status(), StatusCode::NOT_FOUND);
         }
     }
@@ -16806,6 +17340,126 @@ mod tests {
                 .expect("SSE stream did not close");
             assert!(!body.contains("leaked"), "{body}");
             assert!(body.contains("event: done"), "{body}");
+        }
+    }
+
+    /// SPEC-4.3.40 and SPEC-4.3.64 through SPEC-4.3.70: the shell routes through the router.
+    mod shell_pages {
+        use super::secrets_ui::{body_string, web_state};
+        use axum::http::StatusCode;
+        use tower::ServiceExt;
+
+        async fn get(uri: &str, html: bool) -> (StatusCode, String) {
+            let tmp = tempfile::tempdir().unwrap();
+            let s = web_state(tmp.path()).await;
+            let app = super::super::router(s.api.clone(), s.paths.clone());
+            let mut req = axum::http::Request::builder().uri(uri);
+            if html {
+                req = req.header("accept", "text/html");
+            }
+            let resp = app
+                .oneshot(req.body(axum::body::Body::empty()).unwrap())
+                .await
+                .unwrap();
+            let status = resp.status();
+            (status, body_string(resp).await)
+        }
+
+        #[tokio::test]
+        async fn admin_lists_every_admin_page_and_marks_itself_current() {
+            let (status, body) = get("/admin", true).await;
+            assert_eq!(status, StatusCode::OK);
+            for href in ["/settings", "/secrets", "/settings/accounts", "/status"] {
+                assert!(body.contains(&format!(r#"href="{href}""#)), "{href}");
+            }
+            assert!(body.contains(r#"<a class="nl" href="/admin" aria-current="page">"#));
+            assert_eq!(body.matches("<h1>").count(), 1);
+        }
+
+        #[tokio::test]
+        async fn layout_has_skip_link_main_region_groups_and_default_appearance() {
+            let (status, body) = get("/runs", true).await;
+            assert_eq!(status, StatusCode::OK);
+            assert!(body.contains(r##"<a class="skip" href="#main">Skip to content</a>"##));
+            assert!(body.contains(r#"<main id="main""#));
+            assert!(body.contains(r#"data-palette="clarence" data-mode="dark""#));
+            assert!(body.contains(r#"<a class="nl" href="/runs" aria-current="page">"#));
+            assert!(body.contains(r#"href="/api/status""#) && body.contains("API (JSON)"));
+            // The group holding the current page is open.
+            assert!(body.contains(r#"<details class="ng" data-group="Operate" open>"#));
+        }
+
+        #[tokio::test]
+        async fn unknown_path_is_an_html_404_for_a_browser_and_plain_otherwise() {
+            let (status, body) = get("/no/such/page", true).await;
+            assert_eq!(status, StatusCode::NOT_FOUND);
+            assert!(body.contains("Page not found") && body.contains("/no/such/page"));
+            assert!(body.contains(r#"href="/no/such""#), "{body}");
+            let (status, body) = get("/no/such/page", false).await;
+            assert_eq!(status, StatusCode::NOT_FOUND);
+            assert!(!body.contains("<html"), "{body}");
+            // An API path never gets the page, even when a browser asks for HTML.
+            let (_, body) = get("/api/no/such", true).await;
+            assert!(!body.contains("<html"), "{body}");
+        }
+
+        #[tokio::test]
+        async fn a_missing_run_renders_the_error_page_for_a_browser_only() {
+            let (status, body) = get("/runs/9999", true).await;
+            assert_eq!(status, StatusCode::NOT_FOUND);
+            assert!(body.contains("<h1>Page not found</h1>"), "{body}");
+            let (status, body) = get("/runs/9999", false).await;
+            assert_eq!(status, StatusCode::NOT_FOUND);
+            assert_eq!(body, "no run #9999");
+        }
+
+        #[tokio::test]
+        async fn ui_prefs_accepts_known_keys_only() {
+            let tmp = tempfile::tempdir().unwrap();
+            let s = web_state(tmp.path()).await;
+            let app = super::super::router(s.api.clone(), s.paths.clone());
+            let post = |body: &'static str| {
+                axum::http::Request::builder()
+                    .method("POST")
+                    .uri("/ui/prefs")
+                    .header("content-type", "application/x-www-form-urlencoded")
+                    .body(axum::body::Body::from(body))
+                    .unwrap()
+            };
+            let resp = app
+                .clone()
+                .oneshot(post("key=nav%3AInsights&value=closed"))
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::NO_CONTENT);
+            let resp = app.oneshot(post("key=evil&value=1")).await.unwrap();
+            assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+            let prefs = crate::web::shell::load_prefs(&s.api.pool, 0).await.unwrap();
+            assert_eq!(
+                prefs.get("nav:Insights").map(String::as_str),
+                Some("closed")
+            );
+        }
+
+        #[tokio::test]
+        async fn visits_are_counted_per_group() {
+            let pool = crate::db::test_pool().await;
+            crate::web::shell::record_visit(&pool, 7, "Insights")
+                .await
+                .unwrap();
+            crate::web::shell::record_visit(&pool, 7, "Insights")
+                .await
+                .unwrap();
+            crate::web::shell::record_visit(&pool, 7, "Operate")
+                .await
+                .unwrap();
+            let v = crate::web::shell::group_visits(&pool, 7).await.unwrap();
+            assert_eq!(v.get("Insights"), Some(&2));
+            assert_eq!(v.get("Operate"), Some(&1));
+            assert!(crate::web::shell::group_visits(&pool, 8)
+                .await
+                .unwrap()
+                .is_empty());
         }
     }
 }

@@ -27,7 +27,7 @@
       <td>
         {{ row.size_human }}
         {% if let Some(e) = row.error %}
-          <span class="badge warn" title="{{ e }}">error</span>
+          <span class="badge warn" title="{{ e }}">{{ crate::web::shell::badge_icon("warn")|safe }}error</span>
         {% endif %}
       </td>
       <td>

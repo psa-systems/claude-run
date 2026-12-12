@@ -1,9 +1,12 @@
 {% extends "base.html" %}
 {% block title %}{{ heading }} - claude-run{% endblock %}
-{% block breadcrumb %}<a href="/">Dashboard</a>{% if let Some(n) = name %}<span class="sep">/</span><a href="/actions/{{ n }}">{{ n }}</a><span class="sep">/</span><span class="current">Edit</span>{% else %}<span class="sep">/</span><span class="current">New action</span>{% endif %}{% endblock %}
+{% block breadcrumb %}<a href="/actions">Actions</a><span aria-hidden="true">/</span>{% if let Some(n) = name %}<a href="/actions/{{ n }}">{{ n }}</a><span aria-hidden="true">/</span><span class="current">Edit</span>{% else %}<a href="/actions/new">New action</a><span aria-hidden="true">/</span><span class="current">YAML</span>{% endif %}{% endblock %}
+{% block bar_title %}{{ heading }}{% endblock %}
+{% block heading %}{{ heading }}{% endblock %}
+{% block desc %}Changes apply from the next run.{% endblock %}
 {% block main %}
 
-<h2>{{ heading }}</h2>
+
 
 {% if let Some(u) = form_url %}
 <div class="card" style="margin-bottom: 16px;">
@@ -12,7 +15,7 @@
 {% endif %}
 
 {% if let Some(e) = error %}
-<div class="card" style="border-color: var(--bad); margin-bottom: 16px;">
+<div class="card" style="border-color: var(--bad); margin-bottom: 16px;">{{ crate::web::shell::icon("failure")|safe }} 
   <strong style="color: var(--bad);">Not saved - validation failed</strong>
   <pre class="stream" style="max-height: 240px; margin: 8px 0 0;">{{ e }}</pre>
 </div>
@@ -50,7 +53,7 @@
 {% endif %}
 
 <form method="post" action="{{ post_url }}">
-  <textarea name="yaml" spellcheck="false" autocomplete="off" autocapitalize="off" wrap="off"
+  <textarea name="yaml" aria-label="Action YAML" spellcheck="false" autocomplete="off" autocapitalize="off" wrap="off"
             style="width: 100%; min-height: 480px; background: var(--well); color: var(--fg); border: 1px solid var(--border); border-radius: 4px; padding: 12px; font-family: var(--mono); font-size: 13px; line-height: 1.45;">{{ yaml }}</textarea>
   <div class="row-actions" style="margin-top: 12px;">
     <button class="btn" type="submit">Save</button>

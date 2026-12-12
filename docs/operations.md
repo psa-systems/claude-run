@@ -149,7 +149,7 @@ The workflow:
    itself failed; it is never rendered as idle, and the underlying error is logged at `error`. Do not restart on
    `unknown`.
 3. **Restart / reboot** once it reads idle.
-4. **Resume all activity**, from the same card or from the "Globally paused" banner on the Dashboard.
+4. **Resume all activity**, from the same card or from the "Globally paused" banner on the Overview.
 
 Two properties worth knowing:
 
@@ -159,7 +159,7 @@ Two properties worth knowing:
   operator cancel (`130`) and from a clean finish (`0`). Its unprocessed jobs consume no attempt and are re-gathered on
   the first run after Resume.
 - **The pause is stored in the database, so it survives a restart.** A daemon that comes up paused logs one `info` line
-  saying so and stays idle until you resume; the Dashboard banner and the Status card are the visual reminder.
+  saying so and stays idle until you resume; the Overview banner and the System status card are the visual reminder.
 
 Scripting a reboot instead of clicking: `/api/status` (and `claude-run status`) carries an `activity` block with
 `quiet`, `active_runs`, and `dispatched_actions`. `quiet` is true only when BOTH signals are clear: the daemon's

@@ -6,7 +6,7 @@
 {# Styling for every structured editor. Emitted once per page by the template. #}
 {% macro form_styles() %}
 <style>
-  .yt-form .grid2 { display: grid; grid-template-columns: repeat(auto-fill, minmax(300px, 1fr)); gap: 12px 20px; }
+  .yt-form .grid2 { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(300px, 100%), 1fr)); gap: 12px 20px; }
   .yt-form .fld { display: flex; flex-direction: column; gap: 4px; }
   .yt-form .fld > span { color: var(--fg-dim); font-size: 12px; }
   .yt-form .fld input, .yt-form .fld select {
@@ -160,9 +160,9 @@
 {% endmacro %}
 
 {% macro limits_block(max_attempts_per_key, max_runs_per_day, claude_timeout_seconds, daily_budget_usd, run_budget_usd, budget_warn_fraction, max_issues_per_run) %}
-<div class="card">
-  <h3>Limits</h3>
-  <div class="grid2">
+<details class="col" data-pref="form-limits"{% if crate::web::shell::open("form-limits", false) %} open{% endif %}>
+  <summary>{{ crate::web::shell::icon("chev")|safe }}<span>Limits</span><span class="fig">Daily budget: {% if daily_budget_usd.is_empty() %}none{% else %}${{ daily_budget_usd }}{% endif %}</span></summary>
+  <div class="body grid2">
     {% call numfield("Max attempts per key", "limit_max_attempts_per_key", max_attempts_per_key, "unset = no cap", "1") %}
     {% call numfield("Max runs per day", "limit_max_runs_per_day", max_runs_per_day, "unset = no cap", "1") %}
     {% call numfield("Claude timeout (seconds)", "limit_claude_timeout_seconds", claude_timeout_seconds, "unset = no timeout", "1") %}
@@ -173,7 +173,7 @@
     {% call numfield("Budget warning fraction", "limit_budget_warn_fraction", budget_warn_fraction, "unset = 0.8", "0.05") %}
     {% call numfield("Max issues per run", "limit_max_issues_per_run", max_issues_per_run, "unset = 25; 0 = create none", "1") %}
   </div>
-</div>
+</details>
 {% endmacro %}
 
 {# `log_token_ref` in both accepted shapes: unset (derived from
