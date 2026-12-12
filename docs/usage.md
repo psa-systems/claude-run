@@ -102,8 +102,8 @@ will want to know about:
 
 - **Layout.** Every signed-in page shares one layout (`SPEC-4.3.64` through `SPEC-4.3.67`): a side navigation with an
   **Operate** group (Overview `/`, Runs `/runs`, Actions `/actions`, Logs `/logs`) and an **Insights** group (Reports
-  `/reports`), and a footer pinned at its bottom with **Admin** (`/admin`), **What is new**, **API (JSON)** and the
-  version. Each group collapses; the group an account uses least starts collapsed (never the one holding the current
+  `/reports`), and a footer pinned at its bottom with **Admin** (`/admin`), **What is new** (until the tour is dismissed), **API
+  (JSON)** and the version. Each group collapses; the group an account uses least starts collapsed (never the one holding the current
   page), and a group someone opens or closes stays that way for that account. Below 761px wide the navigation sits
   behind a **Menu** button. The top bar shows the activity status (a link to `/status`), the appearance controls and the
   account menu (Accounts, What is new, Log out), and condenses once the page scrolls. `/admin` lists Settings, Secrets
@@ -113,8 +113,10 @@ will want to know about:
   The choice lives in the `claude_run_ui` cookie, which the server reads on every request, signed in or not, so the
   first paint is already right. The colors are defined once, in `src/web/palette.rs`; a unit test checks every text,
   status, border and focus pair against the Web Content Accessibility Guidelines 2.2 AA contrast minimums in all twelve variants.
-- **What is new.** After an upgrade that declares one, the Overview opens a short tour of what changed, once per
-  account. The account menu and the navigation footer reopen it at any time.
+- **What is new** (`SPEC-4.3.73`). After an upgrade that declares one, the Overview opens a short tour of what
+  changed. Closing it with **Do not show this again** ticked (the default) dismisses it for that account and removes
+  the footer link until a later release declares a new tour; unticked, the tour opens again on the next Overview
+  visit. The account menu and **Show the What is new tour again** on `/settings` reopen it at any time.
 
 - **Landing page** (`/`, signed out). On an instance behind the web login, a signed-out browser at `/` sees a short
   page describing claude-run, with Clarence (the mascot), **Sign in** and a link to the documentation, instead of

@@ -24,6 +24,7 @@
   <h2 id="tour-t"></h2>
   <p class="body" id="tour-b"></p>
   <p class="dim" style="margin:0;font-size:14px">Highlighted on the page: <strong id="tour-where" style="color:var(--fg)"></strong></p>
+  <label style="display:flex;align-items:center;gap:8px;font-size:14px"><input type="checkbox" id="tour-dismiss" checked> Do not show this again</label>
   <div style="display:flex;align-items:center;gap:10px">
     <div class="tour-dots" id="tour-dots" aria-hidden="true"></div>
     <button type="button" class="btn" data-tour="back">Back</button>
@@ -33,9 +34,9 @@
 </div>
 <script>
 (function () {
-  // SPEC-4.3.73: the "what is new" tour, shown on the Overview until Skip or Done.
+  // SPEC-4.3.73: the "what is new" tour, shown on the Overview until closed with "Do not show this again" ticked.
   var S = [
-    { title: 'Navigation is on the side', body: 'Pages are grouped into Operate and Insights, with Admin, What is new and the version pinned at the bottom. Every old address still works.', where: 'Side menu', sel: 'nav.side', r: [4, 4, 62, 102] },
+    { title: 'Navigation is on the side', body: 'Pages are grouped into Operate and Insights, with Admin, the API link and the version pinned at the bottom. Every old address still works.', where: 'Side menu', sel: 'nav.side', r: [4, 4, 62, 102] },
     { title: 'Runs has its own page', body: 'Search, filters and the stream-log search are on Runs. Overview keeps the latest runs and a link to the rest.', where: 'Side menu, Runs', sel: 'nav.side a[href="/runs"]', r: [8, 21, 54, 10] },
     { title: 'In flight, comfortable or compact', body: 'Pick Comfortable for a step timeline per job or Compact for one line per job. Your choice is remembered.', where: 'Overview, In flight', sel: '#inflight', r: [80, 46, 300, 28] },
     { title: 'Colors and dark mode', body: 'Choose a palette and System, Light or Dark in the top bar. Clarence is the default.', where: 'Top bar', sel: 'header.hdr', r: [72, 2, 322, 15] },
@@ -88,15 +89,17 @@
       window.scrollTo({ top: Math.max(0, scrollY + want), behavior: reduce.matches ? 'auto' : 'smooth' });
     }
   };
-  var close = function (record) {
+  var close = function () {
     clear(); dlg.hidden = true; document.removeEventListener('keydown', keys, true);
-    if (record) window.crPref('whatsnew', '{{ tsh.whats_new_id() }}');
+    var gone = $('tour-dismiss').checked, link = $('whats-new-link');
+    window.crPref('whatsnew', gone ? '{{ tsh.whats_new_id() }}' : 'pending');
+    if (link) link.hidden = gone;
     if (prevFocus && prevFocus.focus) prevFocus.focus();
   };
   var keys = function (e) {
-    if (e.key === 'Escape') { e.preventDefault(); close(true); return; }
+    if (e.key === 'Escape') { e.preventDefault(); close(); return; }
     if (e.key !== 'Tab') return;
-    var f = Array.prototype.filter.call(dlg.querySelectorAll('button'), function (x) { return !x.hidden; });
+    var f = Array.prototype.filter.call(dlg.querySelectorAll('button, input'), function (x) { return !x.hidden; });
     if (!f.length) return;
     var a = document.activeElement;
     if (!dlg.contains(a)) { e.preventDefault(); f[0].focus(); return; }
@@ -108,7 +111,7 @@
     var k = t.dataset.tour;
     if (k === 'next') { i = Math.min(S.length - 1, i + 1); show(); dlg.querySelector(i === S.length - 1 ? '[data-tour=done]' : '[data-tour=next]').focus(); }
     else if (k === 'back') { i = Math.max(0, i - 1); show(); dlg.querySelector(i === 0 ? '[data-tour=next]' : '[data-tour=back]').focus(); }
-    else close(true);
+    else close();
   });
   prevFocus = document.activeElement;
   dlg.hidden = false; show();
