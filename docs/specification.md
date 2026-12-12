@@ -505,7 +505,7 @@ PR comment "/claude ..." -> webhook -> authorize -> claude session -> push withi
      commit messages, code, comments, the PR title and body, and forge comments the agent writes.
   2. Every push the run makes (the checkpoint push and the final push, SPEC-3.3.8 through SPEC-3.3.19) is preceded by a
      scan of the branch name, every commit ahead of base and, for the final push, the PR title and body, for a tracker
-     reference. A tracker reference is a whole-token match of `[A-Z][A-Z0-9]*-[0-9]+`. No other entity (hostnames,
+     reference. A tracker reference is a whole-token match of `[A-Z][A-Z0-9]*-[0-9]+`. No other entity (host names,
      paths, names, secrets) is scanned.
   3. The scan accepts what the runner itself writes under SPEC-3.3.29 and SPEC-3.3.30, and rejects any other tracker
      reference.
