@@ -1,4 +1,4 @@
--- Same end schema as migrations/sqlite/0042_notifications.sql; see there for
+-- Same end schema as migrations/sqlite/0044_notifications.sql; see there for
 -- the rationale.
 CREATE TABLE web_account_notification_prefs (
     account_id      BIGINT PRIMARY KEY REFERENCES web_accounts(id),

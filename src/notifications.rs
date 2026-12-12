@@ -327,16 +327,16 @@ mod tests {
         }
     }
 
-    /// The 0042 migration's backfill covers a `web_accounts` row that already
+    /// The 0044 migration's backfill covers a `web_accounts` row that already
     /// existed before it ran, not just a row inserted afterward. Applies every
-    /// migration up to (not including) 0042 by hand, inserts a `web_accounts`
-    /// row, then applies 0042 and asserts the backfilled preferences row.
+    /// migration before 0044 by hand, inserts a `web_accounts`
+    /// row, then applies 0044 and asserts the backfilled preferences row.
     /// SQLite only, same convention as
     /// `peer::tests::the_backfill_covers_every_existing_outcome_in_time_order`:
     /// the Postgres migration set is a squashed baseline with no equivalent
-    /// pre-0023 state to replay from.
+    /// pre-0025 state to replay from.
     #[tokio::test]
-    async fn the_0042_migration_backfills_a_preexisting_web_account() {
+    async fn the_0044_migration_backfills_a_preexisting_web_account() {
         if std::env::var("CLAUDE_RUN_TEST_DATABASE_URL").is_ok() {
             eprintln!("SKIP: the backfill is replayed on the SQLite chain only");
             return;
@@ -354,13 +354,9 @@ mod tests {
             .filter(|p| p.extension().is_some_and(|x| x == "sql"))
             .collect();
         files.sort();
-        let (before, after): (Vec<_>, Vec<_>) = files.into_iter().partition(|p| {
-            !p.file_name()
-                .unwrap()
-                .to_str()
-                .unwrap()
-                .starts_with("0042_")
-        });
+        let (before, after): (Vec<_>, Vec<_>) = files
+            .into_iter()
+            .partition(|p| p.file_name().unwrap().to_str().unwrap() < "0044_notifications.sql");
         for f in &before {
             sqlx::query(sqlx::AssertSqlSafe(std::fs::read_to_string(f).unwrap()))
                 .execute(&pool)
@@ -377,7 +373,12 @@ mod tests {
         .await
         .unwrap();
 
-        assert_eq!(after.len(), 1, "exactly one 0042 migration");
+        let name = |p: &std::path::PathBuf| p.file_name().unwrap().to_str().unwrap().to_string();
+        let names: Vec<String> = after.iter().map(name).collect();
+        assert!(
+            names.first().is_some_and(|n| n == "0044_notifications.sql"),
+            "the notifications migration must be the first file at or after 0044: {names:?}"
+        );
         sqlx::query(sqlx::AssertSqlSafe(
             std::fs::read_to_string(&after[0]).unwrap(),
         ))
