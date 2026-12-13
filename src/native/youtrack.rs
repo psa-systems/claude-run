@@ -11023,9 +11023,9 @@ mod tests {
     }
 
     fn ac_source(include_ac: bool) -> YoutrackSource {
-        // Unknown visibility selects the `public` block, so only `include_ac` varies.
+        // The default visibility is private, so set the `private` block.
         let mut src = YoutrackSource::default();
-        src.privacy.forge.repo.public.include_ac = Some(include_ac);
+        src.privacy.forge.repo.private.include_ac = Some(include_ac);
         src
     }
 
@@ -12405,19 +12405,15 @@ mod tests {
     }
 
     #[test]
-    fn default_prompt_puts_the_attribution_trailer_below_the_issue_reference() {
-        // A trailer on the line above the reference merges into
-        // the reference block, which `validate_pr_body` refuses.
+    fn default_prompt_puts_the_attribution_trailer_after_the_last_section() {
+        // The runner appends the issue reference, so the trailer must be its own
+        // block after the last section and never merge into a section.
         let p = default_youtrack_prompt();
         assert!(
-            !p.contains("trailer goes above it"),
-            "the prompt must not put the trailer above the reference:\n{p}"
-        );
-        assert!(
             p.contains(
-                "goes BELOW it as its own block, separated from the reference by one blank line"
+                "is the only thing allowed after the last section, as its own block separated by one blank line"
             ),
-            "the prompt must put the trailer below the reference after a blank line:\n{p}"
+            "the prompt must put the trailer in its own block after the last section:\n{p}"
         );
     }
 
@@ -12439,7 +12435,10 @@ mod tests {
             !p.contains("Closes"),
             "preset prompt must not instruct writing a Closes line:\n{p}"
         );
-        assert!(p.contains("#MX-16"));
+        assert!(
+            !p.contains("#MX-16"),
+            "the runner owns the issue reference block, the prompt must not ask for it:\n{p}"
+        );
         assert!(p.contains("/tmp/wd/.claude-run-needs-review"));
         assert!(p.contains("/tmp/wd/.claude-run-skip-attempt"));
         assert!(!p.contains("{{"), "unresolved placeholder:\n{p}");
@@ -12592,7 +12591,7 @@ mod tests {
     fn build_prompt_uses_override_when_set() {
         // A set prompt fully replaces the default and still gets its
         // placeholders substituted.
-        let mut s = src();
+        let mut s = ac_source(false);
         s.prompt = Some("Do {{key}}: {{summary}} in {{workdir}}".to_string());
         let p = build_prompt(
             &s,
@@ -12610,7 +12609,7 @@ mod tests {
     /// preset's built-in text is the template.
     #[test]
     fn build_prompt_override_beats_preset() {
-        let mut s = src();
+        let mut s = ac_source(false);
         assert_eq!(prompt_template(&s), default_youtrack_prompt());
 
         s.prompt_preset = PromptPreset::Audit;
@@ -12859,7 +12858,7 @@ mod tests {
     /// `{{deadline_utc}}`.
     #[test]
     fn deadline_utc_is_available_to_an_operator_supplied_prompt() {
-        let mut s = src();
+        let mut s = ac_source(false);
         s.prompt = Some("Deadline: {{deadline_utc}}".to_string());
         let now = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
         let p = build_prompt(
