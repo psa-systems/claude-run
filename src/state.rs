@@ -2262,6 +2262,27 @@ pub async fn action_inflight_keys(pool: &DbPool, action: &str) -> Result<Vec<Str
     Ok(rows.into_iter().map(|(k,)| k).collect())
 }
 
+/// SPEC-3.12.3 and SPEC-3.17.7: the job keys with an in-flight row under ANY action's open run.
+/// The stuck-`Working` sweep lists issues across every action, so it must ask this, not
+/// [`action_inflight_keys`], before it decides an issue is stranded.
+pub async fn open_inflight_keys(pool: &DbPool) -> Result<Vec<String>> {
+    let rows: Vec<(String,)> = sqlx::query_as(sqlx::AssertSqlSafe(
+        crate::db::q(
+            pool,
+            r#"
+        SELECT rij.job_key
+        FROM run_inflight_jobs rij
+        JOIN runs r ON r.id = rij.run_id
+        WHERE r.ended_at IS NULL
+        "#,
+        )
+        .into_owned(),
+    ))
+    .fetch_all(pool)
+    .await?;
+    Ok(rows.into_iter().map(|(k,)| k).collect())
+}
+
 /// The set of CONCURRENCY keys currently in flight across every
 /// still-open run of `action`. A re-gather dedups its gathered jobs against this
 /// set (by each job's concurrency key), so an overlapping pickup run never

@@ -1,53 +1,26 @@
-<!doctype html>
-<html lang="en">
+{% let sh = crate::web::shell::ctx() %}<!doctype html>
+<html lang="en" data-palette="{{ sh.appearance.palette }}" data-mode="{{ sh.appearance.mode }}" data-inflight="{% if sh.appearance.compact %}compact{% else %}comfortable{% endif %}" style="color-scheme: {{ sh.appearance.scheme() }}">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <link rel="icon" href="/static/favicon.ico" sizes="any">
   <link rel="apple-touch-icon" href="/static/apple-touch-icon.png">
-  <meta name="color-scheme" content="dark light">
   <title>claude-run</title>
-  {# SPEC-7.16.1 through SPEC-7.16.3: the signed-out landing page. Static text only: nothing here
-     reads instance data (no action names, runs, status or version), and the
-     page needs no JavaScript.
-     This page supports both a light and a dark scheme (prefers-color-scheme),
-     which the rest of the app does not, so its tokens stay defined here
-     rather than pulled from the shared `color_tokens.html` partial; its dark
-     values are kept in step with that palette by hand. #}
+  {# SPEC-7.16.1 through SPEC-7.16.3: static, no instance data and no script; the appearance comes from the cookie. #}
   <style>
-    :root {
-      --bg: #1d2021;
-      --bg-2: #242625;
-      --panel: #282828;
-      --border: #504945;
-      --fg: #ebdbb2;
-      --fg-dim: #c4b6a3;
-      --accent: #a8c4ba;
-      --accent-ink: #0a0c10;
-      --accent-soft: rgba(168, 196, 186, 0.14);
-      --shadow: rgba(0, 0, 0, 0.45);
-    }
-    @media (prefers-color-scheme: light) {
-      :root {
-        --bg: #f7f9fc;
-        --bg-2: #eef3fa;
-        --panel: #ffffff;
-        --border: #dde3ec;
-        --fg: #141a24;
-        --fg-dim: #5a6475;
-        --accent: #2f6fc4;
-        --accent-ink: #ffffff;
-        --accent-soft: rgba(47, 111, 196, 0.12);
-        --shadow: rgba(20, 26, 36, 0.12);
-      }
-    }
+    {% include "color_tokens.html" %}
+    html { scrollbar-color: var(--ctrl) var(--bg); }
+    .skip { position: absolute; left: 8px; top: -60px; background: var(--accent); color: var(--ink); padding: 8px 14px; border-radius: 7px; font-weight: 600; }
+    .skip:focus { top: 8px; }
+    :focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; }
+    :root { --bg-2: var(--panel); --accent-soft: color-mix(in srgb, var(--accent) 14%, var(--panel)); --shadow: var(--scrim); }
     * { box-sizing: border-box; }
     html, body { margin: 0; padding: 0; background: var(--bg); color: var(--fg); font-family: system-ui, sans-serif; font-size: 15px; line-height: 1.5; }
     a { color: var(--accent); text-decoration: none; }
     a:hover { text-decoration: underline; }
     .wrap { max-width: 1120px; margin: 0 auto; padding: 0 16px; }
     header.top { border-bottom: 1px solid var(--border); }
-    header.top .wrap { display: flex; align-items: center; justify-content: space-between; height: 60px; }
+    header.top .wrap { display: flex; align-items: center; justify-content: space-between; min-height: 60px; flex-wrap: wrap; gap: 10px; padding-top: 8px; padding-bottom: 8px; }
     .brand { color: var(--fg); font-weight: 700; font-size: 18px; letter-spacing: -0.01em; display: inline-flex; align-items: center; gap: 8px; }
     .brand span { color: var(--accent); }
     .brand:hover { text-decoration: none; }
@@ -87,6 +60,7 @@
   </style>
 </head>
 <body>
+  <a class="skip" href="#main">Skip to content</a>
   <header class="top">
     <div class="wrap">
       <a class="brand" href="/"><img src="/static/brand-mark.png" alt="" width="24" height="24">claude-<span>run</span></a>
@@ -94,7 +68,7 @@
     </div>
   </header>
 
-  <main>
+  <main id="main" tabindex="-1">
     <section class="wrap hero">
       <div>
         <span class="pill">Self-hosted runner</span>

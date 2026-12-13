@@ -109,6 +109,9 @@ pub struct PushCommentContext<'a> {
     /// comment's own line marked, appended before the run footer. `None` when
     /// the caller has no stored step rows to render from.
     pub progress: Option<&'a str>,
+    /// SPEC-3.3.29 and SPEC-8.8.1: when `false` the comment names no issue key
+    /// and carries no run footer.
+    pub system_references: bool,
 }
 
 /// One-line outcome a reviewer can read at a glance: how many commits
@@ -152,10 +155,14 @@ pub fn build_body(ctx: &PushCommentContext<'_>) -> String {
         Some(old) => format!("{}..{new}", short(old)),
         None => format!("(new branch) {new}"),
     };
+    let issue_line = if ctx.system_references {
+        format!("Issue: {}\n", ctx.issue_key)
+    } else {
+        String::new()
+    };
     let mut body = format!(
-        "{}\n\nIssue: {}\nPR state: {state}\nRange: {range}\n\n{}",
+        "{}\n\n{issue_line}PR state: {state}\nRange: {range}\n\n{}",
         outcome_headline(ctx),
-        ctx.issue_key,
         format_subjects(&ctx.subjects),
     );
     // SPEC-3.15.1 through SPEC-3.15.8 / SPEC-8.8.1 through SPEC-8.8.2: the step list sits between the commit subjects
@@ -163,6 +170,9 @@ pub fn build_body(ctx: &PushCommentContext<'_>) -> String {
     if let Some(progress) = ctx.progress {
         body.push_str("\n\n");
         body.push_str(progress);
+    }
+    if !ctx.system_references {
+        return body;
     }
     crate::run_footer::append_run(
         &body,
@@ -254,6 +264,7 @@ mod tests {
                     .with_timezone(&chrono::Utc),
             ),
             progress: None,
+            system_references: true,
         }
     }
 
@@ -350,6 +361,24 @@ mod tests {
                 "body for {event:?} did not open with its label: {body}"
             );
         }
+    }
+
+    /// SPEC-8.8.1: with system references off, no issue key and no run footer.
+    #[test]
+    fn body_omits_issue_key_and_footer_without_system_references() {
+        let mut c = ctx(
+            PushEvent::InitialPush,
+            CommitSubjects::Listed(vec!["Add thing".into()]),
+        );
+        c.system_references = false;
+        let body = build_body(&c);
+        assert!(!body.contains("Issue:"), "{body}");
+        assert!(!body.contains("PROJ-447"), "{body}");
+        assert!(!body.contains("Run: "), "{body}");
+        assert!(
+            body.contains("PR state: ready") && body.contains("- Add thing"),
+            "{body}"
+        );
     }
 
     #[test]

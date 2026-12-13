@@ -5,12 +5,12 @@
   {% if rep.rows.is_empty() %}
   <p class="dim">Nothing to check.</p>
   {% else %}
-  <div class="card" style="margin-bottom: 12px; border-color: {% if rep.ok() %}var(--ok){% else %}var(--bad){% endif %};">
+  <div class="card" style="margin-bottom: 12px; border-color: {% if rep.ok() %}var(--ok){% else %}var(--bad){% endif %};">{{ crate::web::shell::icon("failure")|safe }} 
     <strong style="color: {% if rep.ok() %}var(--ok){% else %}var(--bad){% endif %};">
       {% if rep.ok() %}All {{ rep.rows.len() }} probes passed{% else %}{{ rep.failures() }} of {{ rep.rows.len() }} probes failed{% endif %}
     </strong>
     <div class="dim" style="margin-top: 6px;">Read-only probes: a row marked
-    <span class="badge warn">unverifiable</span> names a capability only a write could prove,
+    <span class="badge warn">{{ crate::web::shell::badge_icon("warn")|safe }}unverifiable</span> names a capability only a write could prove,
     and is deliberately not reported as a pass.</div>
   </div>
   <table>
@@ -24,7 +24,7 @@
         <td class="dim">{{ row.kind.as_str() }}</td>
         <td class="mono">{{ row.credential }}</td>
         <td class="mono dim">{{ row.probe }}</td>
-        <td><span class="badge {{ row.outcome.badge() }}">{{ row.outcome.as_str() }}</span></td>
+        <td><span class="badge {{ row.outcome.badge() }}">{{ crate::web::shell::badge_icon(row.outcome.badge())|safe }}{{ row.outcome.as_str() }}</span></td>
         <td>
           {{ row.detail }}
           {% if let Some(rem) = row.remediation %}

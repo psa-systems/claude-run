@@ -1,0 +1,12 @@
+{% extends "base.html" %}
+{% block title %}{{ reason }} - claude-run{% endblock %}
+{% block bar_title %}{{ reason }}{% endblock %}
+{% block heading %}{% if status == 404 %}Page not found{% else %}{{ reason }}{% endif %}{% endblock %}
+{% block desc %}{{ message }}{% endblock %}
+{% block main %}
+<div class="banner bad" role="alert">{{ crate::web::shell::icon("failure")|safe }}<div>Error {{ status }}: {{ message }}</div></div>
+<div class="row-actions">
+  <a class="btn primary" href="{{ up }}">Go up one level</a>
+  <a class="btn" href="{{ home }}">Go to the Overview</a>
+</div>
+{% endblock %}

@@ -847,6 +847,46 @@ pub struct StepTimingReport {
     pub attempts_with_no_step_data: i64,
 }
 
+/// SPEC-4.3.72: one recorded step of a run, for the run detail's step timing.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RunStep {
+    pub job_key: String,
+    pub attempt: i64,
+    pub kind: String,
+    pub label: String,
+    pub secs: u64,
+    pub ok: bool,
+}
+
+/// Every recorded step of one run, in job and step order.
+pub async fn run_steps(pool: &DbPool, run_id: i64) -> Result<Vec<RunStep>> {
+    let sql = crate::db::q(
+        pool,
+        "SELECT job_key, attempt, kind, label, started_at, ended_at, ok FROM attempt_steps \
+         WHERE run_id = ? ORDER BY job_key, attempt, seq",
+    )
+    .into_owned();
+    let rows = sqlx::query_as::<_, (String, i64, String, String, String, String, i64)>(
+        sqlx::AssertSqlSafe(sql.as_str()),
+    )
+    .bind(run_id)
+    .fetch_all(pool)
+    .await?;
+    Ok(rows
+        .into_iter()
+        .map(
+            |(job_key, attempt, kind, label, started, ended, ok)| RunStep {
+                job_key,
+                attempt,
+                kind,
+                label,
+                secs: span_minutes(&started, &ended).map_or(0, |m| (m * 60.0).round() as u64),
+                ok: ok != 0,
+            },
+        )
+        .collect())
+}
+
 /// `(kind, label, started_at, ended_at)` rows from `attempt_steps` over the
 /// window, optionally filtered to one action.
 async fn attempt_step_rows(
@@ -1558,10 +1598,14 @@ pub struct InflightJob {
     pub run_id: i64,
     pub action: String,
     pub job_key: String,
+    /// SPEC-4.3.79: the attempt in progress, for the job-stream link.
+    pub attempt: u32,
     pub stage: String,
     /// The latest recorded step (`kind` / `label`), `None` while no step of
     /// the attempt has been written yet.
     pub current_step: Option<String>,
+    /// SPEC-4.3.79: every recorded step of the attempt, oldest first.
+    pub steps: Vec<InflightStep>,
     pub elapsed_secs: i64,
     /// The median of the last 20 completed attempts of the same action and
     /// stage; `None` reads "no history" (fewer than 3).
@@ -1569,6 +1613,15 @@ pub struct InflightJob {
     pub timeout_secs: Option<u64>,
     pub over_median: bool,
     pub at_risk: bool,
+}
+
+/// SPEC-4.3.79: one recorded step of an in-flight attempt.
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+pub struct InflightStep {
+    pub kind: String,
+    pub label: String,
+    pub secs: i64,
+    pub ok: bool,
 }
 
 /// SPEC-4.3.57 through SPEC-4.3.61: highlight flags for one job. Pure, so the rule is tested alone.
@@ -1642,12 +1695,45 @@ pub async fn inflight_jobs(
         };
         let timeout_secs = timeout_for(&action);
         let (over_median, at_risk) = highlight(elapsed_secs, median_secs, timeout_secs);
+        let steps_sql = crate::db::q(
+            pool,
+            "SELECT kind, label, started_at, ended_at, ok FROM attempt_steps \
+             WHERE action_name = ? AND job_key = ? AND attempt = ? ORDER BY seq",
+        )
+        .into_owned();
+        let rows: Vec<(String, String, String, String, i64)> =
+            sqlx::query_as(sqlx::AssertSqlSafe(steps_sql.as_str()))
+                .bind(&action)
+                .bind(&job_key)
+                .bind(i64::from(attempts) + 1)
+                .fetch_all(pool)
+                .await?;
+        let steps = rows
+            .into_iter()
+            .map(|(kind, label, a, b, ok)| {
+                let secs = match (
+                    DateTime::parse_from_rfc3339(&a),
+                    DateTime::parse_from_rfc3339(&b),
+                ) {
+                    (Ok(a), Ok(b)) => (b - a).num_seconds().max(0),
+                    _ => 0,
+                };
+                InflightStep {
+                    kind,
+                    label,
+                    secs,
+                    ok: ok != 0,
+                }
+            })
+            .collect();
         out.push(InflightJob {
             run_id,
             action,
             job_key,
+            attempt: attempts + 1,
             stage,
             current_step,
+            steps,
             elapsed_secs,
             median_secs,
             timeout_secs,

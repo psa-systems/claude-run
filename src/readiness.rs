@@ -45,6 +45,7 @@ use std::sync::{Arc, Mutex};
 
 use chrono::{DateTime, Utc};
 
+use crate::db::DbPool;
 use crate::service_auth::ApiKeyHandle;
 
 /// Why the daemon is not ready, phrased for a log line and a page banner.
@@ -179,6 +180,14 @@ pub struct ReadinessGate {
     /// `ApiKey`). Not persisted: a restart re-derives it from the
     /// startup probe, and a re-trip after a restart costs nothing.
     login_required: Arc<Mutex<Option<LoginRequiredState>>>,
+    /// SPEC-3.18.5: the store `trip_login_required` / `clear_login_required_for`
+    /// raise and clear a durable `notification_events` row in, set by
+    /// [`Self::with_pool`]. `None` on every gate built with no DB behind it
+    /// (the `always()` gate, and every test gate here and elsewhere that
+    /// constructs a `ReadinessGate` with `new()` alone), which is exactly the
+    /// callers that have no pool to give it: the notification write is
+    /// skipped rather than attempted against nothing.
+    pool: Option<DbPool>,
 }
 
 impl ReadinessGate {
@@ -189,7 +198,17 @@ impl ReadinessGate {
             // Start at "was ready" so the first unready check logs.
             last_ready: Arc::new(AtomicBool::new(true)),
             login_required: Arc::new(Mutex::new(None)),
+            pool: None,
         }
+    }
+
+    /// SPEC-3.18.5: attach the DB pool a trip/clear raises or clears the
+    /// durable `notification_events` row in. Only the daemon's own long-lived
+    /// gate calls this; every other construction (tests, the daemonless CLI
+    /// path) leaves the gate with no pool and no notification write.
+    pub fn with_pool(mut self, pool: DbPool) -> Self {
+        self.pool = Some(pool);
+        self
     }
 
     /// A gate that is always ready. For tests and the daemonless `run` path,
@@ -201,6 +220,7 @@ impl ReadinessGate {
             api_key: None,
             last_ready: Arc::new(AtomicBool::new(true)),
             login_required: Arc::new(Mutex::new(None)),
+            pool: None,
         }
     }
 
@@ -379,6 +399,22 @@ impl ReadinessGate {
         if !self.agent_config_dir.as_os_str().is_empty() {
             crate::service_auth::inspect_credentials(&self.agent_config_dir).log("login required");
         }
+        // SPEC-3.18.5: raise the durable event for this source. Fired on every
+        // trip, not only the first, because `raise_login_required` itself is
+        // the idempotent dedup boundary; spawned rather than awaited because
+        // this method stays sync (most of its many call sites, including
+        // plain `#[test]` functions with no pool and no runtime, are
+        // unaffected either way since `pool` is `None` there).
+        if let Some(pool) = self.pool.clone() {
+            let message = message.clone();
+            tokio::spawn(async move {
+                if let Err(e) =
+                    crate::notifications::raise_login_required(&pool, credential, &message).await
+                {
+                    tracing::error!(error = %e, "failed to raise the login_required notification event");
+                }
+            });
+        }
     }
 
     /// SPEC-3.7.5: clear the login-required state only when its recorded credential is
@@ -399,6 +435,18 @@ impl ReadinessGate {
                 credential = credential.as_str(),
                 "Claude credential restored; scheduling enabled"
             );
+            // SPEC-3.18.5: clear the durable event for this source so its next
+            // trip raises again. See `trip_login_required` for why this is
+            // spawned rather than awaited.
+            if let Some(pool) = self.pool.clone() {
+                tokio::spawn(async move {
+                    if let Err(e) =
+                        crate::notifications::clear_login_required(&pool, credential).await
+                    {
+                        tracing::error!(error = %e, "failed to clear the login_required notification event");
+                    }
+                });
+            }
         }
     }
 }
@@ -640,5 +688,62 @@ mod tests {
         if std::env::var_os("ANTHROPIC_API_KEY").is_none_or(|v| v.is_empty()) {
             assert_eq!(CredentialSource::in_use(false), CredentialSource::Login);
         }
+    }
+
+    /// SPEC-3.18.5: a gate built with `with_pool` raises a durable event on
+    /// trip and clears it on a matching clear, through the real
+    /// `trip_login_required` / `clear_login_required_for` entry points rather
+    /// than calling `crate::notifications` directly. Reconstructing a second
+    /// gate against the same pool and tripping again (modeling a daemon
+    /// restart while the first trip is still open) raises no second row,
+    /// since the dedup lives in the DB, not in either gate's in-memory state.
+    #[tokio::test]
+    async fn a_pool_backed_gate_raises_and_clears_through_the_real_entry_points() {
+        let pool = crate::db::test_pool().await;
+
+        async fn open_rows(pool: &DbPool) -> Vec<String> {
+            sqlx::query_as::<_, (String,)>(sqlx::AssertSqlSafe(
+                crate::db::q(
+                    pool,
+                    "SELECT dedup_key FROM notification_events \
+                     WHERE kind = 'login_required' AND cleared_at IS NULL",
+                )
+                .into_owned(),
+            ))
+            .fetch_all(pool)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|(k,)| k)
+            .collect()
+        }
+
+        async fn wait_for<F>(pool: &DbPool, mut pred: F)
+        where
+            F: FnMut(&[String]) -> bool,
+        {
+            for _ in 0..200 {
+                let rows = open_rows(pool).await;
+                if pred(&rows) {
+                    return;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+            panic!("condition never became true");
+        }
+
+        let gate = ReadinessGate::always().with_pool(pool.clone());
+        gate.trip_login_required("needs login", "invocation", CredentialSource::Login);
+        wait_for(&pool, |rows| rows == ["login"]).await;
+
+        // A restart: a brand-new gate against the same pool, tripping the same
+        // source again, must not raise a second row.
+        let restarted = ReadinessGate::always().with_pool(pool.clone());
+        restarted.trip_login_required("needs login", "invocation", CredentialSource::Login);
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        assert_eq!(open_rows(&pool).await, vec!["login".to_string()]);
+
+        restarted.clear_login_required_for(CredentialSource::Login);
+        wait_for(&pool, |rows| rows.is_empty()).await;
     }
 }
