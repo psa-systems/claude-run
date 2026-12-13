@@ -16,6 +16,7 @@
 # Each line is a `cargo test` name filter: a substring of a test's full module
 # path, so a trailing `::` pins it to that module and its children.
 api::
+attempt_failures::
 attempt_steps::
 auth::
 ci_failure::store::
@@ -26,9 +27,11 @@ import::
 mcp::
 mcp_http::
 native::youtrack::
+notifications::
 pause::
 peer::
 progress_list::
+readiness::
 report::
 retention::
 secrets::

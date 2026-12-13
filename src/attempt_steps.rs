@@ -58,6 +58,34 @@ impl StepKind {
     }
 }
 
+/// SPEC-3.14.10: the verdict a `review` step stores in `detail`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReviewVerdict {
+    Pass,
+    Fail,
+    NoVerdict,
+}
+
+impl ReviewVerdict {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ReviewVerdict::Pass => "pass",
+            ReviewVerdict::Fail => "fail",
+            ReviewVerdict::NoVerdict => "no_verdict",
+        }
+    }
+
+    /// The verdict a stored `detail` value names, or `None` for any other text.
+    pub fn parse(detail: &str) -> Option<Self> {
+        match detail {
+            "pass" => Some(ReviewVerdict::Pass),
+            "fail" => Some(ReviewVerdict::Fail),
+            "no_verdict" => Some(ReviewVerdict::NoVerdict),
+            _ => None,
+        }
+    }
+}
+
 /// SPEC-3.14.2: the stage an attempt belongs to, from its 1-based attempt
 /// number. `ci-remediation`, `conflict-resolution`, `review` and `final` are
 /// set by their own paths, never derived from a count.

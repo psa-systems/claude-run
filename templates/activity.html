@@ -9,10 +9,10 @@
      hx-select="#activity-indicator"
      hx-swap="morph:outerHTML">
   {% if activity.state() == "idle" %}
-    <span class="badge ok">idle</span>
+    <span class="badge ok">{{ crate::web::shell::badge_icon("ok")|safe }}idle</span>
     <span class="dim">No run is active. Safe to restart or reboot the service.</span>
   {% else if activity.state() == "busy" %}
-    <span class="badge warn">busy</span>
+    <span class="badge warn">{{ crate::web::shell::badge_icon("warn")|safe }}busy</span>
     <span class="dim">{{ activity.runs().len() }} run(s) still active. Wait for this to read
     <strong>idle</strong> before restarting or rebooting.</span>
     <ul style="margin: 8px 0 0;">
@@ -26,7 +26,7 @@
       {% endfor %}
     </ul>
   {% else %}
-    <span class="badge bad">unknown</span>
+    <span class="badge bad">{{ crate::web::shell::badge_icon("bad")|safe }}unknown</span>
     <span class="dim">The activity check failed, so whether work is in flight is
     <strong>unknown</strong>. Do not treat this as idle.</span>
     <pre class="stream" style="max-height: 120px; margin: 8px 0 0;">{{ activity.error() }}</pre>

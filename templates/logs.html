@@ -1,9 +1,12 @@
 {% extends "base.html" %}
 {% block title %}Logs - claude-run{% endblock %}
-{% block breadcrumb %}<a href="/">Dashboard</a><span class="sep">/</span><span class="current">Logs</span>{% endblock %}
+{% block breadcrumb %}{% endblock %}
+{% block bar_title %}Logs{% endblock %}
+{% block heading %}Logs{% endblock %}
+{% block desc %}Errors and warnings from every action, newest first.{% endblock %}
 {% block main %}
 
-<h2>Logs</h2>
+
 
 {# The way in to a filter, not a second log. Both cards count the
    last 24h at warn/error regardless of the table's current filter, so the
@@ -67,7 +70,7 @@
 <div class="card" style="display: flex; gap: 12px; align-items: center; flex-wrap: wrap;">
   <label style="font-size: 11px; text-transform: uppercase; letter-spacing: 0.05em; color: var(--fg-dim);">
     Level
-    <select name="level" hx-trigger="change"
+    <select name="level" aria-label="Level" hx-trigger="change"
             hx-get="/logs?{{ view.query_without("level") }}" hx-include="#event-filters"
             hx-target="#events-region" hx-select="#events-region" hx-swap="morph:outerHTML"
             style="margin-left: 6px; background: var(--panel-2); color: var(--fg); border: 1px solid var(--border); border-radius: 4px; font-size: 12px; padding: 3px 5px;">
@@ -79,7 +82,7 @@
   </label>
   <label style="font-size: 11px; text-transform: uppercase; letter-spacing: 0.05em; color: var(--fg-dim);">
     Action
-    <select name="action" hx-trigger="change"
+    <select name="action" aria-label="Filter by action" hx-trigger="change"
             hx-get="/logs?{{ view.query_without("action") }}" hx-include="#event-filters"
             hx-target="#events-region" hx-select="#events-region" hx-swap="morph:outerHTML"
             style="margin-left: 6px; background: var(--panel-2); color: var(--fg); border: 1px solid var(--border); border-radius: 4px; font-size: 12px; padding: 3px 5px;">
@@ -91,7 +94,7 @@
   </label>
   <label style="font-size: 11px; text-transform: uppercase; letter-spacing: 0.05em; color: var(--fg-dim);">
     Context
-    <select name="context" hx-trigger="change"
+    <select name="context" aria-label="Context" hx-trigger="change"
             hx-get="/logs?{{ view.query_without("context") }}" hx-include="#event-filters"
             hx-target="#events-region" hx-select="#events-region" hx-swap="morph:outerHTML"
             style="margin-left: 6px; background: var(--panel-2); color: var(--fg); border: 1px solid var(--border); border-radius: 4px; font-size: 12px; padding: 3px 5px;">
@@ -103,7 +106,7 @@
   </label>
   <label style="font-size: 11px; text-transform: uppercase; letter-spacing: 0.05em; color: var(--fg-dim);">
     Since
-    <select name="since" hx-trigger="change"
+    <select name="since" aria-label="Since" hx-trigger="change"
             hx-get="/logs?{{ view.query_without("since") }}" hx-include="#event-filters"
             hx-target="#events-region" hx-select="#events-region" hx-swap="morph:outerHTML"
             style="margin-left: 6px; background: var(--panel-2); color: var(--fg); border: 1px solid var(--border); border-radius: 4px; font-size: 12px; padding: 3px 5px;">
@@ -117,7 +120,7 @@
         hx-target="#events-region" hx-select="#events-region" hx-swap="morph:outerHTML"
         hx-trigger="submit"
         style="display: flex; gap: 8px; align-items: center; flex: 1 1 240px;">
-    <input type="search" name="q" value="{{ view.q }}"
+    <input type="search" name="q" aria-label="Search messages" value="{{ view.q }}"
            placeholder="Search messages..." autocomplete="off"
            style="flex: 1 1 180px; min-width: 140px;">
     <button class="btn" type="submit">Search</button>
@@ -148,7 +151,7 @@
       <th><a href="#" class="sort-link"
              hx-get="/logs?{{ view.sort_query() }}" hx-include="#event-filters"
              hx-target="#events-region" hx-select="#events-region" hx-swap="morph:outerHTML"
-             >When{{ view.arrow_when() }}</a></th>
+             >When{{ view.arrow_when()|safe }}</a></th>
       <th>Level</th>
       <th>Action</th>
       <th>Context</th>
@@ -161,9 +164,9 @@
           <td class="mono dim">{{ e.ts|datetime }}</td>
           <td>
             {% if e.level == "error" || e.level == "warn" %}
-              <span class="badge bad">{{ e.level }}</span>
+              <span class="badge bad">{{ crate::web::shell::badge_icon("bad")|safe }}{{ e.level }}</span>
             {% else %}
-              <span class="badge neutral">{{ e.level }}</span>
+              <span class="badge neutral">{{ crate::web::shell::badge_icon("neutral")|safe }}{{ e.level }}</span>
             {% endif %}
           </td>
           <td><a href="/actions/{{ e.action_name }}">{{ e.action_name }}</a></td>

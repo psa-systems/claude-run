@@ -18,10 +18,12 @@
 //! See `actions/SCHEMA.md` for the user-facing schema, `docs/` for the
 //! runtime contract.
 
+pub mod ac_checklist;
 pub mod access;
 pub mod action;
 pub mod agent_home;
 pub mod api;
+pub mod attempt_failures;
 pub mod attempt_steps;
 pub mod auth;
 pub mod autofix;
@@ -50,6 +52,7 @@ pub mod mcp_http;
 pub mod migrate;
 pub mod mint;
 pub mod native;
+pub mod notifications;
 pub mod paint;
 pub mod pause;
 pub mod peer;

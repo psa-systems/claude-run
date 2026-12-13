@@ -1,0 +1,64 @@
+{% extends "base.html" %}
+{% block title %}Actions - claude-run{% endblock %}
+{% block bar_title %}Actions{% endblock %}
+{% block heading %}Actions{% endblock %}
+{% block desc %}What claude-run polls, and how often.{% endblock %}
+{% block page_actions %}<a class="btn primary" href="/actions/new">New action</a>{% endblock %}
+{% block main %}
+{% if rows.is_empty() %}
+<div class="card"><span class="dim">No actions indexed yet. Drop YAML files into <code>$CLAUDE_RUN_CONFIG_DIR/actions/</code>, or create one with New action.</span></div>
+{% else %}
+<div class="tbl">
+<table>
+  <caption class="sr">Configured actions</caption>
+  <thead><tr><th scope="col">Action</th><th scope="col">Kind</th><th scope="col">Schedule</th><th scope="col">State</th><th scope="col">Readiness</th><th scope="col">Dependency gates</th><th scope="col">Last run</th><th scope="col">Next run</th><th scope="col"><span class="sr">Controls</span></th></tr></thead>
+  <tbody>
+  {% for r in rows %}
+    <tr>
+      <td class="mono"><a href="/actions/{{ r.view.name }}">{{ r.view.name }}</a></td>
+      <td>{{ r.kind }}</td>
+      <td class="mono">{% if let Some(k) = r.view.schedule_kind %}{{ k }}{% if let Some(sp) = r.view.schedule_spec %} {{ sp }}{% endif %}{% else %}{% if r.view.synthetic %}webhook{% else %}none{% endif %}{% endif %}</td>
+      <td>
+        {% if r.view.parse_error.is_some() %}<span class="badge bad">{{ crate::web::shell::badge_icon("bad")|safe }}parse error</span>
+        {% else if !r.view.enabled %}<span class="badge">{{ crate::web::shell::badge_icon("neutral")|safe }}disabled</span>
+        {% else if r.view.paused.is_some() %}<span class="badge pause">{{ crate::web::shell::badge_icon("pause")|safe }}paused</span>
+        {% else %}<span class="badge ok">{{ crate::web::shell::badge_icon("ok")|safe }}enabled</span>{% endif %}
+      </td>
+      <td>{% if ready %}<span class="badge ok">{{ crate::web::shell::badge_icon("ok")|safe }}ready</span>{% else %}<span class="badge warn">{{ crate::web::shell::badge_icon("warn")|safe }}<span title="{{ not_ready_reason }}">not ready</span></span>{% endif %}</td>
+      <td>{% if r.gated > 0 %}<span class="badge warn">{{ crate::web::shell::badge_icon("warn")|safe }}{{ r.gated }} blocked</span>{% else %}<span class="dim">none</span>{% endif %}</td>
+      <td>
+        {% match r.last_exit %}
+          {% when None %}<span class="dim">never</span>
+          {% when Some(None) %}<span class="badge run">{{ crate::web::shell::badge_icon("run")|safe }}running</span>
+          {% when Some(Some(0)) %}<span class="badge ok">{{ crate::web::shell::badge_icon("ok")|safe }}success</span>
+          {% when Some(Some(1)) %}<span class="badge pause">{{ crate::web::shell::badge_icon("pause")|safe }}paused</span>
+          {% when Some(Some(130)) %}<span class="badge cancel">{{ crate::web::shell::badge_icon("cancel")|safe }}cancelled</span>
+          {% when Some(Some(c)) %}<span class="badge bad">{{ crate::web::shell::badge_icon("bad")|safe }}failed ({{ c }})</span>
+        {% endmatch %}
+      </td>
+      <td class="dim">{{ r.next_run }}</td>
+      <td>
+        <div class="row-actions">
+          {% if !r.view.synthetic %}
+          <form hx-post="/api/actions/{{ r.view.name }}/trigger" hx-swap="none" hx-disabled-elt="find button">
+            <button class="btn" aria-label="Trigger {{ r.view.name }} now">Trigger now</button>
+          </form>
+          {% endif %}
+          {% if r.view.paused.is_some() %}
+          <form hx-post="/api/actions/{{ r.view.name }}/resume" hx-swap="none" hx-disabled-elt="find button" hx-on::after-request="if(event.detail.successful)location.reload()">
+            <button class="btn" aria-label="Resume {{ r.view.name }}">Resume</button>
+          </form>
+          {% else %}
+          <form hx-post="/api/actions/{{ r.view.name }}/pause" hx-swap="none" hx-disabled-elt="find button" hx-on::after-request="if(event.detail.successful)location.reload()">
+            <button class="btn" aria-label="Pause {{ r.view.name }}">Pause</button>
+          </form>
+          {% endif %}
+        </div>
+      </td>
+    </tr>
+  {% endfor %}
+  </tbody>
+</table>
+</div>
+{% endif %}
+{% endblock %}
