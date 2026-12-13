@@ -91,6 +91,10 @@ pub(super) const YOUTRACK_KEYS: &[(&str, &str)] = &[
     ("native.youtrack.states.failed", "state_failed"),
     ("native.youtrack.states.done", "state_done"),
     ("native.youtrack.states.no_code", "state_no_code"),
+    (
+        "native.youtrack.states.delivery_blocked",
+        "state_delivery_blocked",
+    ),
     ("native.youtrack.states.in_progress", "state_in_progress"),
     ("native.youtrack.states.state_done", ""),
     ("native.youtrack.automerge.enabled", "automerge_enabled"),

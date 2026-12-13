@@ -4246,6 +4246,9 @@ struct YoutrackEditForm {
     /// AI Agent label for a deliberate zero-commit run
     /// (`states.no_code`). Blank inherits the `done` label.
     state_no_code: String,
+    /// AI Agent label for a delivery-blocked run (`states.delivery_blocked`).
+    /// Blank inherits the `needs_review` label.
+    state_delivery_blocked: String,
     /// Tag added alongside the Needs Review AI Agent value when the agent
     /// parks an issue via `.claude-run-needs-review` (`tags.needs_info`).
     /// Blank disables the tag write.
@@ -4498,6 +4501,7 @@ fn action_to_youtrack_form(a: &Action) -> Option<YoutrackEditForm> {
             .settle_parked
             .then(|| "on".to_string()),
         state_no_code: s(&yt.youtrack.states.no_code),
+        state_delivery_blocked: s(&yt.youtrack.states.delivery_blocked),
         tags_needs_info: yt.youtrack.tags.needs_info.clone(),
         yt_install_hooks: yt.youtrack.install_hooks.then(|| "on".to_string()),
     })
@@ -4710,6 +4714,7 @@ fn youtrack_form_to_yaml(
     // AI Agent label for a deliberate zero-commit run. Blank -> no
     // `no_code` key (resolves to the `done` label).
     youtrack.states.no_code = opt(&form.state_no_code);
+    youtrack.states.delivery_blocked = opt(&form.state_delivery_blocked);
     // Needs-Info tag. Unlike the state labels above, a blank box is a valid
     // setting (disables the tag write), not "fall back to the default", so it
     // is stored verbatim rather than through `opt`/`or_default`.
