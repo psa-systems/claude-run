@@ -1576,6 +1576,11 @@ PR comment "/claude ..." -> webhook -> authorize -> claude session -> push withi
   The structured editor renders an error naming the key and the reason and logs it at `error` with the action name. It
   never drops the key or falls back to the YAML editor silently, and the YAML editor stays reachable.
 
+- **SPEC-4.3.84**: A structured editor, for editing or for creating an action, uses the full width of the main region.
+  Its cards sit in two columns when each column can be at least 420 pixels wide and stack to one column otherwise. The
+  row of form actions (Save, Cancel and the link to the YAML editor) spans both columns. The cards keep their order in
+  the document, so keyboard order does not change with the width.
+
 #### Logs page
 
 - **SPEC-4.3.19**: `/logs` renders `run_events` filtered by level, action and context, windowed to a configurable recent period, newest
