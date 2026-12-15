@@ -1,0 +1,9 @@
+{% let ap = crate::web::shell::ctx() %}<div class="appearance">
+  <label class="sr" for="palette-pick">Palette</label>
+  <select id="palette-pick" data-palette-pick onchange="crAppearance(this.value, null)">
+    {% for p in ap.palettes() %}<option value="{{ p.0 }}"{% if p.2 %} selected{% endif %}>{{ p.1 }}</option>{% endfor %}
+  </select>
+  <div class="seg" role="group" aria-label="Color mode">
+    {% for m in ap.modes() %}<button type="button" data-mode="{{ m.0 }}" aria-pressed="{{ m.2 }}" onclick="crAppearance(null, '{{ m.0 }}')">{{ m.1 }}</button>{% endfor %}
+  </div>
+</div>

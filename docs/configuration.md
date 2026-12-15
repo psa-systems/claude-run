@@ -136,7 +136,7 @@ login), `[mcp]` (the troubleshooting MCP tools over HTTP, see
 user-level `CLAUDE.md` / credentials from; defaults to `<CLAUDE_RUN_CONFIG_DIR>/claude-agent-home`, seeded at serve
 start with the slim bot `CLAUDE.md`, and with a symlink to the host `~/.claude/.credentials.json` when the host has
 one). Everything runtime-tunable, namely issue minting (`[mint]`), the webhook sources (`[webhook]`), and the log filter (`[daemon].log_filter`), now lives in the database
-and is edited in the app on the **Settings** page (`/settings`, in the nav next to Dashboard), behind the same auth gate
+and is edited in the app on the **Settings** page (`/settings`, reached from Admin in the side navigation), behind the same auth gate
 as the rest of the web UI. A `config.toml` containing only `[web]` and `[daemon]` binary overrides is a complete, valid
 configuration, and so is an empty one.
 
@@ -182,6 +182,10 @@ effective non-secret values in a read-only grid, with the password shown only as
 DB-backed `config.email` row from an earlier version is retired automatically on the first start after upgrading: the
 daemon logs one warning naming the key and the old host/from (never the password) and deletes both the row and its
 `email-smtp-password` secret.
+
+## Claude sign-in code wait
+
+`CLAUDE_RUN_LOGIN_CODE_TIMEOUT_SECONDS` sets how long the Settings -> Auth sign-in waits for `claude auth login` to exit or answer after the operator pastes the code (SPEC-7.5.4). It is a whole number of seconds from `1` to `900`, default `45`, read once when the daemon starts. A value that is not a whole number in that range stops startup with an error naming the variable and the value. The `30s` wait for the authorize link is not configurable.
 
 ## Run comment footer
 

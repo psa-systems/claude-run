@@ -33,6 +33,8 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
 
+use chrono::{DateTime, Utc};
+
 use crate::db::DbPool;
 
 use crate::config::{AuthConfig, Paths, DEFAULT_GIT_AUTHOR_EMAIL, DEFAULT_GIT_AUTHOR_NAME};
@@ -308,6 +310,216 @@ pub fn probe_claude_login(
     }
 }
 
+/// SPEC-7.4.2: one sibling of `.credentials.json` named `.credentials.json.tmp.*`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TmpSibling {
+    pub path: PathBuf,
+    pub modified: Option<DateTime<Utc>>,
+    pub size: u64,
+}
+
+/// SPEC-7.4.2: what `.credentials.json` in the agent config dir looks like. Holds only existence,
+/// times, sizes and paths: never a token or any other credential field.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CredentialsFileState {
+    pub path: PathBuf,
+    pub exists: bool,
+    pub modified: Option<DateTime<Utc>>,
+    /// `claudeAiOauth.expiresAt`, a Unix time in milliseconds on disk.
+    pub expires_at: Option<DateTime<Utc>>,
+    pub refresh_token_expires_at: Option<DateTime<Utc>>,
+    pub expires_at_is_zero: bool,
+    /// A read or parse failure, or a missing `claudeAiOauth.expiresAt`; the cause, no content.
+    pub problem: Option<String>,
+    /// Every `.credentials.json.tmp.*` sibling newer than the live file (all of them when the
+    /// live file is missing), sorted by path.
+    pub newer_tmp: Vec<TmpSibling>,
+}
+
+fn utc(t: std::time::SystemTime) -> DateTime<Utc> {
+    DateTime::<Utc>::from(t)
+}
+
+fn expiry_field(oauth: &serde_json::Value, key: &str) -> Option<i64> {
+    oauth.get(key).and_then(serde_json::Value::as_i64)
+}
+
+/// SPEC-7.4.2 and SPEC-7.5.5: read `.credentials.json` and its tmp siblings in `dir`. Read-only:
+/// never renames, copies or deletes anything, and never keeps a field other than the two expiry
+/// times.
+pub fn inspect_credentials(dir: &Path) -> CredentialsFileState {
+    let path = dir.join(".credentials.json");
+    let mut state = CredentialsFileState {
+        path: path.clone(),
+        exists: false,
+        modified: None,
+        expires_at: None,
+        refresh_token_expires_at: None,
+        expires_at_is_zero: false,
+        problem: None,
+        newer_tmp: Vec::new(),
+    };
+    let mut problems: Vec<String> = Vec::new();
+    let mut live_mtime = None;
+    match std::fs::metadata(&path) {
+        Ok(meta) => {
+            state.exists = true;
+            match meta.modified() {
+                Ok(t) => {
+                    live_mtime = Some(t);
+                    state.modified = Some(utc(t));
+                }
+                Err(e) => problems.push(format!("reading the modification time: {e}")),
+            }
+            match std::fs::read_to_string(&path) {
+                Ok(text) => match serde_json::from_str::<serde_json::Value>(&text) {
+                    Ok(v) => match v.get("claudeAiOauth").filter(|o| o.is_object()) {
+                        Some(oauth) => {
+                            match expiry_field(oauth, "expiresAt") {
+                                Some(ms) => {
+                                    state.expires_at_is_zero = ms == 0;
+                                    state.expires_at = DateTime::<Utc>::from_timestamp_millis(ms);
+                                }
+                                None => problems.push(
+                                    "claudeAiOauth.expiresAt is missing or not a number".into(),
+                                ),
+                            }
+                            state.refresh_token_expires_at =
+                                expiry_field(oauth, "refreshTokenExpiresAt")
+                                    .and_then(DateTime::<Utc>::from_timestamp_millis);
+                        }
+                        None => problems.push("no claudeAiOauth entry".into()),
+                    },
+                    // serde_json's message names a position, never the content.
+                    Err(e) => problems.push(format!("not valid JSON: {e}")),
+                },
+                Err(e) => problems.push(format!("reading the file: {e}")),
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => problems.push(format!("reading the file's metadata: {e}")),
+    }
+    match std::fs::read_dir(dir) {
+        Ok(entries) => {
+            for entry in entries {
+                let entry = match entry {
+                    Ok(entry) => entry,
+                    Err(e) => {
+                        problems.push(format!("listing the directory: {e}"));
+                        continue;
+                    }
+                };
+                if !entry
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with(".credentials.json.tmp.")
+                {
+                    continue;
+                }
+                let meta = match entry.metadata() {
+                    Ok(m) => m,
+                    Err(e) => {
+                        problems.push(format!("reading {}: {e}", entry.path().display()));
+                        continue;
+                    }
+                };
+                let modified = meta.modified().ok();
+                let newer = match (live_mtime, modified) {
+                    (Some(live), Some(tmp)) => tmp > live,
+                    // No live file to compare with, or an unreadable time: report it.
+                    _ => true,
+                };
+                if newer {
+                    state.newer_tmp.push(TmpSibling {
+                        path: entry.path(),
+                        modified: modified.map(utc),
+                        size: meta.len(),
+                    });
+                }
+            }
+            state.newer_tmp.sort_by(|a, b| a.path.cmp(&b.path));
+        }
+        Err(e) => problems.push(format!("listing {}: {e}", dir.display())),
+    }
+    if !problems.is_empty() {
+        state.problem = Some(problems.join("; "));
+    }
+    state
+}
+
+impl CredentialsFileState {
+    /// One line of observed values for a log or a card: no token, no field but the two expiries.
+    pub fn describe(&self) -> String {
+        let time =
+            |t: &Option<DateTime<Utc>>| t.map_or_else(|| "none".to_string(), |t| t.to_rfc3339());
+        let siblings = if self.newer_tmp.is_empty() {
+            "none".to_string()
+        } else {
+            self.newer_tmp
+                .iter()
+                .map(|s| {
+                    format!(
+                        "{} (modified {}, {} bytes)",
+                        s.path.display(),
+                        time(&s.modified),
+                        s.size
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        format!(
+            "path {}, exists {}, modified {}, expiresAt {}, refreshTokenExpiresAt {}, expiresAt is zero {}, problem {}, newer tmp siblings {}",
+            self.path.display(),
+            self.exists,
+            time(&self.modified),
+            time(&self.expires_at),
+            time(&self.refresh_token_expires_at),
+            self.expires_at_is_zero,
+            self.problem.as_deref().unwrap_or("none"),
+            siblings
+        )
+    }
+
+    /// SPEC-7.4.2: log the state. A file that cannot be read or parsed is an `error`; otherwise a
+    /// `warn`, because the caller reports it while a login is failing.
+    pub fn log(&self, why: &str) {
+        if self.problem.is_some() {
+            tracing::error!(why, state = %self.describe(), "Claude credentials file cannot be used");
+        } else {
+            tracing::warn!(why, state = %self.describe(), "Claude credentials file state");
+        }
+    }
+
+    /// SPEC-7.5.5: the `expiresAt` of a usable sign-in, or what was observed instead. Usable means
+    /// the file exists, parses, `expiresAt` is after `now`, and no tmp sibling is newer.
+    pub fn verify_signin(&self, now: DateTime<Utc>) -> std::result::Result<DateTime<Utc>, String> {
+        let reason = if !self.exists {
+            "the credentials file is missing".to_string()
+        } else if let Some(p) = &self.problem {
+            format!("the credentials file cannot be read: {p}")
+        } else if self.expires_at_is_zero {
+            "the credentials file has an expiresAt of zero".to_string()
+        } else {
+            match self.expires_at {
+                Some(t) if t > now => {
+                    if self.newer_tmp.is_empty() {
+                        return Ok(t);
+                    }
+                    "a newer .credentials.json.tmp.* file sits beside the credentials file"
+                        .to_string()
+                }
+                Some(_) => "the credentials file's expiresAt is in the past".to_string(),
+                None => "the credentials file's expiresAt is not a valid time".to_string(),
+            }
+        };
+        Err(format!(
+            "The sign-in did not leave a usable credentials file: {reason}. Observed: {}",
+            self.describe()
+        ))
+    }
+}
+
 /// Single-quote `s` for interpolation into a POSIX shell command line.
 fn shell_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', "'\\''"))
@@ -431,6 +643,64 @@ fn write_git_config(
     }
     crate::secrets::write_0600(path, body.as_bytes())?;
     Ok(())
+}
+
+/// SPEC-4.3.63: the Anthropic API origin the key check talks to.
+pub const ANTHROPIC_API_BASE_URL: &str = "https://api.anthropic.com";
+
+/// SPEC-4.3.63: the bound on one key check.
+const KEY_CHECK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// SPEC-4.3.63: the three outcomes of a live key check, never collapsed into one another.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum KeyCheck {
+    /// The API accepted the key.
+    Accepted,
+    /// The API rejected the key as invalid; carries the API's own reason.
+    Rejected(String),
+    /// The check could not complete (transport error, timeout, or an unexpected status);
+    /// carries the cause. Says nothing about the key itself.
+    Incomplete(String),
+}
+
+/// SPEC-4.3.63: check an Anthropic API key with one `GET {base_url}/v1/models`, which lists
+/// models and runs none, so it spends no model tokens. The key is never logged or returned.
+pub async fn check_api_key(base_url: &str, key: &str) -> KeyCheck {
+    let client = match reqwest::Client::builder()
+        .timeout(KEY_CHECK_TIMEOUT)
+        .build()
+    {
+        Ok(c) => c,
+        Err(e) => return KeyCheck::Incomplete(format!("building the HTTP client failed: {e}")),
+    };
+    let url = format!("{}/v1/models", base_url.trim_end_matches('/'));
+    let response = match client
+        .get(&url)
+        .header("x-api-key", key)
+        .header("anthropic-version", "2023-06-01")
+        .send()
+        .await
+    {
+        Ok(r) => r,
+        Err(e) => return KeyCheck::Incomplete(format!("request to {url} failed: {e}")),
+    };
+    let status = response.status();
+    if status == reqwest::StatusCode::OK {
+        return KeyCheck::Accepted;
+    }
+    if status == reqwest::StatusCode::UNAUTHORIZED {
+        // A body that cannot be read or parsed only costs the API's wording; the 401 is
+        // still a rejection, so the status line stands in for the reason.
+        let reason = match response.json::<serde_json::Value>().await {
+            Ok(body) => body["error"]["message"]
+                .as_str()
+                .map(str::to_string)
+                .unwrap_or_else(|| status.to_string()),
+            Err(_) => status.to_string(),
+        };
+        return KeyCheck::Rejected(reason);
+    }
+    KeyCheck::Incomplete(format!("{url} answered {status}"))
 }
 
 #[cfg(test)]
@@ -893,5 +1163,170 @@ mod tests {
         assert_eq!(status.github_host.as_deref(), Some("github.com"));
 
         std::env::remove_var(crate::secrets::KEY_FILE_ENV);
+    }
+
+    /// A one-route stub of the Anthropic models endpoint that answers `status` with `body`
+    /// and records the headers and path it saw.
+    async fn models_stub(
+        status: axum::http::StatusCode,
+        body: &'static str,
+    ) -> (String, Arc<std::sync::Mutex<Vec<(String, String, String)>>>) {
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen_in = Arc::clone(&seen);
+        let app = axum::Router::new().route(
+            "/v1/models",
+            axum::routing::get(move |headers: axum::http::HeaderMap| {
+                let seen = Arc::clone(&seen_in);
+                async move {
+                    let header = |n: &str| {
+                        headers
+                            .get(n)
+                            .and_then(|v| v.to_str().ok())
+                            .unwrap_or("")
+                            .to_string()
+                    };
+                    seen.lock().unwrap().push((
+                        "/v1/models".to_string(),
+                        header("x-api-key"),
+                        header("anthropic-version"),
+                    ));
+                    (status, body)
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        (addr, seen)
+    }
+
+    /// SPEC-4.3.63: a 200 is accepted, and the check sends the key and API version to the
+    /// models route and nothing else.
+    #[tokio::test]
+    async fn check_api_key_accepts_a_200() {
+        let (base, seen) = models_stub(axum::http::StatusCode::OK, "{}").await;
+        assert_eq!(
+            check_api_key(&base, "sk-ant-good").await,
+            KeyCheck::Accepted
+        );
+        assert_eq!(
+            *seen.lock().unwrap(),
+            vec![(
+                "/v1/models".to_string(),
+                "sk-ant-good".to_string(),
+                "2023-06-01".to_string()
+            )]
+        );
+    }
+
+    /// SPEC-4.3.63: a 401 is a rejection carrying the API's own message.
+    #[tokio::test]
+    async fn check_api_key_rejects_a_401_with_the_api_message() {
+        let (base, _) = models_stub(
+            axum::http::StatusCode::UNAUTHORIZED,
+            r#"{"type":"error","error":{"type":"authentication_error","message":"invalid x-api-key"}}"#,
+        )
+        .await;
+        assert_eq!(
+            check_api_key(&base, "sk-ant-bad").await,
+            KeyCheck::Rejected("invalid x-api-key".to_string())
+        );
+    }
+
+    /// SPEC-4.3.63: a 401 whose body is not the API's JSON is still a rejection.
+    #[tokio::test]
+    async fn check_api_key_rejects_a_401_with_an_unparseable_body() {
+        let (base, _) = models_stub(axum::http::StatusCode::UNAUTHORIZED, "nope").await;
+        match check_api_key(&base, "k").await {
+            KeyCheck::Rejected(reason) => assert!(reason.contains("401"), "{reason}"),
+            other => panic!("expected a rejection, got {other:?}"),
+        }
+    }
+
+    /// SPEC-4.3.63: any other status is "could not check", never a rejection.
+    #[tokio::test]
+    async fn check_api_key_reports_a_500_as_incomplete() {
+        let (base, _) = models_stub(axum::http::StatusCode::INTERNAL_SERVER_ERROR, "boom").await;
+        match check_api_key(&base, "k").await {
+            KeyCheck::Incomplete(cause) => assert!(cause.contains("500"), "{cause}"),
+            other => panic!("expected incomplete, got {other:?}"),
+        }
+    }
+
+    /// SPEC-4.3.63: a refused connection is "could not check", naming the URL.
+    #[tokio::test]
+    async fn check_api_key_reports_a_refused_connection_as_incomplete() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        drop(listener);
+        match check_api_key(&base, "k").await {
+            KeyCheck::Incomplete(cause) => assert!(cause.contains(&base), "{cause}"),
+            other => panic!("expected incomplete, got {other:?}"),
+        }
+    }
+
+    const SECRET: &str = "sk-ant-oat01-SECRET-TOKEN-VALUE";
+
+    fn set_mtime(p: &Path, offset_secs: i64) {
+        let now = std::time::SystemTime::now();
+        let d = std::time::Duration::from_secs(offset_secs.unsigned_abs());
+        let t = if offset_secs < 0 { now - d } else { now + d };
+        std::fs::File::options()
+            .write(true)
+            .open(p)
+            .unwrap()
+            .set_modified(t)
+            .unwrap();
+    }
+
+    /// SPEC-7.4.2: the inspector reports existence, times and the zero flag, lists only tmp
+    /// siblings newer than the live file, and never carries a token.
+    #[test]
+    fn inspect_credentials_reports_the_file_state_and_newer_siblings_only() {
+        let tmp = tempfile::tempdir().unwrap();
+        let missing = inspect_credentials(tmp.path());
+        assert!(!missing.exists && missing.problem.is_none(), "{missing:?}");
+
+        let live = tmp.path().join(".credentials.json");
+        std::fs::write(
+            &live,
+            format!(
+                r#"{{"claudeAiOauth":{{"accessToken":"{SECRET}","expiresAt":0,"refreshTokenExpiresAt":4102444800000}}}}"#
+            ),
+        )
+        .unwrap();
+        let old = tmp.path().join(".credentials.json.tmp.old");
+        let new = tmp.path().join(".credentials.json.tmp.new");
+        std::fs::write(&old, "x").unwrap();
+        std::fs::write(&new, "yy").unwrap();
+        set_mtime(&live, -30);
+        set_mtime(&old, -60);
+        set_mtime(&new, 60);
+
+        let state = inspect_credentials(tmp.path());
+        assert!(state.exists && state.problem.is_none(), "{state:?}");
+        assert!(state.expires_at_is_zero);
+        assert!(
+            state.describe().contains("2100-01-01"),
+            "{}",
+            state.describe()
+        );
+        assert_eq!(state.newer_tmp.len(), 1, "{state:?}");
+        assert_eq!(state.newer_tmp[0].path, new);
+        assert_eq!(state.newer_tmp[0].size, 2);
+        let text = format!("{state:?} {}", state.describe());
+        assert!(!text.contains(SECRET), "{text}");
+        assert!(state.verify_signin(Utc::now()).is_err());
+    }
+
+    /// SPEC-7.4.2: a file that does not parse is a `problem` naming the cause, not the content.
+    #[test]
+    fn inspect_credentials_names_a_parse_failure_without_the_content() {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::write(tmp.path().join(".credentials.json"), format!("{{{SECRET}")).unwrap();
+        let state = inspect_credentials(tmp.path());
+        let problem = state.problem.clone().expect("a parse problem");
+        assert!(problem.contains("not valid JSON"), "{problem}");
+        assert!(!format!("{state:?} {}", state.describe()).contains(SECRET));
     }
 }

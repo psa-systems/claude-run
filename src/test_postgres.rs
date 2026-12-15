@@ -1006,20 +1006,52 @@ exit 0
         crate::testutil::path_env_lock()
     }
 
+    /// Restores `PATH` and the step-spans variable on drop, so a panicking test
+    /// leaves the process environment as it found it.
+    struct EnvRestore {
+        path: Option<std::ffi::OsString>,
+        spans: Option<std::ffi::OsString>,
+    }
+
+    impl Drop for EnvRestore {
+        fn drop(&mut self) {
+            unsafe {
+                match &self.path {
+                    Some(v) => std::env::set_var("PATH", v),
+                    None => std::env::remove_var("PATH"),
+                }
+                match &self.spans {
+                    Some(v) => std::env::set_var(crate::attempt_steps::STEP_SPANS_FILE_ENV, v),
+                    None => std::env::remove_var(crate::attempt_steps::STEP_SPANS_FILE_ENV),
+                }
+            }
+        }
+    }
+
     fn with_stub_on_path<F: FnOnce()>(f: F) {
+        with_stub_env(None, f);
+    }
+
+    /// `inherited` stands in for the span file a runner-started session passes
+    /// down; the helper then clears it, so no test writes to a real run's file.
+    fn with_stub_env<F: FnOnce()>(inherited: Option<&Path>, f: F) {
         let _guard = lock_path();
+        let _restore = EnvRestore {
+            path: std::env::var_os("PATH"),
+            spans: std::env::var_os(crate::attempt_steps::STEP_SPANS_FILE_ENV),
+        };
         let dir = tempfile::tempdir().unwrap();
         let log_path = dir.path().join("calls.log");
         stub_docker(dir.path(), &log_path);
         let old_path = std::env::var("PATH").unwrap_or_default();
         unsafe {
             std::env::set_var("PATH", format!("{}:{old_path}", dir.path().display()));
+            if let Some(p) = inherited {
+                std::env::set_var(crate::attempt_steps::STEP_SPANS_FILE_ENV, p);
+            }
+            std::env::remove_var(crate::attempt_steps::STEP_SPANS_FILE_ENV);
         }
         f();
-        unsafe {
-            std::env::set_var("PATH", old_path);
-        }
-        let _ = std::fs::read_to_string(&log_path);
     }
 
     /// SPEC-3.14.4: with the runner's span file set, a run
@@ -1036,9 +1068,6 @@ exit 0
                 &Opts::default(),
                 &["sh".into(), "-c".into(), "exit 0".into()],
             );
-            unsafe {
-                std::env::remove_var(crate::attempt_steps::STEP_SPANS_FILE_ENV);
-            }
             assert_eq!(code.unwrap(), 0);
             let steps = crate::attempt_steps::read_file_steps(&file).unwrap();
             let kinds: Vec<_> = steps.iter().map(|s| (s.kind, s.ok)).collect();
@@ -1390,6 +1419,28 @@ esac
                 "docker run failure leaked the password: {rendered}"
             );
             assert!(rendered.contains("<redacted>"));
+        });
+    }
+
+    /// A unit test that drives a failing `docker run` must not
+    /// append its fake spans to the file a runner-started session inherited.
+    #[test]
+    fn a_failing_docker_run_never_writes_to_an_inherited_spans_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("spans.jsonl");
+        with_stub_env(Some(&file), || {
+            let bin = tempfile::tempdir().unwrap();
+            let script = "#!/bin/sh\ncase \"$1\" in\n  ps) exit 0 ;;\n  run) echo boom >&2; exit 1 ;;\n  *) exit 0 ;;\nesac\n";
+            write_stub(&bin.path().join("docker"), script);
+            let old_path = std::env::var("PATH").unwrap_or_default();
+            unsafe {
+                std::env::set_var("PATH", format!("{}:{old_path}", bin.path().display()));
+            }
+            assert!(run(&Opts::default(), &["true".into()]).is_err());
+            assert!(
+                !file.exists(),
+                "the test run wrote spans to the inherited file"
+            );
         });
     }
 }

@@ -235,6 +235,20 @@ impl ClaudeInvoker {
         self
     }
 
+    /// SPEC-3.7.4 and SPEC-3.7.5: the credential this invocation hands the child, for a
+    /// login-required trip. A poisoned key handle is logged and counts as no stored key.
+    fn credential_source(&self) -> crate::readiness::CredentialSource {
+        let stored = match self.api_key.as_ref().map(|h| h.read()) {
+            Some(Ok(slot)) => slot.is_some(),
+            Some(Err(e)) => {
+                warn!(error = %e, "Anthropic key handle is poisoned; classifying the login-required trip without the stored key");
+                false
+            }
+            None => false,
+        };
+        crate::readiness::CredentialSource::in_use(stored)
+    }
+
     /// The model this invocation runs with: the action's own
     /// `claude.model`, else the live global default, else `None` (no `--model`
     /// flag, so the `claude` CLI's own default applies). The value is passed
@@ -594,7 +608,7 @@ impl ClaudeInvoker {
         // work until a fresh sign-in.
         if let Some(message) = &outcome.login_required_message {
             if let Some(gate) = &self.readiness {
-                gate.trip_login_required(message.clone(), "invocation");
+                gate.trip_login_required(message.clone(), "invocation", self.credential_source());
             }
             return Ok(login_required_result(message));
         }
@@ -734,7 +748,11 @@ impl ClaudeInvoker {
             // failure and burn one of the job's `max_attempts_per_key`.
             if let Ok(Some(message)) = find_authentication_failure(stream_log) {
                 if let Some(gate) = &self.readiness {
-                    gate.trip_login_required(message.clone(), "invocation");
+                    gate.trip_login_required(
+                        message.clone(),
+                        "invocation",
+                        self.credential_source(),
+                    );
                 }
                 return Ok(login_required_result(&message));
             }

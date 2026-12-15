@@ -365,7 +365,11 @@ mod tests {
         assert!(!run.stop().await);
         assert_eq!(run.exit_code(false), crate::exit::OK);
 
-        readiness.trip_login_required("OAuth session expired", "invocation");
+        readiness.trip_login_required(
+            "OAuth session expired",
+            "invocation",
+            crate::readiness::CredentialSource::Login,
+        );
         assert!(run.stop().await);
         assert!(run.login_tripped());
         assert!(!run.tripped(), "a login trip is not a pause trip");
@@ -385,7 +389,11 @@ mod tests {
             tempfile::tempdir().unwrap().path().to_path_buf(),
             None,
         );
-        readiness.trip_login_required("expired", "invocation");
+        readiness.trip_login_required(
+            "expired",
+            "invocation",
+            crate::readiness::CredentialSource::Login,
+        );
         let gate = PauseGate::new(pool.clone()).with_readiness(readiness);
         let run = gate.for_action_run("t");
 

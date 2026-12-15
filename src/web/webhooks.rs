@@ -6484,6 +6484,7 @@ async fn post_branch_updated_push_comment(
             run_id: None,
             started: None,
             progress: Some(&progress),
+            system_references: true,
         };
         // A directory scoped to this one call, not the bare shared
         // `std::env::temp_dir()`: `push_comment::post` names its
@@ -12462,7 +12463,11 @@ mod tests {
                 tempfile::tempdir().unwrap().path().to_path_buf(),
                 None,
             );
-            readiness.trip_login_required("OAuth session expired", "invocation");
+            readiness.trip_login_required(
+                "OAuth session expired",
+                "invocation",
+                crate::readiness::CredentialSource::Login,
+            );
             st = st.with_readiness(readiness);
 
             let raw = failure_payload("contoso/claude-run");
@@ -14932,7 +14937,7 @@ mod tests {
                 "dev.a8n.run",
                 "contoso/audits",
                 558,
-                "audit/SF-logic-2026-11-04",
+                "audit/example-logic-2026-11-04",
                 "open",
                 false,
                 now,

@@ -30,7 +30,7 @@
       <td>{{ row.last_used|datetime }}</td>
       <td>
         {% if row.in_flight %}
-          <span class="badge warn">run in flight</span>
+          <span class="badge warn">{{ crate::web::shell::badge_icon("warn")|safe }}run in flight</span>
         {% else %}
           <span class="dim">idle</span>
         {% endif %}

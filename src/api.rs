@@ -1333,7 +1333,11 @@ mod tests {
             .expect("ready and unpaused: the trigger is accepted");
         assert!(ack.ok);
 
-        gate.trip_login_required("OAuth session expired", "invocation");
+        gate.trip_login_required(
+            "OAuth session expired",
+            "invocation",
+            crate::readiness::CredentialSource::Login,
+        );
         let err = trigger_action(State(s.clone()), AxumPath("act".into()))
             .await
             .expect_err("a login-required trigger must be refused");
@@ -1344,7 +1348,7 @@ mod tests {
             err.message
         );
 
-        gate.clear_login_required();
+        gate.clear_login_required_for(crate::readiness::CredentialSource::Login);
         let Json(ack) = trigger_action(State(s.clone()), AxumPath("act".into()))
             .await
             .expect("a fresh sign-in restores the trigger");
@@ -1412,7 +1416,11 @@ mod tests {
         assert_eq!(status.not_ready_kind, None);
         assert_eq!(status.login_required_since, None);
 
-        gate.trip_login_required("OAuth session expired", "invocation");
+        gate.trip_login_required(
+            "OAuth session expired",
+            "invocation",
+            crate::readiness::CredentialSource::Login,
+        );
         let Json(status) = get_status(State(s.clone())).await.unwrap();
         assert!(!status.ready);
         assert_eq!(status.not_ready_kind, Some("login_required"));

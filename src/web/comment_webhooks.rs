@@ -2489,6 +2489,7 @@ fn post_fix_push_comment(
         run_id: None,
         started: None,
         progress: Some(&progress),
+        system_references: true,
     };
     let scratch = git_dir_scratch(workdir).unwrap_or_else(|_| std::env::temp_dir());
     crate::push_comment::post(backend, &cmd.host, &cmd.repo, cmd.number, &scratch, &ctx)
@@ -5625,7 +5626,11 @@ mod tests {
             tempfile::tempdir().unwrap().path().to_path_buf(),
             None,
         );
-        readiness.trip_login_required("OAuth session expired", "invocation");
+        readiness.trip_login_required(
+            "OAuth session expired",
+            "invocation",
+            crate::readiness::CredentialSource::Login,
+        );
         let ctx = CommentContext {
             pool: pool.clone(),
             paths: paths.clone(),

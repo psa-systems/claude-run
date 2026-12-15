@@ -531,6 +531,9 @@ pub struct CliBackend {
     /// Caps the pass to one attempt per `CliBackend` instance (SPEC-3.12.5: "a second divergence ... aborts the merge as before"), since
     /// one instance lives for exactly one job attempt.
     conflict_resolve_spent: std::sync::atomic::AtomicBool,
+    /// SPEC-3.3.29: how this job writes system references (key block, key line
+    /// and footer in push comments). Set by the run once its privacy block is known.
+    system_refs: std::sync::Mutex<crate::provider::SystemRefs>,
 }
 
 /// Shape of the forge CLI key store (`~/.local/share/forgejo-cli/keys.json`):
@@ -685,6 +688,17 @@ struct RawLinkedIssue {
     resolved: Option<i64>,
 }
 
+/// True only for [`CliBackend::resolve_feature_branch`]'s deliberate "no
+/// branch has commits ahead of base" finding: the one case [`CliBackend::
+/// final_push`] treats as legitimately nothing to push. Any other error
+/// (a failed git command, or the "multiple candidates" ambiguity) is a real
+/// failure and must propagate instead of reading the same as a clean no-op.
+fn is_no_commits_ahead(e: &Error) -> bool {
+    matches!(e, Error::Other(_))
+        && e.to_string()
+            .starts_with("no feature branch with commits ahead of")
+}
+
 impl CliBackend {
     /// Backend with default binary names (`yt`, `fj`) and the default forge key
     /// store under the user's data dir.
@@ -712,6 +726,7 @@ impl CliBackend {
             git_retry_waits: crate::provider::GIT_NETWORK_RETRY_WAITS,
             conflict_resolver: None,
             conflict_resolve_spent: std::sync::atomic::AtomicBool::new(false),
+            system_refs: std::sync::Mutex::new(crate::provider::SystemRefs::default()),
         }
     }
 
@@ -735,6 +750,7 @@ impl CliBackend {
             // cap regardless.
             conflict_resolver: self.conflict_resolver.clone(),
             conflict_resolve_spent: std::sync::atomic::AtomicBool::new(false),
+            system_refs: std::sync::Mutex::new(crate::provider::SystemRefs::default()),
         }
     }
 
@@ -1147,7 +1163,10 @@ impl CliBackend {
         } else {
             event
         };
-        let issue_key = self.tip_issue_key(workdir, branch);
+        let issue_key = match self.system_refs() {
+            crate::provider::SystemRefs::Managed { issue_key, .. } => issue_key,
+            crate::provider::SystemRefs::Unmanaged => self.tip_issue_key(workdir, branch),
+        };
         let subjects = self.commit_subjects_since(workdir, old_sha, new_sha);
         let public_url = crate::run_footer::resolved_public_url();
         let scratch = match self.git_dir_scratch(workdir) {
@@ -1179,9 +1198,32 @@ impl CliBackend {
             run_id: None,
             started: None,
             progress: Some(&progress),
+            system_references: self.writes_system_refs(),
         };
         pr.push_comment_failure =
             crate::push_comment::post(self, host, repo, pr_number, &scratch, &ctx);
+    }
+
+    /// SPEC-3.3.29: a snapshot of this job's system-reference mode.
+    fn system_refs(&self) -> crate::provider::SystemRefs {
+        self.system_refs
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+
+    /// Whether PR comments carry the issue key and the run footer: always for
+    /// an unmanaged backend, `include_system_references` for a managed one.
+    fn writes_system_refs(&self) -> bool {
+        match self.system_refs() {
+            crate::provider::SystemRefs::Unmanaged => true,
+            crate::provider::SystemRefs::Managed { write, .. } => write,
+        }
+    }
+
+    /// SPEC-3.3.30 and SPEC-8.7.6: `body` with the runner-owned checklist and key blocks this job writes.
+    fn with_key_block(&self, body: String, workdir: &Path) -> String {
+        crate::provider::with_runner_blocks(&self.system_refs(), body, workdir)
     }
 
     /// The bare `#<KEY>-N` issue reference out of `rev`'s tip
@@ -1681,7 +1723,10 @@ impl CliBackend {
                 let out = self
                     .runner
                     .run_in_env(Some(workdir), "git", &body_args, &[])?;
-                unwrap_prose(Self::checked("git", out, &body_args)?.trim())
+                self.with_key_block(
+                    unwrap_prose(Self::checked("git", out, &body_args)?.trim()),
+                    workdir,
+                )
             }
         };
 
@@ -2419,7 +2464,12 @@ impl Forge for CliBackend {
     ) -> Result<Option<PullRequest>> {
         let branch = match self.resolve_feature_branch(workdir) {
             Ok(b) => b,
-            Err(_) => return Ok(None),
+            // Only the deliberate "no branch is ahead of base" finding is
+            // "nothing to checkpoint"; a real git failure must propagate
+            // instead of silently stopping checkpoints for the rest of the
+            // run (same bug class as `final_push`, see `is_no_commits_ahead`).
+            Err(e) if is_no_commits_ahead(&e) => return Ok(None),
+            Err(e) => return Err(e),
         };
         let repo = self.origin_repo_path(workdir)?;
         let token_url = self.clone_url(host, &repo).ok();
@@ -2453,6 +2503,7 @@ impl Forge for CliBackend {
                         run_id,
                         started: run_started,
                         progress: Some(&progress),
+                        system_references: self.writes_system_refs(),
                     };
                     pr.push_comment_failure =
                         crate::push_comment::post(self, host, &repo, pr_number, &scratch, &ctx);
@@ -2481,7 +2532,12 @@ impl Forge for CliBackend {
     ) -> Result<Option<crate::provider::FinalPushReport>> {
         let branch = match self.resolve_feature_branch(workdir) {
             Ok(b) => b,
-            Err(_) => return Ok(None),
+            // Only `resolve_feature_branch`'s deliberate "no branch is ahead
+            // of base" finding degrades to "nothing to push"; a real git
+            // failure (a lost clone, a missing `origin/HEAD`, ...) must
+            // propagate instead of reading the same as a clean no-op.
+            Err(e) if is_no_commits_ahead(&e) => return Ok(None),
+            Err(e) => return Err(e),
         };
         let repo = self.origin_repo_path(workdir)?;
         let token_url = self.clone_url(host, &repo).ok();
@@ -2502,7 +2558,12 @@ impl Forge for CliBackend {
     fn scan_tracker_refs(&self, workdir: &Path, pr: Option<(&str, &str)>) -> Result<Vec<String>> {
         let branch = match self.resolve_feature_branch(workdir) {
             Ok(b) => b,
-            Err(_) => return Ok(Vec::new()),
+            // Only the deliberate "no branch is ahead of base" finding means
+            // nothing to scan yet; a real git failure must propagate instead
+            // of bypassing the fail-closed tracker-key safety gate (same bug
+            // class as `final_push`, see `is_no_commits_ahead`).
+            Err(e) if is_no_commits_ahead(&e) => return Ok(Vec::new()),
+            Err(e) => return Err(e),
         };
         let mut hits = crate::provider::scan_tracker_keys(&branch);
 
@@ -2600,7 +2661,7 @@ impl Forge for CliBackend {
         crate::provider::validate_pr_subject(&title, &branch)?;
         let raw_body = self.tip_body(workdir, &branch)?;
         crate::provider::validate_pr_body(&raw_body, &branch)?;
-        let body = unwrap_prose(&raw_body);
+        let body = self.with_key_block(unwrap_prose(&raw_body), workdir);
 
         let id = format!("{repo}#{pr_number}");
         let title_args = ["--host", host, "pr", "edit", &id, "title", title.as_str()];
@@ -2671,6 +2732,43 @@ impl Forge for CliBackend {
             ));
         }
         Ok(())
+    }
+
+    /// SPEC-3.3.27: `fj --host <host> repo view <repo> --json`, whose `private`
+    /// flag decides the visibility.
+    fn repo_visibility(&self, host: &str, repo: &str) -> Result<crate::action::RepoVisibility> {
+        let args = ["--host", host, "repo", "view", repo, "--json"];
+        let out = self.run_fj_read(None, &args, &self.fj_envs())?;
+        let stdout = Self::checked(&self.fj, out, &args)?;
+        let value: serde_json::Value = serde_json::from_str(stdout.trim()).map_err(|e| {
+            Error::Other(anyhow::anyhow!(
+                "`fj repo view` for {repo} on {host} returned unreadable JSON: {e}"
+            ))
+        })?;
+        match value.get("private").and_then(serde_json::Value::as_bool) {
+            Some(true) => Ok(crate::action::RepoVisibility::Private),
+            Some(false) => Ok(crate::action::RepoVisibility::Public),
+            None => Err(Error::Other(anyhow::anyhow!(
+                "`fj repo view` for {repo} on {host} has no boolean `private` field"
+            ))),
+        }
+    }
+
+    fn set_system_references(&self, refs: crate::provider::SystemRefs) {
+        *self
+            .system_refs
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = refs;
+    }
+
+    fn set_ac_criteria(&self, criteria: Option<Vec<String>>) {
+        let mut refs = self
+            .system_refs
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let crate::provider::SystemRefs::Managed { ac_criteria, .. } = &mut *refs {
+            *ac_criteria = criteria;
+        }
     }
 
     /// `fj --host <host> whoami`. `fj` wraps each name in Unicode
@@ -3519,6 +3617,86 @@ mod tests {
 
     fn backend(runner: StubRunner) -> CliBackend {
         CliBackend::new(Arc::new(runner))
+    }
+
+    /// A real git failure inside `resolve_feature_branch` (not the
+    /// deliberate "no branch ahead of base" finding) must propagate as
+    /// `Err` from `final_push` instead of degrading to `Ok(None)`: SPEC-3.3.10.
+    #[test]
+    fn final_push_propagates_a_real_git_failure_instead_of_degrading_to_noop() {
+        let runner = StubRunner::new().fail(
+            "git",
+            &["rev-parse", "--abbrev-ref", "origin/HEAD"],
+            128,
+            "fatal: not a git repository",
+        );
+        let b = backend(runner);
+        let err = b
+            .final_push(Path::new("/tmp/wd"), "dev.a8n.run")
+            .unwrap_err();
+        assert!(format!("{err}").contains("not a git repository"));
+    }
+
+    /// Same bug class as `final_push_propagates_a_real_git_failure_instead_of_degrading_to_noop`:
+    /// a real git failure inside `resolve_feature_branch` must propagate as
+    /// `Err` from `checkpoint_push` instead of degrading to `Ok(None)`.
+    #[test]
+    fn checkpoint_push_propagates_a_real_git_failure_instead_of_degrading_to_noop() {
+        let runner = StubRunner::new().fail(
+            "git",
+            &["rev-parse", "--abbrev-ref", "origin/HEAD"],
+            128,
+            "fatal: not a git repository",
+        );
+        let b = backend(runner);
+        let err = b
+            .checkpoint_push(
+                Path::new("/tmp/wd"),
+                "dev.a8n.run",
+                None,
+                "MX-16",
+                None,
+                None,
+            )
+            .unwrap_err();
+        assert!(format!("{err}").contains("not a git repository"));
+    }
+
+    /// Same bug class as `final_push_propagates_a_real_git_failure_instead_of_degrading_to_noop`:
+    /// a real git failure inside `resolve_feature_branch` must propagate as
+    /// `Err` from `scan_tracker_refs` instead of degrading to `Ok(Vec::new())`,
+    /// bypassing the fail-closed tracker-key safety gate.
+    #[test]
+    fn scan_tracker_refs_propagates_a_real_git_failure_instead_of_degrading_to_empty() {
+        let runner = StubRunner::new().fail(
+            "git",
+            &["rev-parse", "--abbrev-ref", "origin/HEAD"],
+            128,
+            "fatal: not a git repository",
+        );
+        let b = backend(runner);
+        let err = b.scan_tracker_refs(Path::new("/tmp/wd"), None).unwrap_err();
+        assert!(format!("{err}").contains("not a git repository"));
+    }
+
+    /// No local branch is ahead of base: `final_push` degrades to a clean
+    /// no-op without attempting a push.
+    #[test]
+    fn final_push_is_a_noop_when_no_branch_is_ahead_of_base() {
+        let runner = StubRunner::new()
+            .ok(
+                "git",
+                &["rev-parse", "--abbrev-ref", "origin/HEAD"],
+                "origin/main",
+            )
+            .ok(
+                "git",
+                &["for-each-ref", "--format=%(refname:short)", "refs/heads/"],
+                "main\n",
+            );
+        let b = backend(runner);
+        let report = b.final_push(Path::new("/tmp/wd"), "dev.a8n.run").unwrap();
+        assert!(report.is_none());
     }
 
     #[test]
@@ -5088,6 +5266,52 @@ mod tests {
             !calls.iter().any(|c| c.contains("log")),
             "a non-draft PR's tip must never be read: {calls:?}"
         );
+    }
+
+    #[test]
+    fn repo_visibility_reads_the_private_flag() {
+        use crate::action::RepoVisibility;
+        let args = [
+            "--host",
+            "dev.a8n.run",
+            "repo",
+            "view",
+            "contoso/claude-run",
+            "--json",
+        ];
+        for (json, want) in [
+            (r#"{"private":true}"#, RepoVisibility::Private),
+            (r#"{"private":false}"#, RepoVisibility::Public),
+        ] {
+            let runner = Arc::new(StubRunner::new().ok("fj", &args, json));
+            let b = CliBackend::new(runner);
+            assert_eq!(
+                b.repo_visibility("dev.a8n.run", "contoso/claude-run")
+                    .unwrap(),
+                want
+            );
+        }
+    }
+
+    #[test]
+    fn repo_visibility_errors_on_a_missing_flag_and_on_unreadable_json() {
+        let args = [
+            "--host",
+            "dev.a8n.run",
+            "repo",
+            "view",
+            "contoso/claude-run",
+            "--json",
+        ];
+        for out in [r#"{"name":"x"}"#, "not json"] {
+            let runner = Arc::new(StubRunner::new().ok("fj", &args, out));
+            let b = CliBackend::new(runner);
+            let err = b
+                .repo_visibility("dev.a8n.run", "contoso/claude-run")
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("contoso/claude-run"), "{err}");
+        }
     }
 
     #[test]
