@@ -16,6 +16,11 @@
   .yt-form .fld-inline { display: flex; align-items: center; gap: 8px; margin-top: 4px; }
   .yt-form .fld-inline span { font-size: 13px; }
   .yt-form .card { margin-bottom: 16px; }
+  /* Editor form: field cards in two columns when the width allows, one below that. */
+  form.form-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(420px, 100%), 1fr)); gap: 18px 28px; align-items: start; }
+  .form-grid > .form-col { display: flex; flex-direction: column; gap: 18px; min-width: 0; }
+  .form-grid > .form-col > * { margin: 0; }
+  .form-grid > .row-actions { grid-column: 1 / -1; }
   .yt-form .card h3 { color: var(--fg-dim); text-transform: uppercase; letter-spacing: 0.05em; font-size: 12px; }
   .yt-form .hint { font-size: 12px; margin: 8px 0 0; }
   .yt-form textarea {
