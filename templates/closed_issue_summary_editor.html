@@ -28,7 +28,8 @@
 </div>
 {% endif %}
 
-<form method="post" action="{{ post_url }}" class="yt-form">
+<form method="post" action="{{ post_url }}" class="yt-form form-grid">
+<div class="form-col">
 
   {% call m::identity_block(form.common.name, "closed-issue-summary", form.common.enabled, form.common.workdir_base, form.common.link_template, form.common.dedup_key) %}
 
@@ -64,6 +65,10 @@
     <em>Done label</em> / <em>Failed label</em>.</p>
   </div>
 
+</div>
+
+<div class="form-col">
+
   {% call m::schedule_block(form.common.schedule_kind, form.common.schedule_spec) %}
 
   {% call m::output_block(form.common.output_file) %}
@@ -75,6 +80,8 @@
   {% call m::review_block(form.common.limit_review_timeout_seconds) %}
 
   {% call m::concurrency_block(form.common.concurrency_max_parallel, form.common.concurrency_key, form.common.concurrency_max_ci_in_flight_per_repo) %}
+
+</div>
 
   <div class="row-actions" style="margin-top: 12px;">
     <button class="btn" type="submit">Save</button>
