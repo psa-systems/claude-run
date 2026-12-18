@@ -148,7 +148,7 @@ prompt: |
   let what = (if $blog { "the weekly release notes post on the blog" } else { "the product-updates newsletter" })
   let file = (if $blog { "post.json" } else { "edition.json" })
   let shape = (if $blog {
-    '{"title": string, "summary": string, "body_md": string}'
+    '{"title": string, "summary": string, "body_html": string}'
   } else {
     '{"subject": string, "preview_text": string, "body_md": string}'
   })
@@ -157,7 +157,8 @@ prompt: |
     and never a list of topics.
   - `summary` adds to the title in one sentence, under 200 characters, and does not repeat it. It is the text of the
     newsletter email and the landing page that link to the post.
-  - `body_md` is Markdown with no H1 heading, since the blog shows the title, and no filler introduction.'
+  - `body_html` is HTML using only `h2`, `p`, `ul`, `li`, `strong` and `em`, since the blog stores HTML. No `h1`,
+    since the blog shows the title, no links or images, and no filler introduction.'
   } else {
     '- `subject` names the single most useful change, under 70 characters. Never a generic "This week" or a list of topics.
   - `preview_text` adds to the subject in one sentence, under 200 characters, and does not repeat it.
@@ -190,7 +191,7 @@ prompt: |
   Writing:
   - No ticket ids, pull request numbers, commit hashes, or links to ($env.FORGE_HOST).
   ($fields)
-    Bullets with a bold lead; a `##` heading per product that has something to say, the product with the biggest news
+    Bullets with a bold lead; a heading per product that has something to say, the product with the biggest news
     first, and at most the three or four changes that matter most per product. Under 300 words. One or two items is
     fine: do not pad.
 
@@ -238,13 +239,13 @@ post:
       mark-drafted $marker $job.gathered_at
     } else if $blog {
       let title = ($draft.title? | default "")
-      let body_md = ($draft.body_md? | default "")
+      let body_html = ($draft.body_html? | default "")
       let summary = ($draft.summary? | default "")
-      for field in [[name value]; [title $title] [summary $summary] [body_md $body_md]] {
+      for field in [[name value]; [title $title] [summary $summary] [body_html $body_html]] {
         if ($field.value | describe) != "string" { fail $"($field.name) in post.json is not a string" }
       }
       if ($title | str trim | is-empty) { fail "post.json has no title" }
-      if ($body_md | str trim | is-empty) { fail "post.json has no body_md" }
+      if ($body_html | str trim | is-empty) { fail "post.json has no body_html" }
       let headers = {Authorization: $"Bearer ($env.STOREFRONT_BLOG_TOKEN)", Accept: "application/json"}
       let wanted = (env-of BLOG_CONTENT_TYPE)
       let wanted = (if ($wanted | is-empty) { "article" } else { $wanted })
@@ -264,7 +265,7 @@ post:
         title: ($title | str trim)
         slug: $slug
         summary: ($summary | str replace --all --regex '\s+' ' ' | str trim)
-        data: {body: $body_md}
+        data: {body: $body_html}
         newsletter: true
         provenance: "ai"
         provenance_note: $"release-notes action, week ($job.week)"

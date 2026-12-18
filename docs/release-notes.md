@@ -58,7 +58,7 @@ The post step first looks up the content type with `GET <BLOG_URL>/api/v1/conten
 | `title`           | the most useful change, under 70 characters                                    |
 | `slug`            | `release-notes-<ISO week, lowercase>`, for example `release-notes-2026-w50`    |
 | `summary`         | one sentence under 200 characters; the text of the email and landing page      |
-| `data`            | `{"body": <Markdown>}`: under 300 words, no H1, since the blog shows the title |
+| `data`            | `{"body": <HTML>}`: `h2`, `p`, `ul`, `li`, `strong` and `em` only, under 300 words, no `h1`, since the blog shows the title |
 | `newsletter`      | `true`: "Send to newsletter subscribers" is on                                 |
 | `provenance`      | `"ai"`                                                                         |
 | `provenance_note` | `release-notes action, week <ISO week>`                                        |
