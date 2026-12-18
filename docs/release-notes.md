@@ -52,17 +52,17 @@ Then trigger it once from the action's page and read the draft.
 
 The post step first looks up the content type with `GET <BLOG_URL>/api/v1/content-types` (same token) and picks the one whose `slug` is `BLOG_CONTENT_TYPE`. A blog without it creates nothing, and the run fails with ``no draft: the blog has no `article` content type``. Then it creates the post with `POST <BLOG_URL>/api/v1/content`:
 
-| Field             | Value                                                                          |
-| ----------------- | ------------------------------------------------------------------------------ |
-| `content_type_id` | the id found above                                                             |
-| `title`           | the most useful change, under 70 characters                                    |
-| `slug`            | `release-notes-<ISO week, lowercase>`, for example `release-notes-2026-w50`    |
-| `summary`         | one sentence under 200 characters; the text of the email and landing page      |
+| Field             | Value                                                                                                                       |
+| ----------------- | --------------------------------------------------------------------------------------------------------------------------- |
+| `content_type_id` | the id found above                                                                                                          |
+| `title`           | the most useful change, under 70 characters                                                                                 |
+| `slug`            | `release-notes-<ISO week, lowercase>`, for example `release-notes-2026-w50`                                                 |
+| `summary`         | one sentence under 200 characters; the text of the email and landing page                                                   |
 | `data`            | `{"body": <HTML>}`: `h2`, `p`, `ul`, `li`, `strong` and `em` only, under 300 words, no `h1`, since the blog shows the title |
-| `newsletter`      | `true`: "Send to newsletter subscribers" is on                                 |
-| `provenance`      | `"ai"`                                                                         |
-| `provenance_note` | `release-notes action, week <ISO week>`                                        |
-| `tags`            | `[{"slug": "announcement", "name": "Announcement"}]`                           |
+| `newsletter`      | `true`: "Send to newsletter subscribers" is on                                                                              |
+| `provenance`      | `"ai"`                                                                                                                      |
+| `provenance_note` | `release-notes action, week <ISO week>`                                                                                     |
+| `tags`            | `[{"slug": "announcement", "name": "Announcement"}]`                                                                        |
 
 No `status` is sent, so the post lands as a draft. The run log prints `draft post <id> created: <BLOG_URL>/manage/posts/<id> (<title>)`. The token is sent only in the `Authorization` header and never printed.
 
