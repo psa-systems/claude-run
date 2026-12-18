@@ -1,9 +1,12 @@
 {% extends "base.html" %}
 {% block title %}New action - claude-run{% endblock %}
-{% block breadcrumb %}<a href="/">Dashboard</a><span class="sep">/</span><span class="current">New action</span>{% endblock %}
+{% block breadcrumb %}<a href="/actions">Actions</a><span aria-hidden="true">/</span><span class="current">New action</span>{% endblock %}
+{% block bar_title %}New action{% endblock %}
+{% block heading %}New action{% endblock %}
+{% block desc %}Pick what the action works on. You can switch to YAML at any time.{% endblock %}
 {% block main %}
 
-<h2>New action</h2>
+
 
 <div class="card" style="margin-bottom: 16px;">
   <span class="dim">Pick the kind of action to create. Every native kind has a structured form, so no
@@ -34,7 +37,7 @@
   <a href="/settings#section-webhook">Settings &gt; Webhook sources</a>, and
   <code>webhook-comment</code> (<code>/claude</code> comment commands; Forgejo or GitHub sources) under
   <a href="/settings#section-webhook_comment">Settings &gt; Comment webhook</a>. Each appears on the
-  dashboard as soon as its section has at least one source.</span>
+  Overview as soon as its section has at least one source.</span>
 </div>
 
 <div class="card">

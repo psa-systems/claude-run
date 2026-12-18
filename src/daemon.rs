@@ -304,10 +304,13 @@ impl Daemon {
         );
 
         // The scheduler asks this before every pickup and every dispatch.
+        // SPEC-3.18.5: carries the pool so a trip/clear also raises or clears
+        // the durable `notification_events` row.
         let readiness = crate::readiness::ReadinessGate::new(
             agent_config_dir.clone(),
             Some(anthropic_key.clone()),
-        );
+        )
+        .with_pool(pool.clone());
         if !readiness.check().ready {
             warn!("{}", crate::readiness::NOT_READY_REASON);
         }
@@ -763,6 +766,7 @@ impl Daemon {
                 .unwrap_or_else(|| "claude".to_string()),
             agent_config_dir.clone(),
             anthropic_key.clone(),
+            pool.clone(),
         ));
 
         // Graceful shutdown on SIGINT (Ctrl-C), SIGTERM (service managers,
@@ -2478,6 +2482,7 @@ async fn login_probe_loop(
     claude_binary: String,
     agent_config_dir: PathBuf,
     api_key: crate::service_auth::ApiKeyHandle,
+    pool: crate::db::DbPool,
 ) {
     if agent_config_dir.as_os_str().is_empty() {
         return;
@@ -2485,6 +2490,7 @@ async fn login_probe_loop(
     let mut watch = ProbeWatch::default();
     loop {
         login_probe_tick(
+            &pool,
             &readiness,
             &claude_binary,
             &agent_config_dir,
@@ -2532,6 +2538,7 @@ impl ProbeWatch {
 /// to probe yet, and probing then would only ever report `loggedIn: false` for
 /// a reason readiness already reports.
 async fn login_probe_tick(
+    pool: &crate::db::DbPool,
     readiness: &crate::readiness::ReadinessGate,
     claude_binary: &str,
     agent_config_dir: &Path,
@@ -2557,6 +2564,13 @@ async fn login_probe_tick(
         (outcome, crate::service_auth::inspect_credentials(&dir))
     });
     let credential = crate::readiness::CredentialSource::in_use(key_given);
+    // SPEC-3.18.6: only the login credential has a refresh token to expire;
+    // an API key has no expiry on file to check.
+    if credential == crate::readiness::CredentialSource::Login {
+        if let Err(e) = crate::notifications::check_login_expiring(pool, &file).await {
+            tracing::error!(error = %e, "failed to check the login-expiring notification event");
+        }
+    }
     let name = match &outcome {
         crate::service_auth::LoginProbeOutcome::LoggedIn => "logged_in",
         crate::service_auth::LoginProbeOutcome::LoggedOut => "logged_out",
@@ -2989,6 +3003,7 @@ mod tests {
     /// `loggedIn: true` clears it.
     #[tokio::test]
     async fn login_probe_tick_trips_and_clears_the_gate() {
+        let pool = crate::db::test_pool().await;
         let tmp = tempfile::tempdir().unwrap();
         std::fs::write(tmp.path().join(".credentials.json"), "{}").unwrap();
         let readiness = crate::readiness::ReadinessGate::new(tmp.path().to_path_buf(), None);
@@ -2998,6 +3013,7 @@ mod tests {
         crate::testutil::write_stub(&stub, "#!/bin/sh\nprintf '%s' '{\"loggedIn\":false}'\n");
         let key: crate::service_auth::ApiKeyHandle = Arc::new(std::sync::RwLock::new(None));
         login_probe_tick(
+            &pool,
             &readiness,
             stub.to_str().unwrap(),
             tmp.path(),
@@ -3013,6 +3029,7 @@ mod tests {
 
         crate::testutil::write_stub(&stub, "#!/bin/sh\nprintf '%s' '{\"loggedIn\":true}'\n");
         login_probe_tick(
+            &pool,
             &readiness,
             stub.to_str().unwrap(),
             tmp.path(),
@@ -3028,6 +3045,7 @@ mod tests {
     /// does not validate an external key.
     #[tokio::test]
     async fn login_probe_tick_never_clears_an_api_key_sourced_trip() {
+        let pool = crate::db::test_pool().await;
         let tmp = tempfile::tempdir().unwrap();
         std::fs::write(tmp.path().join(".credentials.json"), "{}").unwrap();
         let readiness = crate::readiness::ReadinessGate::new(tmp.path().to_path_buf(), None);
@@ -3037,6 +3055,7 @@ mod tests {
         let stub = tmp.path().join("claude-stub.sh");
         crate::testutil::write_stub(&stub, "#!/bin/sh\nprintf '%s' '{\"loggedIn\":false}'\n");
         login_probe_tick(
+            &pool,
             &readiness,
             stub.to_str().unwrap(),
             tmp.path(),
@@ -3051,6 +3070,7 @@ mod tests {
 
         crate::testutil::write_stub(&stub, "#!/bin/sh\nprintf '%s' '{\"loggedIn\":true}'\n");
         login_probe_tick(
+            &pool,
             &readiness,
             stub.to_str().unwrap(),
             tmp.path(),
@@ -3069,6 +3089,7 @@ mod tests {
     /// it were ever invoked (no canned behavior needed to prove the skip).
     #[tokio::test]
     async fn login_probe_tick_skips_the_probe_with_no_credential() {
+        let pool = crate::db::test_pool().await;
         let tmp = tempfile::tempdir().unwrap();
         // No `.credentials.json`: the gate reads not-ready for `NoCredential`.
         let readiness = crate::readiness::ReadinessGate::new(tmp.path().to_path_buf(), None);
@@ -3084,6 +3105,7 @@ mod tests {
         // the kind staying `NoCredential` (a probe outcome never sets that
         // kind) with no `login_required` state ever appearing.
         login_probe_tick(
+            &pool,
             &readiness,
             "/nonexistent/claude-binary",
             tmp.path(),
@@ -3101,6 +3123,7 @@ mod tests {
     /// An indeterminate probe outcome (unparseable output) changes nothing.
     #[tokio::test]
     async fn login_probe_tick_leaves_state_unchanged_on_an_indeterminate_outcome() {
+        let pool = crate::db::test_pool().await;
         let tmp = tempfile::tempdir().unwrap();
         std::fs::write(tmp.path().join(".credentials.json"), "{}").unwrap();
         let readiness = crate::readiness::ReadinessGate::new(tmp.path().to_path_buf(), None);
@@ -3109,6 +3132,7 @@ mod tests {
         let key: crate::service_auth::ApiKeyHandle = Arc::new(std::sync::RwLock::new(None));
 
         login_probe_tick(
+            &pool,
             &readiness,
             stub.to_str().unwrap(),
             tmp.path(),

@@ -477,6 +477,11 @@ async fn run_youtrack(ctx: NativeContext<'_>) -> Result<()> {
                 Some(f) => f,
                 None => &job_backend,
             };
+            // SPEC-3.3.27: resolve the repository's visibility before anything is
+            // built from the privacy block, and tell the forge how to write system
+            // references (SPEC-3.3.29).
+            let src = resolve_privacy(&src, forge, &host, &job);
+            attach_ac_criteria(&src, &job_backend, forge, &job);
             // The job writes through the RUN's ledger, so each
             // comment / field write is journalled with `run_id` and the issue
             // key, and any issue this job creates spends the run's ceiling.
@@ -791,6 +796,70 @@ pub async fn reconcile_restart_inflight(
     }
 }
 
+/// SPEC-3.3.27 and SPEC-3.3.29: ask the forge whether the job's repository is
+/// public, store the answer on a copy of `src`, and configure the forge's system
+/// references from the block it selects. A failed check is logged at `warn` with
+/// the repository and cause, recorded as `Unknown` (the public block), and
+/// stated in the start notice.
+fn resolve_privacy(
+    src: &YoutrackSource,
+    forge: &dyn Forge,
+    host: &str,
+    job: &YoutrackJob,
+) -> YoutrackSource {
+    let visibility = match crate::blocking::in_place(|| forge.repo_visibility(host, &job.repo_path))
+    {
+        Ok(v) => v,
+        Err(e) => {
+            warn!(key = %job.key, host, repo = %job.repo_path, error = %e, "repository visibility check failed; using the public privacy block (SPEC-3.3.27)");
+            crate::action::RepoVisibility::Unknown
+        }
+    };
+    let mut resolved = src.clone();
+    resolved.repo_visibility = visibility;
+    forge.set_system_references(provider::SystemRefs::Managed {
+        issue_key: job.key.clone(),
+        write: resolved.privacy_block().include_system_references,
+        ac_criteria: None,
+    });
+    resolved
+}
+
+/// SPEC-3.3.30: read the issue's acceptance criteria at the start of the run
+/// for the PR checklist, when the selected privacy block has `include_ac`.
+fn attach_ac_criteria(
+    src: &YoutrackSource,
+    tracker: &dyn IssueTracker,
+    forge: &dyn Forge,
+    job: &YoutrackJob,
+) {
+    if !src.privacy_block().include_ac {
+        return;
+    }
+    let criteria = match crate::blocking::in_place(|| tracker.inspect_issue(&job.key)) {
+        Ok(issue) => match crate::ac_checklist::parse_criteria(&issue.description) {
+            Some(c) => c,
+            None => {
+                info!(key = %job.key, "the issue has no Acceptance criteria heading; the checklist lists only the agent's own items (SPEC-3.3.30)");
+                Vec::new()
+            }
+        },
+        Err(e) => {
+            warn!(key = %job.key, error = %e, "reading the issue for its acceptance criteria failed; the PR body carries no checklist (SPEC-3.3.30)");
+            return;
+        }
+    };
+    forge.set_ac_criteria(Some(criteria));
+}
+
+/// SPEC-3.3.30: the prompt paragraph that names the checklist file.
+fn ac_checklist_step(workdir: &Path) -> String {
+    format!(
+        "\n\nAcceptance checklist: before you finish, write the file {path} as a Markdown task list, one line per item: '- [x] <text>' when the item is done and verified, '- [ ] <text>' when it is not. Include every acceptance criterion of this issue, copying its text exactly, and add one line for each further item you found necessary. If the file already exists, update it in place. Do not commit this file; the runner renders it into the PR description.",
+        path = workdir.join(crate::ac_checklist::AC_CHECKLIST_FILE).display()
+    )
+}
+
 /// Make a job key safe as a single path component for the per-job credential
 /// dir (issue ids like `MX-16` are already safe; defensively strip separators).
 fn sanitize_key(key: &str) -> String {
@@ -971,11 +1040,9 @@ pub async fn reconcile_stuck_working_with_peers(
             continue;
         }
 
-        let inflight: std::collections::HashSet<String> = match state::action_inflight_keys(
-            pool,
-            action_name,
-        )
-        .await
+        // SPEC-3.12.3: the list above spans every action, so a run of ANY action backs an issue.
+        let inflight: std::collections::HashSet<String> = match state::open_inflight_keys(pool)
+            .await
         {
             Ok(keys) => keys.into_iter().collect(),
             Err(e) => {
@@ -993,7 +1060,11 @@ pub async fn reconcile_stuck_working_with_peers(
                 info!(action = %action_name, key = %key, "stuck-working sweep: Working and backed by a live run; left alone");
                 continue;
             }
-            if let Some(peer) = peer_in_flight.get(&(action_name.to_string(), key.to_string())) {
+            // SPEC-3.17.7: a peer listing the key under any action backs it.
+            if let Some(peer) = peer_in_flight
+                .iter()
+                .find_map(|((_, k), peer)| (k == key).then_some(peer))
+            {
                 info!(action = %action_name, key = %key, peer = %peer, "stuck-working sweep: Working and listed in flight by a reachable peer; left alone");
                 continue;
             }
@@ -1014,7 +1085,7 @@ pub async fn reconcile_stuck_working_with_peers(
                     continue;
                 }
             }
-            match state::action_inflight_keys(pool, action_name).await {
+            match state::open_inflight_keys(pool).await {
                 Ok(keys) if keys.iter().any(|k| k == key) => {
                     info!(action = %action_name, key = %key, "stuck-working sweep: a run picked the issue up during the sweep; left alone");
                     continue;
@@ -1032,7 +1103,11 @@ pub async fn reconcile_stuck_working_with_peers(
             // see. Leave it alone until the window passes; a genuine stranded
             // issue is still corrected once it does, and a crash of THIS
             // daemon is still corrected immediately by the startup reconcile.
-            match backend.field_changed_at(key, &src.custom_field, &src.states.working) {
+            let changed_at = match backend.field_changed_at(
+                key,
+                &src.custom_field,
+                &src.states.working,
+            ) {
                 Ok(Some(changed_at)) => {
                     let age = chrono::Utc::now().signed_duration_since(changed_at);
                     let window =
@@ -1047,13 +1122,14 @@ pub async fn reconcile_stuck_working_with_peers(
                         );
                         continue;
                     }
+                    Some(changed_at)
                 }
-                Ok(None) => {}
+                Ok(None) => None,
                 Err(e) => {
                     error!(action = %action_name, key = %key, error = %e, "stuck-working sweep: reading the Working change time failed; key left on Working until the next tick");
                     continue;
                 }
-            }
+            };
 
             let attempts = match state::attempts_get(pool, action_name, key).await {
                 Ok(a) => a,
@@ -1092,12 +1168,31 @@ pub async fn reconcile_stuck_working_with_peers(
                 error!(action = %action_name, key = %key, error = %e, "stuck-working sweep: correction write failed; key left on Working until the next tick");
                 continue;
             }
-            warn!(action = %action_name, key = %key, target = %target, "stuck-working sweep: corrected an issue stranded on Working with no live run backing it");
+            // SPEC-3.12.3 evidence: action name, RFC 3339 timestamp (or
+            // "none recorded"), and two counts, none of which can hold a
+            // credential, so this correction's warn line and run_events
+            // message are safe to leave unredacted.
+            let changed_at_display = changed_at
+                .map(|t| t.to_rfc3339())
+                .unwrap_or_else(|| "none recorded".to_string());
+            let window_secs = owner_window.as_secs();
+            warn!(
+                action = %action_name,
+                key = %key,
+                target = %target,
+                changed_at = %changed_at_display,
+                window_secs = window_secs,
+                attempts = attempts,
+                max_attempts = max_attempts_per_key,
+                "stuck-working sweep: corrected an issue stranded on Working with no live run backing it"
+            );
 
             let event = state::InputEvent {
                 level: "warn".into(),
                 context: Some(STUCK_WORKING_SWEEP_CONTEXT.into()),
-                message: format!("{key}: moved off Working (no live run) to {target}"),
+                message: format!(
+                    "{key}: moved off Working (no live run) to {target} (swept by {action_name}; Working since {changed_at_display}; window {window_secs}s; attempt {attempts} of {max_attempts_per_key})"
+                ),
             };
             if let Err(e) =
                 state::run_events_record(pool, action_name, &state::now_iso(), &[event]).await
@@ -1825,6 +1920,14 @@ async fn process_job(
             &expected,
             Some(&progress),
         );
+        // SPEC-3.3.27: a failed visibility check is stated in the first comment.
+        let body = if src.repo_visibility == crate::action::RepoVisibility::Unknown {
+            format!(
+                "{body}\n\nRepository visibility could not be determined; the public privacy block is in use."
+            )
+        } else {
+            body
+        };
         let body = crate::run_footer::append_job(
             &body,
             crate::run_footer::resolved_public_url().as_deref(),
@@ -1945,8 +2048,7 @@ async fn process_job(
     // stays `None` for them, which `finalize` treats as "nothing rejected".
     let mut checkpoint_rejected: Option<String> = None;
     // Set only when the checkpoint watcher found (or failed to
-    // rule out) a bare tracker key before a push, on a `repo_tracker_refs:
-    // false` action. Distinct from `checkpoint_rejected`: this forces
+    // rule out) a bare tracker key before a push, under `remove_private_references`. Distinct from `checkpoint_rejected`: this forces
     // `finalize_with_steps` to abort to Needs Review rather than falling
     // through to the ordinary outcome table.
     let mut tracker_key_hit: Option<String> = None;
@@ -2081,7 +2183,8 @@ async fn process_job(
                         started_wall,
                         &recorder,
                         stage,
-                        !src.repo_tracker_refs,
+                        src.privacy_block().remove_private_references,
+                        src.privacy_block().include_system_references,
                         cancel,
                         peers,
                     )
@@ -2309,7 +2412,12 @@ async fn process_job(
         // SPEC-3.14.1 through SPEC-3.14.9: the `review` runner-owned step, recorded below once this
         // attempt is known to count.
         let review_end = chrono::Utc::now();
-        let review_ok = matches!(outcome, ReviewOutcome::Pass(_));
+        let verdict = match &outcome {
+            ReviewOutcome::Pass(_) => crate::attempt_steps::ReviewVerdict::Pass,
+            ReviewOutcome::Fail(_) => crate::attempt_steps::ReviewVerdict::Fail,
+            ReviewOutcome::NoVerdict(_) => crate::attempt_steps::ReviewVerdict::NoVerdict,
+        };
+        let review_ok = verdict == crate::attempt_steps::ReviewVerdict::Pass;
         // The `review` row, written the moment the review ends.
         recorder
             .lock()
@@ -2321,7 +2429,7 @@ async fn process_job(
                 review_step_start,
                 review_end,
                 review_ok,
-                None,
+                Some(verdict.as_str()),
             )
             .await;
         for review_result in &review_results {
@@ -2405,6 +2513,7 @@ async fn process_job(
                 started_at: start,
                 ended_at: end,
                 ok,
+                detail: None,
             });
         };
         // The clone, checkpoint and review rows are already stored
@@ -2453,6 +2562,7 @@ async fn process_job(
                 started_at: s.start,
                 ended_at: s.end,
                 ok: s.ok,
+                detail: s.detail.map(str::to_string),
             });
         }
         rows.sort_by_key(|r| (r.attempt, r.started_at));
@@ -2490,6 +2600,22 @@ async fn process_job(
     // needs-review marker, takes the ordinary closed outcome table.
     let split_finalize =
         split_only.filter(|_| claude_result.ok && !workdir_path.join(NEEDS_REVIEW_MARKER).exists());
+    // SPEC-3.12.11: a failed read is logged and this attempt's failure is then
+    // treated as not a repeat, which is the ordinary re-queue behaviour.
+    let previous_failure = match crate::attempt_failures::previous(
+        pool,
+        &action.name,
+        key,
+        attempts + 1,
+    )
+    .await
+    {
+        Ok(p) => p,
+        Err(e) => {
+            tracing::error!(key = %key, error = %e, "reading the previous attempt's failure record failed; this failure is treated as not a repeat");
+            None
+        }
+    };
     let finalize_res = crate::blocking::in_place(|| {
         if let Some(minutes) = split_finalize {
             return finalize_split(
@@ -2536,9 +2662,34 @@ async fn process_job(
             &gate_event_sink,
             precomputed_gate,
             &step_sink,
+            previous_failure.as_ref(),
         )
     });
     crate::progress_list::clear_context(key);
+    // SPEC-3.12.11: keep this attempt's push or PR-create failure for the next one.
+    if let Ok(
+        Finalized::Failed {
+            cause,
+            pr_step: Some(step),
+            ..
+        }
+        | Finalized::RepeatedFailure {
+            cause,
+            pr_step: step,
+            ..
+        },
+    ) = &finalize_res
+    {
+        let failure = crate::attempt_failures::AttemptFailure {
+            attempt: attempts + 1,
+            path: (*step).to_string(),
+            cause: cause.clone(),
+            tip_sha: crate::blocking::in_place(|| git_head_sha(&workdir_path)),
+        };
+        if let Err(e) = crate::attempt_failures::record(pool, &action.name, key, &failure).await {
+            tracing::error!(key = %key, error = %e, "recording this attempt's failure failed; the next attempt cannot match it as a repeat");
+        }
+    }
     // ---- record a newly opened PR against its issue ----
     // Only for a fresh PR (`resume` is `None`): a resumed job's PR is already
     // recorded, and re-inserting it would collide with the store's
@@ -3313,7 +3464,7 @@ struct CheckpointOutcome {
     /// caller can carve them out of the derived steps they fall inside.
     spans: Vec<(chrono::DateTime<chrono::Utc>, chrono::DateTime<chrono::Utc>)>,
     /// Set, instead of attempting the push, when a
-    /// `repo_tracker_refs: false` action's pre-push scan found a bare
+    /// `remove_private_references` run's pre-push scan found a bare
     /// tracker key (or the scan itself failed, treated the same way,
     /// fail-closed) in the branch name or a commit on it. Distinct from
     /// `rejected`, which is purely informational: this field is what tells
@@ -3369,10 +3520,12 @@ fn run_checkpoint_watcher(
     run_started: chrono::DateTime<chrono::Utc>,
     recorder: &tokio::sync::Mutex<crate::attempt_steps::StepRecorder<'_>>,
     stage: &str,
-    // `!src.repo_tracker_refs` at the call site. When set, every
-    // tick scans for a bare tracker key before pushing, and the draft PR
-    // body carries no `#{{key}}` reference.
+    // The run's `remove_private_references`. When set, every tick scans for a
+    // bare tracker key before pushing.
     tracker_free: bool,
+    // The run's `include_system_references`: whether the draft PR body carries
+    // the `#{{key}}` block (SPEC-8.7.6).
+    write_system_refs: bool,
     // Cancelled the instant a tracker-key hit (or scan failure)
     // is found, so `claude.invoke` on the other `thread::scope` leg stops
     // promptly instead of running out the clock after the run is already
@@ -3383,10 +3536,10 @@ fn run_checkpoint_watcher(
 ) -> CheckpointOutcome {
     use std::sync::mpsc::RecvTimeoutError;
     let host = host_only(&job.repo_host);
-    let body = if tracker_free {
-        checkpoint_pr_body_tracker_free()
-    } else {
+    let body = if write_system_refs {
         checkpoint_pr_body(&job.key)
+    } else {
+        checkpoint_pr_body_tracker_free()
     };
     let mut opened: Option<PrResume> = None;
     let mut spans = Vec::new();
@@ -4542,7 +4695,7 @@ pub(crate) fn default_youtrack_prompt() -> String {
         "",
         "Do ONLY local engineering work on code: do NOT push and do NOT open a PR. The runner finalizes the issue after you exit: it opens the PR from your local commits and sets the AI Agent field based on the run outcome.",
         "",
-        "Never edit a specification document: `docs/specification.md`, `docs/standards.md`, or any other profile specification document in this repo's clone. A specification requirement is decided by a person first, on the long-lived `specification` branch, and merged to the default branch before any implementing change starts. If an acceptance criterion depends on a specification id that is missing or wrong, that is not a gap, deferred item, or descoped piece you file as a new issue: stop, edit neither document, and record the gap in a comment on {{key}} for a person to decide.",
+        "Never edit a specification document: `docs/specification.md`, `docs/standards.md`, or any other profile specification document in this repo's clone. A specification requirement is decided by a person first, on the long-lived `specification` branch, and merged to the default branch before any implementing change starts. If an acceptance criterion depends on a specification id that is missing or wrong, that is not a gap, deferred item, or descoped piece you file as a new issue: stop, edit neither document, and record the gap in a comment on {{key}} for a person to decide. To read a requirement, or to check whether a specification id exists, read the document on the default branch of `origin`, not the working tree, which is branched from the develop branch and can lag it: run `git fetch origin`, then `git show origin/main:docs/specification.md`. The same applies to `docs/standards.md`, `docs/profile-specification.md` and `docs/profile-standards.md`; a profile document may instead live in the `common` submodule (run `git -C common fetch origin`, then `git -C common show origin/main:docs/<file>`). An id present on `origin/main` exists even when your checkout lacks it. Stop only when the id is absent from `origin/main`.",
         "",
         "YouTrack writes. You MAY do exactly the following, and nothing else:",
         "- Read anything the token can see, across every project: 'yt list --query=...', 'yt search', 'yt issue inspect <KEY>', 'yt project list' / 'yt project show' / 'yt project vcs list'.",
@@ -4563,16 +4716,14 @@ pub(crate) fn default_youtrack_prompt() -> String {
         "1. Run 'yt issue inspect {{key}}' to read the full description, acceptance criteria and every comment. Then decide, before you change any code, whether you can finish and verify ALL of it before the deadline. If you cannot, do not start: take the blocker path below immediately, with a reason that begins 'Task too large:', says why, proposes a split of {{key}} into PR-sized pieces (one line per piece naming the acceptance criteria it would own), and ends with the question 'Split {{key}} as proposed?'. If you can, commit to finishing: from this point the only ways to end the run are completing every acceptance criterion with evidence (step 8), the blocker path for a real blocker, or the no-code path. Running short on time is never a reason to stop; keep working until you are done or the runner kills the run, because your committed work is kept either way.",
         "2. If any acceptance criterion depends on another issue, repo, endpoint, or symbol, verify that dependency exists in the source of truth NOW, before writing code: read the actual file, query the endpoint, or grep for the symbol on the current default branch. Do NOT trust another issue's Done or Resolved state - an issue marked Done may not have shipped its code. If the depended-on artifact is missing or contradicts this issue, take the blocker path below instead of building against it.",
         "3. If {{existing_branch}} is empty, create a feature branch off the default branch (name it for the change, e.g. 'fix/...', 'feat/...', 'chore/...'). If {{existing_branch}} is NOT empty, that branch is already checked out here with its open PR at {{existing_pr_url}}: this issue was re-queued onto its own existing PR, so run 'yt issue inspect {{key}}' and read the newest comments for what needs fixing, ALSO read that PR's own comments (a prior timed-out run may have left one explaining what it salvaged and why, e.g. a draft PR opened from uncommitted work at kill time, or a separate fresh-context review session may have left one listing findings that kept the PR a draft), then fix it on this SAME branch - do not create another branch or PR. Either way, do ALL work on that branch and leave it checked out as HEAD when you stop. Never run 'git checkout main' / 'git switch main' or otherwise move HEAD off the feature branch: the runner opens the PR from whatever branch is checked out, so switching back to 'main' strands your work on the unpushed branch and produces an empty PR.",
-        "4. Make the minimum change required to satisfy the acceptance criteria, in coherent layers (for example schema, model, API, UI, docs). After each layer, make a local commit whose body ends with the bare '#{{key}}' reference, so a kill leaves committed progress instead of none; the final commit still carries the full PR-description format from step 7 and stays the branch tip. The runner pushes your commits as WIP checkpoints automatically every 60 seconds while you work, from whatever feature branch is checked out, and opens a draft PR from the first one - this is not something you do, and a checkpoint landing is not a stopping point or a reason to wrap up early; keep working exactly as step 1 describes until you are done, blocked, or killed. Because of those checkpoint pushes, a commit on this branch may already be on the remote before you notice a mistake in it: never run 'git reset', 'git commit --amend', 'git rebase', 'git filter-branch', or any force push on this branch to fix it - any of those rewrites history the runner has already published and orphans the checkpoint. Fix a mistake, including a wrong commit message, with a new commit on top instead.",
-        "5. Test discipline: while iterating, run only the targeted tests for the code you just changed (the repo's single-test or single-binary form), not the full suite. Run the repo's full check suite (the repo's 'just pre-push' recipe when it exists, else 'just check', else the repo's documented checks) exactly once, after formatting and lint are clean and the work is complete. Never re-run a long command only to read its output again: capture it to a file outside {{workdir}} the first time and read the file. If a long command fails in a way that needs a fix, re-run only what failed until it is green, then run the full check suite once more. HARD RULE: run every long command in the FOREGROUND and wait for it inline. Do NOT background a build, check, or watch and poll/wait on it across turns. Leave NO background task running when you end your turn: any lingering background process keeps the run's process group alive and will get the whole run timeout-killed (exit 124) even after the functional work is complete - that is what blew the run timeout previously. Kill or wait out every spawned background job before you stop. This is enforced, not just requested: the runner starts every session with background tasks disabled and the 'Monitor' / 'ScheduleWakeup' tools disallowed, so a turn that ends still waiting on either is never finalized as a success. The `Bash` tool itself kills a foreground command at its own timeout, so pass an explicit `timeout` for a command you know will run long. A timeout kill (exit 143, \"Command timed out\") means the command was interrupted, not that it failed or passed: never re-run it identical, raise the `timeout` or run only the part that was cut off. The runner itself re-runs the repository's own pre-push entrypoint (`just pre-push`, else `just check`) in the clone after this attempt finishes and before recording it as successful (SPEC-3.3.20 through SPEC-3.3.25): it does not trust this report, so a report that checks passed must name the exact command you ran, and a failing check still needs fixing here rather than left for the gate to catch.",
-        "6. Immediately before your final commit, re-run 'yt issue inspect {{key}}' and compare its description, acceptance criteria, and every comment against what step 1 (or step 3's resume read) showed. If nothing changed, continue to the commit. If anything changed, treat the latest text as authoritative: make the additional changes it requires, re-run the check suite (step 5) to green, and only then commit. If you already made a commit before reaching this step, this re-read still happens before the LAST commit: any further commits made after it are the final ones. If the new text makes the work unsafe, contradictory, or ambiguous, take the blocker path below instead of committing.",
-        "7. The runner uses this commit's SUBJECT as the PR title and its body as the PR description (if you make more than one commit, the LAST commit carries both, since the runner reads only the branch tip). The subject is a SEPARATE line from the body, not the body's first heading: write one short imperative line (about 72 characters or fewer, no leading '#', not a Markdown heading like '## Summary') that names the change itself, e.g. 'Fix the off-by-one in the retry budget'; confirm it with 'git log -1 --format=%s' before you stop - if that prints a Markdown heading, a bare issue reference, or anything else that is not a one-line summary of the change, the commit is wrong and the runner will refuse to open the PR from it. The body (what 'git log -1 --format=%b' prints) is the PR description; it joins any hard-wrapped prose lines back together before posting it, but do not rely on that, write it in exactly this format, in order: (a) '## Before this PR is merged' as the FIRST section, but ONLY when the change has a human prerequisite for merging (a secret, a grant, a deploy step, a dependency PR) - name the exact action, identifier and owner; omit the section entirely when there is none, no empty heading and no 'None'. (b) The description of the change under Markdown ATX headings, in order '## Summary', then '## Changes', then '## Verification'; omit a section with nothing to say rather than leaving it empty. (c) Every paragraph and every list item on ONE line, however long - newlines only between paragraphs, between list items, and inside fenced code blocks; never hard-wrap prose. (d) The last block of the body is the bare issue reference alone, '#<KEY>-N' on its own line with nothing before or after it on that line and no line after it; a 'Co-Authored-By:' trailer, when you add one, goes BELOW it as its own block, separated from the reference by one blank line, and never on the line directly above the reference or inside the reference block. If the commit owns more than one issue, put each '#<KEY>-N' on its own line in the one reference block, with the single attribution trailer below that block after a blank line. The reference is always bare; no linking word of any kind precedes it, in any case, anywhere in the body. NO 'State ...' command after the reference. Example of the tail:",
+        "4. Make the minimum change required to satisfy the acceptance criteria, in coherent layers (for example schema, model, API, UI, docs). After each layer, make a local commit with a plain commit message describing only the change itself, so a kill leaves committed progress instead of none; the final commit still carries the full PR-description format from step 7 and stays the branch tip. The runner pushes your commits as WIP checkpoints automatically every 60 seconds while you work, from whatever feature branch is checked out, and opens a draft PR from the first one - this is not something you do, and a checkpoint landing is not a stopping point or a reason to wrap up early; keep working exactly as step 1 describes until you are done, blocked, or killed. Because of those checkpoint pushes, a commit on this branch may already be on the remote before you notice a mistake in it: never run 'git reset', 'git commit --amend', 'git rebase', 'git filter-branch', or any force push on this branch to fix it - any of those rewrites history the runner has already published and orphans the checkpoint. Fix a mistake, including a wrong commit message, with a new commit on top instead.",
+        "5. Test discipline: while iterating, run only the targeted tests for the code you just changed (the repo's single-test or single-binary form), not the full suite. When the repo has a 'pre-push' recipe (for example 'just pre-push'), run it exactly once, after formatting and lint are clean and the work is complete, and do NOT also run 'just check', 'cargo test', 'cargo clippy', or any other suite, linter, or type check that the 'pre-push' recipe, the repo's git hooks, or CI already run: the full build, clippy, and test run belongs to CI. When there is no 'pre-push' recipe, fall back to running the repo's full check suite ('just check', else the repo's documented checks) exactly once, after formatting and lint are clean and the work is complete. Never re-run a long command only to read its output again: capture it to a file outside {{workdir}} the first time and read the file. If a long command fails in a way that needs a fix, re-run only what failed until it is green, then run the full check suite once more. HARD RULE: run every long command in the FOREGROUND and wait for it inline. Do NOT background a build, check, or watch and poll/wait on it across turns. Leave NO background task running when you end your turn: any lingering background process keeps the run's process group alive and will get the whole run timeout-killed (exit 124) even after the functional work is complete - that is what blew the run timeout previously. Kill or wait out every spawned background job before you stop. This is enforced, not just requested: the runner starts every session with background tasks disabled and the 'Monitor' / 'ScheduleWakeup' tools disallowed, so a turn that ends still waiting on either is never finalized as a success. The `Bash` tool itself kills a foreground command at its own timeout, so pass an explicit `timeout` for a command you know will run long. A timeout kill (exit 143, \"Command timed out\") means the command was interrupted, not that it failed or passed: never re-run it identical, raise the `timeout` or run only the part that was cut off. The runner itself re-runs the repository's own pre-push entrypoint (`just pre-push`, else `just check`) in the clone after this attempt finishes and before recording it as successful (SPEC-3.3.20 through SPEC-3.3.25): it does not trust this report, so the '## Verification' section in your final commit must name the exact command you ran and, when a 'pre-push' recipe exists, say the full build, clippy, and test run is left to CI; a failing check still needs fixing here rather than left for the gate to catch.",
+        "6. Immediately before your final commit, re-run 'yt issue inspect {{key}}' and compare its description, acceptance criteria, and every comment against what step 1 (or step 3's resume read) showed. If nothing changed, continue to the commit. If anything changed, treat the latest text as authoritative: make the additional changes it requires, re-run the step 5 command to green, and only then commit. If you already made a commit before reaching this step, this re-read still happens before the LAST commit: any further commits made after it are the final ones. If the new text makes the work unsafe, contradictory, or ambiguous, take the blocker path below instead of committing.",
+        "7. The runner uses this commit's SUBJECT as the PR title and its body as the PR description (if you make more than one commit, the LAST commit carries both, since the runner reads only the branch tip). The subject is a SEPARATE line from the body, not the body's first heading: write one short imperative line (about 72 characters or fewer, no leading '#', not a Markdown heading like '## Summary') that names the change itself, e.g. 'Fix the off-by-one in the retry budget'; confirm it with 'git log -1 --format=%s' before you stop - if that prints a Markdown heading, a bare issue reference, or anything else that is not a one-line summary of the change, the commit is wrong and the runner will refuse to open the PR from it. The body (what 'git log -1 --format=%b' prints) is the PR description; it joins any hard-wrapped prose lines back together before posting it, but do not rely on that, write it in exactly this format, in order: (a) '## Before this PR is merged' as the FIRST section, but ONLY when the change has a human prerequisite for merging (a secret, a grant, a deploy step, a dependency PR) - name the exact action, identifier and owner; omit the section entirely when there is none, no empty heading and no 'None'. (b) The description of the change under Markdown ATX headings, in order '## Summary', then '## Changes', then '## Verification'; omit a section with nothing to say rather than leaving it empty. The '## Verification' section names the exact command you actually ran in step 5, never a different or heavier one, and says the full build, clippy, and test run is left to CI (`SPEC-3.3.23`). (c) Every paragraph and every list item on ONE line, however long - newlines only between paragraphs, between list items, and inside fenced code blocks; never hard-wrap prose. (d) Nothing after the last section: the body ends with the '## Verification' (or last non-empty) section and carries no issue reference, because the runner adds the issue reference itself. A 'Co-Authored-By:' trailer, when you add one, is the only thing allowed after the last section, as its own block separated by one blank line. Example of the tail:",
         "     ## Verification",
         "",
-        "     `just check` passes.",
-        "",
-        "     #{{key}}",
-        "   Write the message to a file OUTSIDE {{workdir}} and commit with 'git commit --cleanup=verbatim --file <message-file>', so the '##' headings and the '#{{key}}' line survive verbatim. This links the PR to the issue in YouTrack without transitioning it. Do NOT write 'State Done' - the issue must stay In Progress until a human merges the PR.",
+        "     `just pre-push` passed; the full build and test suite is left to CI.",
+        "   Write the message to a file OUTSIDE {{workdir}} and commit with 'git commit --cleanup=verbatim --file <message-file>', so the '##' headings survive verbatim. Do NOT write 'State Done' - the issue must stay In Progress until a human merges the PR.",
         "8. Verify completion against the acceptance criteria before stopping. Re-read each criterion and state the concrete evidence that it is met: the file:line you changed, the command and its output, or the test that now passes. For any criterion that REMOVES or DELETES something, prove absence with a search (grep for the symbol or file) and confirm zero hits - never assert a removal you have not grep-verified - and add or extend a test or CI guard that fails if it reappears, so the removal is enforced mechanically. A green check suite is necessary but NOT sufficient: green checks do not prove the acceptance criteria are met. If you cannot produce objective evidence for EVERY criterion, you have NOT completed the issue - take the blocker path below instead of stopping as done. Ending the run as done while any acceptance criterion lacks objective evidence is forbidden.",
         "9. Stop. Do not push and do not open a PR; beyond the YouTrack writes permitted above, do not touch the tracker. The runner opens the PR from your commits and transitions the issue.",
         "",
@@ -4596,13 +4747,11 @@ pub(crate) fn default_youtrack_prompt() -> String {
     .join("\n")
 }
 
-/// [`default_youtrack_prompt`] for a `repo_tracker_refs: false`
-/// action, whose target repo is public. Identical except for the two steps
-/// that otherwise put the tracker key into repo text: step 4's commit
-/// message (no bare `#{{key}}` reference, and an explicit ban on any
+/// [`default_youtrack_prompt`] for a run whose privacy block has
+/// `remove_private_references` (SPEC-3.3.28). Identical except for the ban
+/// paragraph and the wording of steps 3 and 4: an explicit ban on any
 /// tracker key / internal hostname / local path / person's name / realistic
-/// secret anywhere in the branch name or a commit message) and step 7's PR
-/// body (no trailing bare issue-reference block). The runner scans the
+/// secret anywhere in the branch name or a commit message. The runner scans the
 /// branch name and every commit on it before every push (the periodic
 /// checkpoint push and the final PR open) and aborts the run, parking the
 /// issue Needs Review, on any hit - this prompt exists so a well-behaved
@@ -4623,7 +4772,7 @@ pub(crate) fn default_youtrack_prompt_tracker_free() -> String {
         "",
         "Do ONLY local engineering work on code: do NOT push and do NOT open a PR. The runner finalizes the issue after you exit: it opens the PR from your local commits and sets the AI Agent field based on the run outcome.",
         "",
-        "Never edit a specification document: `docs/specification.md`, `docs/standards.md`, or any other profile specification document in this repo's clone. A specification requirement is decided by a person first, on the long-lived `specification` branch, and merged to the default branch before any implementing change starts. If an acceptance criterion depends on a specification id that is missing or wrong, that is not a gap, deferred item, or descoped piece you file as a new issue: stop, edit neither document, and record the gap in a comment on {{key}} for a person to decide.",
+        "Never edit a specification document: `docs/specification.md`, `docs/standards.md`, or any other profile specification document in this repo's clone. A specification requirement is decided by a person first, on the long-lived `specification` branch, and merged to the default branch before any implementing change starts. If an acceptance criterion depends on a specification id that is missing or wrong, that is not a gap, deferred item, or descoped piece you file as a new issue: stop, edit neither document, and record the gap in a comment on {{key}} for a person to decide. To read a requirement, or to check whether a specification id exists, read the document on the default branch of `origin`, not the working tree, which is branched from the develop branch and can lag it: run `git fetch origin`, then `git show origin/main:docs/specification.md`. The same applies to `docs/standards.md`, `docs/profile-specification.md` and `docs/profile-standards.md`; a profile document may instead live in the `common` submodule (run `git -C common fetch origin`, then `git -C common show origin/main:docs/<file>`). An id present on `origin/main` exists even when your checkout lacks it. Stop only when the id is absent from `origin/main`.",
         "",
         "YouTrack writes. You MAY do exactly the following, and nothing else:",
         "- Read anything the token can see, across every project: 'yt list --query=...', 'yt search', 'yt issue inspect <KEY>', 'yt project list' / 'yt project show' / 'yt project vcs list'.",
@@ -4645,12 +4794,12 @@ pub(crate) fn default_youtrack_prompt_tracker_free() -> String {
         "2. If any acceptance criterion depends on another issue, repo, endpoint, or symbol, verify that dependency exists in the source of truth NOW, before writing code: read the actual file, query the endpoint, or grep for the symbol on the current default branch. Do NOT trust another issue's Done or Resolved state - an issue marked Done may not have shipped its code. If the depended-on artifact is missing or contradicts this issue, take the blocker path below instead of building against it.",
         "3. If {{existing_branch}} is empty, create a feature branch off the default branch, named only for the change itself (e.g. 'fix/redact-log-output', 'feat/add-export-button', 'chore/bump-deps') - never include {{key}} or any other tracker key in the branch name, per the ban above. If {{existing_branch}} is NOT empty, that branch is already checked out here with its open PR at {{existing_pr_url}}: this issue was re-queued onto its own existing PR, so run 'yt issue inspect {{key}}' and read the newest comments for what needs fixing, ALSO read that PR's own comments (a prior timed-out run may have left one explaining what it salvaged and why, e.g. a draft PR opened from uncommitted work at kill time, or a separate fresh-context review session may have left one listing findings that kept the PR a draft), then fix it on this SAME branch - do not create another branch or PR. Either way, do ALL work on that branch and leave it checked out as HEAD when you stop. Never run 'git checkout main' / 'git switch main' or otherwise move HEAD off the feature branch: the runner opens the PR from whatever branch is checked out, so switching back to 'main' strands your work on the unpushed branch and produces an empty PR.",
         "4. Make the minimum change required to satisfy the acceptance criteria, in coherent layers (for example schema, model, API, UI, docs). After each layer, make a local commit with a plain commit message describing only the change itself - no bare issue reference, no tracker key, no internal hostname, local path, person's name, or realistic-looking secret anywhere in the subject or body, per the ban above. The final commit still carries the full PR-description format from step 7 and stays the branch tip. The runner pushes your commits as WIP checkpoints automatically every 60 seconds while you work, from whatever feature branch is checked out, and opens a draft PR from the first one that passes its tracker-key scan - this is not something you do, and a checkpoint landing is not a stopping point or a reason to wrap up early; keep working exactly as step 1 describes until you are done, blocked, or killed. Because of those checkpoint pushes, a commit on this branch may already be on the remote before you notice a mistake in it: never run 'git reset', 'git commit --amend', 'git rebase', 'git filter-branch', or any force push on this branch to fix it - any of those rewrites history the runner has already published and orphans the checkpoint. Fix a mistake, including a wrong commit message, with a new commit on top instead.",
-        "5. Test discipline: while iterating, run only the targeted tests for the code you just changed (the repo's single-test or single-binary form), not the full suite. Run the repo's full check suite (the repo's 'just pre-push' recipe when it exists, else 'just check', else the repo's documented checks) exactly once, after formatting and lint are clean and the work is complete. Never re-run a long command only to read its output again: capture it to a file outside {{workdir}} the first time and read the file. If a long command fails in a way that needs a fix, re-run only what failed until it is green, then run the full check suite once more. HARD RULE: run every long command in the FOREGROUND and wait for it inline. Do NOT background a build, check, or watch and poll/wait on it across turns. Leave NO background task running when you end your turn: any lingering background process keeps the run's process group alive and will get the whole run timeout-killed (exit 124) even after the functional work is complete - that is what blew the run timeout previously. Kill or wait out every spawned background job before you stop. This is enforced, not just requested: the runner starts every session with background tasks disabled and the 'Monitor' / 'ScheduleWakeup' tools disallowed, so a turn that ends still waiting on either is never finalized as a success. The `Bash` tool itself kills a foreground command at its own timeout, so pass an explicit `timeout` for a command you know will run long. A timeout kill (exit 143, \"Command timed out\") means the command was interrupted, not that it failed or passed: never re-run it identical, raise the `timeout` or run only the part that was cut off. The runner itself re-runs the repository's own pre-push entrypoint (`just pre-push`, else `just check`) in the clone after this attempt finishes and before recording it as successful (SPEC-3.3.20 through SPEC-3.3.25): it does not trust this report, so a report that checks passed must name the exact command you ran, and a failing check still needs fixing here rather than left for the gate to catch.",
-        "6. Immediately before your final commit, re-run 'yt issue inspect {{key}}' and compare its description, acceptance criteria, and every comment against what step 1 (or step 3's resume read) showed. If nothing changed, continue to the commit. If anything changed, treat the latest text as authoritative: make the additional changes it requires, re-run the check suite (step 5) to green, and only then commit. If you already made a commit before reaching this step, this re-read still happens before the LAST commit: any further commits made after it are the final ones. If the new text makes the work unsafe, contradictory, or ambiguous, take the blocker path below instead of committing.",
-        "7. The runner uses this commit's SUBJECT as the PR title and its body as the PR description (if you make more than one commit, the LAST commit carries both, since the runner reads only the branch tip). The subject is a SEPARATE line from the body, not the body's first heading: write one short imperative line (about 72 characters or fewer, no leading '#', not a Markdown heading like '## Summary') that names the change itself, e.g. 'Fix the off-by-one in the retry budget'; confirm it with 'git log -1 --format=%s' before you stop - if that prints a Markdown heading, a bare issue reference, or anything else that is not a one-line summary of the change, the commit is wrong and the runner will refuse to open the PR from it. The body (what 'git log -1 --format=%b' prints) is the PR description; it joins any hard-wrapped prose lines back together before posting it, but do not rely on that, write it in exactly this format, in order: (a) '## Before this PR is merged' as the FIRST section, but ONLY when the change has a human prerequisite for merging (a secret, a grant, a deploy step, a dependency PR) - name the exact action, identifier and owner; omit the section entirely when there is none, no empty heading and no 'None'. (b) The description of the change under Markdown ATX headings, in order '## Summary', then '## Changes', then '## Verification'; omit a section with nothing to say rather than leaving it empty. (c) Every paragraph and every list item on ONE line, however long - newlines only between paragraphs, between list items, and inside fenced code blocks; never hard-wrap prose. (d) Nothing after the last section: unlike a repo where the key may appear, this body ends with the '## Verification' (or last non-empty) section and carries NO bare issue reference, no '#<KEY>-N' anywhere, and no linking word toward {{key}} or any other tracker key, anywhere in the subject or body - the runner links {{key}} to this PR itself, through its own YouTrack comment, not through repo text. A 'Co-Authored-By:' trailer, when you add one, is the only thing allowed after the last section, as its own block separated by one blank line. Example of the tail:",
+        "5. Test discipline: while iterating, run only the targeted tests for the code you just changed (the repo's single-test or single-binary form), not the full suite. When the repo has a 'pre-push' recipe (for example 'just pre-push'), run it exactly once, after formatting and lint are clean and the work is complete, and do NOT also run 'just check', 'cargo test', 'cargo clippy', or any other suite, linter, or type check that the 'pre-push' recipe, the repo's git hooks, or CI already run: the full build, clippy, and test run belongs to CI. When there is no 'pre-push' recipe, fall back to running the repo's full check suite ('just check', else the repo's documented checks) exactly once, after formatting and lint are clean and the work is complete. Never re-run a long command only to read its output again: capture it to a file outside {{workdir}} the first time and read the file. If a long command fails in a way that needs a fix, re-run only what failed until it is green, then run the full check suite once more. HARD RULE: run every long command in the FOREGROUND and wait for it inline. Do NOT background a build, check, or watch and poll/wait on it across turns. Leave NO background task running when you end your turn: any lingering background process keeps the run's process group alive and will get the whole run timeout-killed (exit 124) even after the functional work is complete - that is what blew the run timeout previously. Kill or wait out every spawned background job before you stop. This is enforced, not just requested: the runner starts every session with background tasks disabled and the 'Monitor' / 'ScheduleWakeup' tools disallowed, so a turn that ends still waiting on either is never finalized as a success. The `Bash` tool itself kills a foreground command at its own timeout, so pass an explicit `timeout` for a command you know will run long. A timeout kill (exit 143, \"Command timed out\") means the command was interrupted, not that it failed or passed: never re-run it identical, raise the `timeout` or run only the part that was cut off. The runner itself re-runs the repository's own pre-push entrypoint (`just pre-push`, else `just check`) in the clone after this attempt finishes and before recording it as successful (SPEC-3.3.20 through SPEC-3.3.25): it does not trust this report, so the '## Verification' section in your final commit must name the exact command you ran and, when a 'pre-push' recipe exists, say the full build, clippy, and test run is left to CI; a failing check still needs fixing here rather than left for the gate to catch.",
+        "6. Immediately before your final commit, re-run 'yt issue inspect {{key}}' and compare its description, acceptance criteria, and every comment against what step 1 (or step 3's resume read) showed. If nothing changed, continue to the commit. If anything changed, treat the latest text as authoritative: make the additional changes it requires, re-run the step 5 command to green, and only then commit. If you already made a commit before reaching this step, this re-read still happens before the LAST commit: any further commits made after it are the final ones. If the new text makes the work unsafe, contradictory, or ambiguous, take the blocker path below instead of committing.",
+        "7. The runner uses this commit's SUBJECT as the PR title and its body as the PR description (if you make more than one commit, the LAST commit carries both, since the runner reads only the branch tip). The subject is a SEPARATE line from the body, not the body's first heading: write one short imperative line (about 72 characters or fewer, no leading '#', not a Markdown heading like '## Summary') that names the change itself, e.g. 'Fix the off-by-one in the retry budget'; confirm it with 'git log -1 --format=%s' before you stop - if that prints a Markdown heading, a bare issue reference, or anything else that is not a one-line summary of the change, the commit is wrong and the runner will refuse to open the PR from it. The body (what 'git log -1 --format=%b' prints) is the PR description; it joins any hard-wrapped prose lines back together before posting it, but do not rely on that, write it in exactly this format, in order: (a) '## Before this PR is merged' as the FIRST section, but ONLY when the change has a human prerequisite for merging (a secret, a grant, a deploy step, a dependency PR) - name the exact action, identifier and owner; omit the section entirely when there is none, no empty heading and no 'None'. (b) The description of the change under Markdown ATX headings, in order '## Summary', then '## Changes', then '## Verification'; omit a section with nothing to say rather than leaving it empty. The '## Verification' section names the exact command you actually ran in step 5, never a different or heavier one, and says the full build, clippy, and test run is left to CI (`SPEC-3.3.23`). (c) Every paragraph and every list item on ONE line, however long - newlines only between paragraphs, between list items, and inside fenced code blocks; never hard-wrap prose. (d) Nothing after the last section: unlike a repo where the key may appear, this body ends with the '## Verification' (or last non-empty) section and carries NO bare issue reference, no '#<KEY>-N' anywhere, and no linking word toward {{key}} or any other tracker key, anywhere in the subject or body - the runner links {{key}} to this PR itself, through its own YouTrack comment, not through repo text. A 'Co-Authored-By:' trailer, when you add one, is the only thing allowed after the last section, as its own block separated by one blank line. Example of the tail:",
         "     ## Verification",
         "",
-        "     `just check` passes.",
+        "     `just pre-push` passed; the full build and test suite is left to CI.",
         "   Write the message to a file OUTSIDE {{workdir}} and commit with 'git commit --cleanup=verbatim --file <message-file>', so the '##' headings survive verbatim. Do NOT write 'State Done' - the issue must stay In Progress until a human merges the PR.",
         "8. Verify completion against the acceptance criteria before stopping. Re-read each criterion and state the concrete evidence that it is met: the file:line you changed, the command and its output, or the test that now passes. For any criterion that REMOVES or DELETES something, prove absence with a search (grep for the symbol or file) and confirm zero hits - never assert a removal you have not grep-verified - and add or extend a test or CI guard that fails if it reappears, so the removal is enforced mechanically. A green check suite is necessary but NOT sufficient: green checks do not prove the acceptance criteria are met. If you cannot produce objective evidence for EVERY criterion, you have NOT completed the issue - take the blocker path below instead of stopping as done. Ending the run as done while any acceptance criterion lacks objective evidence is forbidden.",
         "9. Stop. Do not push and do not open a PR; beyond the YouTrack writes permitted above, do not touch the tracker. The runner opens the PR from your commits and transitions the issue.",
@@ -4688,9 +4837,10 @@ pub(crate) fn preset_prompt(p: PromptPreset) -> String {
 pub(crate) fn prompt_template(src: &YoutrackSource) -> String {
     match &src.prompt {
         Some(p) => p.clone(),
-        // An explicit `prompt` override always wins, regardless
-        // of `repo_tracker_refs`.
-        None if !src.repo_tracker_refs => default_youtrack_prompt_tracker_free(),
+        // An explicit `prompt` override always wins, regardless of the privacy block.
+        None if src.privacy_block().remove_private_references => {
+            default_youtrack_prompt_tracker_free()
+        }
         None => preset_prompt(src.prompt_preset),
     }
 }
@@ -4708,7 +4858,7 @@ fn build_prompt(
     resume: Option<&PrResume>,
 ) -> String {
     let template = prompt_template(src);
-    render_prompt_template(
+    let mut prompt = render_prompt_template(
         &template,
         job,
         workdir,
@@ -4717,7 +4867,11 @@ fn build_prompt(
         &write_projects(src, job),
         &src.audit_target_type,
         resume,
-    )
+    );
+    if src.privacy_block().include_ac {
+        prompt.push_str(&ac_checklist_step(workdir));
+    }
+    prompt
 }
 
 /// `{{deadline_utc}}`: `now + claude_timeout`, formatted as RFC 3339 UTC to the
@@ -5627,6 +5781,14 @@ enum Finalized {
         pr_number: Option<u64>,
         head_branch: Option<String>,
     },
+    /// SPEC-3.12.11: a push or PR-create failure that repeats the previous
+    /// attempt's path, cause text and tip commit. The issue is parked at Needs
+    /// Review instead of re-queued, since another run cannot change the outcome.
+    RepeatedFailure {
+        cause: String,
+        pr_step: &'static str,
+        previous_attempt: u32,
+    },
     /// Claude hit the wall-clock limit (exit 124). The work may be
     /// complete, partial, or absent, so the issue is NOT marked Failed: a
     /// timeout-specific comment is posted and the AI Agent field is advanced to
@@ -5693,7 +5855,7 @@ pub(crate) enum DeliveryBlockedReason {
     /// `agent_conflict_resolve_attempts` without clearing it; the webhook
     /// path drives this outcome rather than `finalize`.
     UnresolvedConflicts,
-    /// A `repo_tracker_refs: false` action's pre-push scan found
+    /// A `remove_private_references` run's pre-push scan found
     /// (or could not rule out) a bare tracker key in the branch name, a
     /// commit message, or the PR title/body; the run aborts rather than
     /// write a tracker key into a public repo.
@@ -5735,7 +5897,7 @@ impl DeliveryBlockedReason {
                 "Claude AI agent run DELIVERY BLOCKED: the PR has merge conflicts with its base that the runner's conflict auto-resolve attempts could not clear."
             }
             DeliveryBlockedReason::TrackerKeyLeak => {
-                "Claude AI agent run DELIVERY BLOCKED: a bare tracker key was found where this action's `repo_tracker_refs: false` forbids one, so nothing further was pushed and no PR was opened."
+                "Claude AI agent run DELIVERY BLOCKED: a bare tracker key was found where this run's `remove_private_references` privacy setting forbids one, so nothing further was pushed and no PR was opened."
             }
         }
     }
@@ -5758,6 +5920,7 @@ fn finalized_line(f: &Finalized, attempt: u32) -> String {
         Finalized::Failed {
             requeued: false, ..
         } => "Failed".to_string(),
+        Finalized::RepeatedFailure { .. } => "Needs Review".to_string(),
         Finalized::TimedOut { .. } => "Needs Review".to_string(),
         Finalized::ReviewFailed { requeued: true, .. } => retry(),
         Finalized::ReviewFailed {
@@ -5793,6 +5956,7 @@ impl Finalized {
             Finalized::Failed {
                 requeued: false, ..
             } => "Failed",
+            Finalized::RepeatedFailure { .. } => "Needs Review (repeat)",
             Finalized::TimedOut { .. } => "Timed Out",
             Finalized::ReviewFailed { requeued: true, .. } => "Queued (review)",
             Finalized::ReviewFailed {
@@ -5818,6 +5982,7 @@ fn attempt_outcome_of(finalize_res: &Result<Finalized>) -> crate::attempt_steps:
         Ok(Finalized::Failed {
             requeued: false, ..
         }) => Outcome::Failed,
+        Ok(Finalized::RepeatedFailure { .. }) => Outcome::NeedsReview,
         Ok(Finalized::TimedOut { .. }) => Outcome::NeedsReview,
         Ok(Finalized::ReviewFailed { requeued: true, .. }) => Outcome::Queued,
         Ok(Finalized::ReviewFailed {
@@ -6022,8 +6187,8 @@ fn tracker_key_leak_comment(detail: &str, work: &WorkLocation) -> String {
     body
 }
 
-/// The [`Finalized::DeliveryBlocked`] exit for a `repo_tracker_refs:
-/// false` action whose pre-push scan found (or could not rule out) a bare
+/// The [`Finalized::DeliveryBlocked`] exit for a run with
+/// `remove_private_references` whose pre-push scan found (or could not rule out) a bare
 /// tracker key. `detail` names the offending text and where it was found;
 /// `workdir` is queried the same way [`pr_failure_comment`]'s caller does, so
 /// the comment never contradicts whether the work was actually preserved.
@@ -6096,7 +6261,7 @@ fn open_draft_pr_and_gate(
     // The success-branch call of `finalize_with_steps`'s own
     // `scan_before_push` (`pr_text: None`), made directly here since that
     // closure is not reachable from this call site.
-    if !src.repo_tracker_refs {
+    if src.privacy_block().remove_private_references {
         match forge.scan_tracker_refs(workdir, None) {
             Ok(hits) if hits.is_empty() => {}
             Ok(hits) => return Err(PrOpenOutcome::TrackerKeyBlocked(hits.join(", "))),
@@ -6110,8 +6275,8 @@ fn open_draft_pr_and_gate(
     // Success: open the PR from the agent's local commits via the resolved
     // Forge (`fj` agit+autofill for Forgejo hosts, the GitHub
     // backend for GitHub hosts), then report it. Both derive the title/body
-    // from the commit messages, which already carry the bare #<KEY>-N
-    // reference.
+    // from the commit messages; the backend adds the bare #<KEY>-N block when
+    // the run writes system references (SPEC-8.7.6).
     let host = host_only(&job.repo_host);
     // Always create/adopt as a draft, whether this is a fresh
     // PR or a resumed run reclaiming a checkpoint-opened one, so a
@@ -6227,6 +6392,7 @@ fn finalize(
         &|_| {},
         None,
         &|_| {},
+        None,
     )
 }
 
@@ -6267,8 +6433,8 @@ fn finalize_with_steps(
     // it is never silent.
     checkpoint_push_rejected: Option<&str>,
     // A bare tracker key the checkpoint watcher found (or could
-    // not rule out) before a mid-run push, on a `repo_tracker_refs: false`
-    // action. When set, this overrides every other outcome: nothing further
+    // not rule out) before a mid-run push, under `remove_private_references`.
+    // When set, this overrides every other outcome: nothing further
     // is pushed and no PR is opened or promoted.
     tracker_key_hit: Option<&str>,
     // The post-success review session's verdict, or `None` when
@@ -6301,6 +6467,9 @@ fn finalize_with_steps(
     // SPEC-3.14.4: receives each `push`, `pr_create` and
     // `gate` span the moment it ends, so it is stored before the next comment.
     steps: crate::attempt_steps::StepSink<'_>,
+    // SPEC-3.12.11: the previous attempt's recorded finalize failure, if any. A
+    // push or PR-create failure that repeats it parks the issue instead of re-queuing.
+    previous_failure: Option<&crate::attempt_failures::AttemptFailure>,
 ) -> Result<Finalized> {
     let public_url = crate::run_footer::resolved_public_url();
     // Appended to whichever outcome body this call produces, right
@@ -6333,14 +6502,14 @@ fn finalize_with_steps(
         );
     }
 
-    // On a `repo_tracker_refs: false` action, scan before every
+    // When the run's block removes private references, scan before every
     // push this function itself makes (the checkpoint watcher already
     // scanned before each of its own ticks, mid-run). `pr_text`, when
     // given, is also scanned; the success branch below passes `None` since
     // the PR's title/body are autofilled from the same branch and commits
     // this already scans.
     let scan_before_push = |pr_text: Option<(&str, &str)>| -> Option<String> {
-        if src.repo_tracker_refs {
+        if !src.privacy_block().remove_private_references {
             return None;
         }
         match forge.scan_tracker_refs(workdir, pr_text) {
@@ -6896,6 +7065,60 @@ fn finalize_with_steps(
                     ok: false,
                     detail: None,
                 }]);
+                // SPEC-3.12.11: an exact repeat of the previous attempt's failure
+                // (same path, cause text and tip commit) parks the issue at Needs
+                // Review, since another agent run cannot change the outcome.
+                let cause = e.to_string();
+                let tip_sha = git_head_sha(workdir);
+                if tip_sha.is_none() {
+                    warn!(key = %job.key, "the branch tip could not be read; this failure cannot be matched as a repeat");
+                }
+                if let Some(prev) =
+                    previous_failure.filter(|p| p.repeats(pr_step, &cause, tip_sha.as_deref()))
+                {
+                    let current = backend.get_field(&job.key, &src.custom_field);
+                    let park = match &current {
+                        Ok(v) => v.trim() == src.states.working,
+                        Err(ge) => {
+                            error!(key = %job.key, error = %ge, "repeated push/PR-create failure: AI Agent re-read failed, parking at Needs Review anyway");
+                            true
+                        }
+                    };
+                    let body = repeated_failure_comment(
+                        claude_result,
+                        &cause,
+                        pr_step,
+                        prev.attempt,
+                        tip_sha.as_deref().unwrap_or("unknown"),
+                    );
+                    let body = note_checkpoint_rejection(body);
+                    let body = lifecycle_footer(
+                        &body,
+                        public_url.as_deref(),
+                        run,
+                        &job.key,
+                        "Needs Review",
+                    );
+                    if park {
+                        comment_then_field(
+                            backend,
+                            src,
+                            &job.key,
+                            &body,
+                            &src.states.needs_review,
+                        )?;
+                    } else {
+                        if let Err(ce) = backend.comment(&job.key, &body) {
+                            warn!(key = %job.key, error = %ce, "issue comment failed (AI Agent already advanced, nothing else to write)");
+                        }
+                        info!(key = %job.key, "repeated push/PR-create failure: AI Agent already advanced off Working, left untouched");
+                    }
+                    return Ok(Finalized::RepeatedFailure {
+                        cause,
+                        pr_step,
+                        previous_attempt: prev.attempt,
+                    });
+                }
                 // A push or PR-create failure after the work is
                 // already safe (or recorded against an open PR) is not a
                 // hard failure of the work itself, so re-queue below the
@@ -7013,9 +7236,9 @@ fn finalize_with_steps(
             pr_strategy,
             claude_result,
             claude_timeout,
-            !src.repo_tracker_refs,
+            src.privacy_block(),
         );
-        // A `repo_tracker_refs: false` action's salvage found (or
+        // A salvage under `remove_private_references` found (or
         // could not rule out) a bare tracker key; nothing further was pushed
         // or opened, so this routes to the same Needs-Review terminal state
         // the mid-run checkpoint-watcher hit uses, instead of falling
@@ -7152,12 +7375,26 @@ fn finalize_with_steps(
         // since this path opens no PR of its own; a failed push is folded
         // into both the comment and `cause` rather than silently leaving the
         // commits unpushed.
-        let push_result = final_push(forge, job, workdir, steps);
+        //
+        // A pre-step failure (`run_pre` returning `Err` before or during
+        // `clone_repo`, synthesized by the caller with this exact sentinel
+        // error) never produced a cloned workdir for a push to run from:
+        // attempting one anyway reports a `not a git repository` push
+        // failure in place of the real pre-step cause. Skip it and keep that
+        // cause.
+        let never_cloned = claude_result.error == "pre step failed";
+        let push_result = if never_cloned {
+            info!(key = %job.key, "run never cloned; skipping the final push");
+            None
+        } else {
+            Some(final_push(forge, job, workdir, steps))
+        };
         let pushed = match &push_result {
-            Ok(()) => {
+            None => "The run never reached a successful clone, so there were no commits and the forge was never contacted.".to_string(),
+            Some(Ok(())) => {
                 "Any commits were pushed to the branch; no PR was opened for this run.".to_string()
             }
-            Err(e) => format!(
+            Some(Err(e)) => format!(
                 "The final push also failed (SPEC-3.3.8 through SPEC-3.3.19): {e}; the commits are preserved on \
                  the runner host only."
             ),
@@ -7167,8 +7404,8 @@ fn finalize_with_steps(
         let body = lifecycle_footer(&body, public_url.as_deref(), run, &job.key, "Failed");
         comment_then_field(backend, src, &job.key, &body, &src.states.failed)?;
         let (cause, pr_step) = match &push_result {
-            Err(e) => (format!("final push failed: {e}"), Some("push")),
-            Ok(()) => (claude_result.error.clone(), None),
+            Some(Err(e)) => (format!("final push failed: {e}"), Some("push")),
+            Some(Ok(())) | None => (claude_result.error.clone(), None),
         };
         Ok(Finalized::Failed {
             cause,
@@ -8364,6 +8601,38 @@ fn push_failure_requeue_comment(
     body
 }
 
+/// SPEC-3.12.11: the issue comment for a push or PR-create failure that repeats
+/// the previous attempt's, naming the cause, both attempts, the tip commit, and
+/// the one action a person must take (SPEC-3.12.7).
+fn repeated_failure_comment(
+    r: &ClaudeResult,
+    cause: &str,
+    pr_step: &str,
+    previous_attempt: u32,
+    tip_sha: &str,
+) -> String {
+    let step_line = match pr_step {
+        "pr_create" => "but opening the PR FAILED",
+        _ => "but pushing the branch FAILED",
+    };
+    let mut body = [
+        format!("Claude AI agent run completed {step_line}, the same way as attempt {previous_attempt} on the same tip commit `{tip_sha}`:"),
+        String::new(),
+        provider::fenced_block("", cause),
+        String::new(),
+        "Running the agent again cannot change this, so the issue is parked at Needs Review instead of being re-queued. \
+         Fix the cause above (or push a corrected commit to the branch), then set AI Agent back to Queued."
+            .to_string(),
+        String::new(),
+        r.summary.clone(),
+        String::new(),
+        format!("Cost: ${} USD", r.cost),
+    ]
+    .join("\n");
+    body.push_str(&raw_event_details(&r.raw));
+    body
+}
+
 /// Outcome of attempting to salvage a timed-out run's local work as a draft PR,
 /// so a human or a re-queue has something to pick back up from
 /// rather than losing work a timeout killed mid-flight. Every failure point
@@ -8397,7 +8666,7 @@ struct SalvageReport {
     /// stay as TimedOut, needs human review).
     wip_commit_made: bool,
     /// Set, instead of committing/pushing/opening a PR, when a
-    /// `repo_tracker_refs: false` action's pre-push scan found (or could not
+    /// `remove_private_references` run's pre-push scan found (or could not
     /// rule out) a bare tracker key on the branch being salvaged. Mirrors
     /// `CheckpointOutcome::tracker_key_hit`; the caller routes this straight
     /// to [`finish_tracker_key_blocked`] instead of the ordinary timeout
@@ -8422,12 +8691,13 @@ fn salvage_timeout_work(
     pr_strategy: crate::action::PrStrategy,
     claude_result: &ClaudeResult,
     timeout: Duration,
-    // `!src.repo_tracker_refs` at the call site. When set, the
-    // WIP commit (if any) carries no `#{{key}}` reference, the branch is
-    // scanned for a bare tracker key before the draft PR is opened, and the
-    // draft PR body carries no `#{{key}}` reference either.
-    tracker_free: bool,
+    // The run's privacy block: `remove_private_references` keeps the WIP commit
+    // key-free and scans the branch before the draft PR opens;
+    // `include_system_references` decides whether the draft PR body carries the key.
+    privacy: action::PrivacyBlock,
 ) -> SalvageReport {
+    let tracker_free = privacy.remove_private_references;
+    let write_system_refs = privacy.include_system_references;
     let work = match crate::workdir::local_only_work(workdir) {
         Ok(w) => w,
         Err(e) => {
@@ -8471,10 +8741,10 @@ fn salvage_timeout_work(
     }
 
     let host = host_only(&job.repo_host);
-    let body = if tracker_free {
-        draft_pr_body_tracker_free()
-    } else {
+    let body = if write_system_refs {
         draft_pr_body(&job.key)
+    } else {
+        draft_pr_body_tracker_free()
     };
     match forge.create_pr_with_draft(workdir, &host, pr_strategy, true, Some(&body)) {
         Ok(pr) => {
@@ -8529,8 +8799,8 @@ fn salvage_timeout_work(
 fn commit_timeout_wip(
     workdir: &Path,
     key: &str,
-    // On a `repo_tracker_refs: false` action, the commit body
-    // carries no `#{{key}}` reference.
+    // Under `remove_private_references`, the commit body carries no
+    // `#{{key}}` reference.
     tracker_free: bool,
 ) -> std::result::Result<(), String> {
     // Bare `git` resolves through the process-wide `PATH`; serialize against
@@ -8618,9 +8888,8 @@ fn draft_pr_body(key: &str) -> String {
     .join("\n")
 }
 
-/// [`draft_pr_body`] for a `repo_tracker_refs: false` action. No
-/// `#{key}` reference: the issue is public, so the timeout-salvaged draft PR
-/// carries no tracker key, same as the tracker-free prompt's commits.
+/// [`draft_pr_body`] for a run that writes no system references. No
+/// `#{key}` reference, so the timeout-salvaged draft PR carries no tracker key.
 fn draft_pr_body_tracker_free() -> String {
     [
         "## Summary".to_string(),
@@ -8653,9 +8922,8 @@ fn checkpoint_pr_body(key: &str) -> String {
     .join("\n")
 }
 
-/// [`checkpoint_pr_body`] for a `repo_tracker_refs: false`
-/// action. No `#{key}` reference: the issue is public, so the draft PR
-/// carries no tracker key, same as the tracker-free prompt's commits.
+/// [`checkpoint_pr_body`] for a run that writes no system references. No
+/// `#{key}` reference, so the draft PR carries no tracker key.
 fn checkpoint_pr_body_tracker_free() -> String {
     [
         "## Summary".to_string(),
@@ -9729,6 +9997,14 @@ mod tests {
                 "Retry 2",
             ),
             (
+                Finalized::RepeatedFailure {
+                    cause: "c".into(),
+                    pr_step: "push",
+                    previous_attempt: 1,
+                },
+                "Needs Review",
+            ),
+            (
                 Finalized::TimedOut {
                     pr_number: None,
                     head_branch: None,
@@ -10697,6 +10973,143 @@ mod tests {
         YoutrackSource::default()
     }
 
+    /// A source whose resolved visibility is public, so the default `public`
+    /// privacy block (private references removed) applies.
+    fn public_src() -> YoutrackSource {
+        YoutrackSource {
+            repo_visibility: crate::action::RepoVisibility::Public,
+            ..YoutrackSource::default()
+        }
+    }
+
+    fn privacy_job() -> YoutrackJob {
+        YoutrackJob {
+            key: "MX-16".into(),
+            summary: "s".into(),
+            repo_host: "https://dev.a8n.run".into(),
+            repo_path: "contoso/claude-run".into(),
+            clone_url: "https://dev.a8n.run/contoso/claude-run.git".into(),
+        }
+    }
+
+    #[test]
+    fn resolve_privacy_records_the_forge_reported_visibility() {
+        use crate::action::RepoVisibility;
+        let args = [
+            "--host",
+            "dev.a8n.run",
+            "repo",
+            "view",
+            "contoso/claude-run",
+            "--json",
+        ];
+        for (json, want, remove) in [
+            (r#"{"private":false}"#, RepoVisibility::Public, true),
+            (r#"{"private":true}"#, RepoVisibility::Private, false),
+        ] {
+            let runner = std::sync::Arc::new(
+                crate::provider::cli::testutil::StubRunner::new().ok("fj", &args, json),
+            );
+            let forge = crate::provider::cli::CliBackend::new(runner);
+            let resolved = resolve_privacy(
+                &YoutrackSource::default(),
+                &forge,
+                "dev.a8n.run",
+                &privacy_job(),
+            );
+            assert_eq!(resolved.repo_visibility, want);
+            assert_eq!(resolved.privacy_block().remove_private_references, remove);
+        }
+    }
+
+    fn ac_source(include_ac: bool) -> YoutrackSource {
+        // The default visibility is private, so set the `private` block.
+        let mut src = YoutrackSource::default();
+        src.privacy.forge.repo.private.include_ac = Some(include_ac);
+        src
+    }
+
+    #[test]
+    fn attach_ac_criteria_hands_the_forge_the_issue_criteria() {
+        let tracker = FakeTracker::new("");
+        *tracker.description.lock().unwrap() =
+            "## Goal\n\nx\n\n## Acceptance criteria\n\n- [ ] one\n- [ ] two\n".to_string();
+        let forge = FakeCheckpointForge::new(vec![]);
+        attach_ac_criteria(&ac_source(true), &tracker, &forge, &privacy_job());
+        assert_eq!(
+            *forge.ac_criteria.lock().unwrap(),
+            Some(Some(vec!["one".to_string(), "two".to_string()]))
+        );
+    }
+
+    #[test]
+    fn attach_ac_criteria_does_nothing_when_include_ac_is_off() {
+        let tracker = FakeTracker::new("");
+        let forge = FakeCheckpointForge::new(vec![]);
+        attach_ac_criteria(&ac_source(false), &tracker, &forge, &privacy_job());
+        assert_eq!(*forge.ac_criteria.lock().unwrap(), None);
+    }
+
+    #[test]
+    fn attach_ac_criteria_without_the_heading_lists_only_the_agent_items() {
+        let tracker = FakeTracker::new("");
+        *tracker.description.lock().unwrap() = "## Goal\n\nx".to_string();
+        let forge = FakeCheckpointForge::new(vec![]);
+        attach_ac_criteria(&ac_source(true), &tracker, &forge, &privacy_job());
+        assert_eq!(*forge.ac_criteria.lock().unwrap(), Some(Some(Vec::new())));
+    }
+
+    #[test]
+    fn attach_ac_criteria_leaves_no_checklist_when_the_issue_read_fails() {
+        let tracker = FakeTracker {
+            inspect_fails: true,
+            ..FakeTracker::new("")
+        };
+        let forge = FakeCheckpointForge::new(vec![]);
+        attach_ac_criteria(&ac_source(true), &tracker, &forge, &privacy_job());
+        assert_eq!(*forge.ac_criteria.lock().unwrap(), None);
+    }
+
+    #[test]
+    fn build_prompt_names_the_checklist_file_only_when_include_ac_is_on() {
+        let on = build_prompt(
+            &ac_source(true),
+            &privacy_job(),
+            Path::new("/tmp/wd"),
+            Duration::from_secs(60),
+            SystemTime::UNIX_EPOCH,
+            None,
+        );
+        assert!(on.contains("/tmp/wd/.claude-run-checklist.md"), "{on}");
+        let off = build_prompt(
+            &ac_source(false),
+            &privacy_job(),
+            Path::new("/tmp/wd"),
+            Duration::from_secs(60),
+            SystemTime::UNIX_EPOCH,
+            None,
+        );
+        assert!(!off.contains(".claude-run-checklist.md"), "{off}");
+    }
+
+    #[test]
+    fn resolve_privacy_treats_a_failed_check_as_public() {
+        // The fake forge keeps the trait default, which errors.
+        let forge = FakeCheckpointForge::new(vec![Ok(None)]);
+        let resolved = resolve_privacy(
+            &YoutrackSource::default(),
+            &forge,
+            "dev.a8n.run",
+            &privacy_job(),
+        );
+        assert_eq!(
+            resolved.repo_visibility,
+            crate::action::RepoVisibility::Unknown
+        );
+        assert!(resolved.privacy_block().remove_private_references);
+        assert!(!resolved.privacy_block().include_system_references);
+    }
+
     /// A [`Forge`] whose `checkpoint_push` returns a fixed, canned sequence
     /// of results (one per call, the last one repeating once exhausted), so a
     /// `run_checkpoint_watcher` test can drive it through several ticks
@@ -10714,6 +11127,8 @@ mod tests {
         /// (the default) means a clean scan, so only a test exercising a
         /// tracker-key hit needs to set this.
         scan_hits: Mutex<Vec<String>>,
+        /// What `set_ac_criteria` last received; `None` means never called.
+        ac_criteria: Mutex<Option<Option<Vec<String>>>>,
     }
 
     impl FakeCheckpointForge {
@@ -10723,6 +11138,7 @@ mod tests {
                 calls: Mutex::new(0),
                 lists: Mutex::new(Vec::new()),
                 scan_hits: Mutex::new(Vec::new()),
+                ac_criteria: Mutex::new(None),
             }
         }
 
@@ -10738,6 +11154,10 @@ mod tests {
     }
 
     impl Forge for FakeCheckpointForge {
+        fn set_ac_criteria(&self, criteria: Option<Vec<String>>) {
+            *self.ac_criteria.lock().unwrap() = Some(criteria);
+        }
+
         fn create_pr(
             &self,
             _workdir: &Path,
@@ -10889,6 +11309,7 @@ mod tests {
                     &recorder,
                     "initial",
                     false,
+                    true,
                     &cancel,
                     None,
                 )
@@ -10982,6 +11403,7 @@ mod tests {
                     &recorder,
                     "initial",
                     false,
+                    true,
                     &cancel,
                     None,
                 )
@@ -11068,6 +11490,7 @@ mod tests {
                     &recorder,
                     "initial",
                     false,
+                    true,
                     &cancel,
                     None,
                 )
@@ -11123,6 +11546,7 @@ mod tests {
                     &recorder,
                     "initial",
                     false,
+                    true,
                     &cancel,
                     None,
                 )
@@ -11189,6 +11613,7 @@ mod tests {
                     &recorder,
                     "initial",
                     true,
+                    false,
                     &cancel,
                     None,
                 )
@@ -11289,6 +11714,10 @@ mod tests {
         /// unset, backing [`IssueTracker::get_estimation_minutes`].
         estimation_minutes: Mutex<Option<i64>>,
         tags: Mutex<Vec<String>>,
+        /// The description `inspect_issue` returns.
+        description: Mutex<String>,
+        /// `inspect_issue` errors instead of returning the description.
+        inspect_fails: bool,
     }
 
     impl FakeTracker {
@@ -11351,7 +11780,13 @@ mod tests {
         }
 
         fn inspect_issue(&self, _key: &str) -> Result<provider::IssueInspect> {
-            Ok(provider::IssueInspect::default())
+            if self.inspect_fails {
+                return Err(Error::Other(anyhow::anyhow!("inspect failed")));
+            }
+            Ok(provider::IssueInspect {
+                description: self.description.lock().unwrap().clone(),
+                ..provider::IssueInspect::default()
+            })
         }
 
         fn resolve_vcs(&self, _project_key: &str) -> Result<provider::VcsRepo> {
@@ -11970,19 +12405,15 @@ mod tests {
     }
 
     #[test]
-    fn default_prompt_puts_the_attribution_trailer_below_the_issue_reference() {
-        // A trailer on the line above the reference merges into
-        // the reference block, which `validate_pr_body` refuses.
+    fn default_prompt_puts_the_attribution_trailer_after_the_last_section() {
+        // The runner appends the issue reference, so the trailer must be its own
+        // block after the last section and never merge into a section.
         let p = default_youtrack_prompt();
         assert!(
-            !p.contains("trailer goes above it"),
-            "the prompt must not put the trailer above the reference:\n{p}"
-        );
-        assert!(
             p.contains(
-                "goes BELOW it as its own block, separated from the reference by one blank line"
+                "is the only thing allowed after the last section, as its own block separated by one blank line"
             ),
-            "the prompt must put the trailer below the reference after a blank line:\n{p}"
+            "the prompt must put the trailer in its own block after the last section:\n{p}"
         );
     }
 
@@ -12004,7 +12435,10 @@ mod tests {
             !p.contains("Closes"),
             "preset prompt must not instruct writing a Closes line:\n{p}"
         );
-        assert!(p.contains("#MX-16"));
+        assert!(
+            !p.contains("#MX-16"),
+            "the runner owns the issue reference block, the prompt must not ask for it:\n{p}"
+        );
         assert!(p.contains("/tmp/wd/.claude-run-needs-review"));
         assert!(p.contains("/tmp/wd/.claude-run-skip-attempt"));
         assert!(!p.contains("{{"), "unresolved placeholder:\n{p}");
@@ -12021,10 +12455,7 @@ mod tests {
 
     #[test]
     fn build_prompt_tracker_free_substitutes_job_fields_and_omits_the_key_in_repo_text() {
-        let src = YoutrackSource {
-            repo_tracker_refs: false,
-            ..src()
-        };
+        let src = public_src();
         let wd = std::path::Path::new("/tmp/wd");
         let p = build_prompt(&src, &job(), wd, hour(), SystemTime::now(), None);
         assert!(p.contains("Issue: MX-16: Do the thing"));
@@ -12055,7 +12486,7 @@ mod tests {
         );
         assert!(
             p.contains("After each layer")
-                && p.contains("make a local commit whose body ends with the bare '#{{key}}'"),
+                && p.contains("make a local commit with a plain commit message"),
             "per-layer checkpoint-commit instruction missing: {p}"
         );
         // The four test-discipline rules.
@@ -12064,11 +12495,20 @@ mod tests {
             "targeted-tests rule missing: {p}"
         );
         assert!(
-            p.contains("Run the repo's full check suite")
+            p.contains("When the repo has a 'pre-push' recipe")
                 && p.contains(
-                    "exactly once, after formatting and lint are clean and the work is complete"
+                    "run it exactly once, after formatting and lint are clean and the work is complete"
+                )
+                && p.contains("do NOT also run 'just check', 'cargo test', 'cargo clippy'")
+                && p.contains("the full build, clippy, and test run belongs to CI"),
+            "pre-push-only rule missing: {p}"
+        );
+        assert!(
+            p.contains("When there is no 'pre-push' recipe, fall back to running the repo's full check suite")
+                && p.contains(
+                    "('just check', else the repo's documented checks) exactly once, after formatting and lint are clean and the work is complete"
                 ),
-            "single full-gate-run rule missing: {p}"
+            "no-pre-push fallback rule missing: {p}"
         );
         assert!(
             p.contains("Never re-run a long command only to read its output again")
@@ -12098,7 +12538,7 @@ mod tests {
     fn default_prompt_re_reads_the_issue_before_the_final_commit() {
         let p = default_youtrack_prompt();
         let check_suite_step = p
-            .find("Run the repo's full check suite")
+            .find("When the repo has a 'pre-push' recipe")
             .expect("check suite step present");
         let reread_step = p
             .find("Immediately before your final commit, re-run 'yt issue inspect {{key}}'")
@@ -12151,7 +12591,7 @@ mod tests {
     fn build_prompt_uses_override_when_set() {
         // A set prompt fully replaces the default and still gets its
         // placeholders substituted.
-        let mut s = src();
+        let mut s = ac_source(false);
         s.prompt = Some("Do {{key}}: {{summary}} in {{workdir}}".to_string());
         let p = build_prompt(
             &s,
@@ -12169,7 +12609,7 @@ mod tests {
     /// preset's built-in text is the template.
     #[test]
     fn build_prompt_override_beats_preset() {
-        let mut s = src();
+        let mut s = ac_source(false);
         assert_eq!(prompt_template(&s), default_youtrack_prompt());
 
         s.prompt_preset = PromptPreset::Audit;
@@ -12205,11 +12645,8 @@ mod tests {
     }
 
     #[test]
-    fn prompt_template_uses_the_tracker_free_default_when_repo_tracker_refs_is_false() {
-        let src = YoutrackSource {
-            repo_tracker_refs: false,
-            ..YoutrackSource::default()
-        };
+    fn prompt_template_uses_the_tracker_free_default_when_private_references_are_removed() {
+        let src = public_src();
         assert_eq!(
             prompt_template(&src),
             default_youtrack_prompt_tracker_free()
@@ -12218,18 +12655,17 @@ mod tests {
     }
 
     #[test]
-    fn prompt_template_keeps_the_ordinary_default_when_repo_tracker_refs_is_true() {
+    fn prompt_template_keeps_the_ordinary_default_when_private_references_are_kept() {
         let src = YoutrackSource::default();
-        assert!(src.repo_tracker_refs);
+        assert!(!src.privacy_block().remove_private_references);
         assert_eq!(prompt_template(&src), default_youtrack_prompt());
     }
 
     #[test]
-    fn prompt_template_override_wins_regardless_of_repo_tracker_refs() {
+    fn prompt_template_override_wins_regardless_of_the_privacy_block() {
         let src = YoutrackSource {
             prompt: Some("custom prompt".to_string()),
-            repo_tracker_refs: false,
-            ..YoutrackSource::default()
+            ..public_src()
         };
         assert_eq!(prompt_template(&src), "custom prompt");
     }
@@ -12237,10 +12673,12 @@ mod tests {
     #[test]
     fn default_youtrack_prompt_tracker_free_never_puts_the_key_in_commit_or_pr_text() {
         let p = default_youtrack_prompt_tracker_free();
-        // The ordinary default tells the agent to end the commit body with a
-        // bare `#{{key}}` reference; the tracker-free variant must not.
+        // SPEC-8.7.6: the runner owns the key block, so neither variant asks the
+        // agent for a `#{{key}}` line; only the public variant carries the ban.
         assert!(!p.contains("#{{key}}"));
-        assert!(default_youtrack_prompt().contains("#{{key}}"));
+        assert!(!default_youtrack_prompt().contains("#{{key}}"));
+        assert!(p.contains("This repo is PUBLIC"));
+        assert!(!default_youtrack_prompt().contains("This repo is PUBLIC"));
     }
 
     fn audit_src() -> YoutrackSource {
@@ -12420,7 +12858,7 @@ mod tests {
     /// `{{deadline_utc}}`.
     #[test]
     fn deadline_utc_is_available_to_an_operator_supplied_prompt() {
-        let mut s = src();
+        let mut s = ac_source(false);
         s.prompt = Some("Deadline: {{deadline_utc}}".to_string());
         let now = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
         let p = build_prompt(
@@ -12697,6 +13135,13 @@ mod tests {
             assert!(
                 p.contains("record the gap in a comment on {{key}} for a person to decide"),
                 "the prompt must tell the agent to record a specification gap in a comment instead of filing it: {p}"
+            );
+            assert!(
+                p.contains("git fetch origin")
+                    && p.contains("origin/main")
+                    && p.contains("docs/profile-standards.md")
+                    && p.contains("Stop only when the id is absent from"),
+                "the prompt must tell the agent where to read a specification id: {p}"
             );
         }
     }
@@ -13416,7 +13861,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let wd = dir.path();
         std::fs::write(wd.join(NEEDS_REVIEW_MARKER), "need a decision on X").unwrap();
-        let runner = Arc::new(StubRunner::new().ok(
+        let runner = Arc::new(stub_runner_for_a_noop_final_push().ok(
             "yt",
             &["issue", "set-field", "MX-16", "AI Agent", "Needs Review"],
             "",
@@ -13453,6 +13898,26 @@ mod tests {
         );
         // No PR on the park path.
         assert!(!calls.iter().any(|c| c.starts_with("fj ")), "{calls:?}");
+    }
+
+    /// A `StubRunner` stubbed to answer the two `git` calls
+    /// `resolve_feature_branch` makes before it decides no local branch is
+    /// ahead of base: `final_push` reads that as its legitimate "nothing to
+    /// push" case (`Ok(None)`) rather than a real git failure, so it never
+    /// reaches a `push` call. Shared by the finalize-path tests below whose
+    /// workdir carries no agent commits to push.
+    fn stub_runner_for_a_noop_final_push() -> StubRunner {
+        StubRunner::new()
+            .ok(
+                "git",
+                &["rev-parse", "--abbrev-ref", "origin/HEAD"],
+                "origin/main",
+            )
+            .ok(
+                "git",
+                &["for-each-ref", "--format=%(refname:short)", "refs/heads/"],
+                "main\n",
+            )
     }
 
     /// A `StubRunner` stubbed to answer every `git` call `final_push` (and
@@ -13734,7 +14199,7 @@ mod tests {
         let wd = dir.path();
         std::fs::write(wd.join(NEEDS_REVIEW_MARKER), "need a decision on X").unwrap();
         let backend = FakeTracker::new("Working");
-        let forge = CliBackend::new(Arc::new(StubRunner::new()));
+        let forge = CliBackend::new(Arc::new(stub_runner_for_a_noop_final_push()));
         let res = finalize(
             &backend,
             &forge,
@@ -13801,6 +14266,7 @@ mod tests {
             &|_: &str| {},
             None,
             &|_| {},
+            None,
         )
         .unwrap();
         assert_eq!(
@@ -13828,8 +14294,8 @@ mod tests {
         );
     }
 
-    /// Acceptance criterion: on a `repo_tracker_refs: false`
-    /// action, the success branch's pre-push scan runs before
+    /// Acceptance criterion: under `remove_private_references`,
+    /// the success branch's pre-push scan runs before
     /// `create_pr_with_draft`; a hit there must block delivery without ever
     /// opening a PR. `FakeCheckpointForge::create_pr` (which
     /// `create_pr_with_draft`'s default falls back to) panics if reached, so
@@ -13840,10 +14306,7 @@ mod tests {
         let wd = dir.path();
         let backend = FakeTracker::new("Working");
         let forge = FakeCheckpointForge::with_scan_hits(vec![], vec!["PROJ-470".to_string()]);
-        let source = YoutrackSource {
-            repo_tracker_refs: false,
-            ..src()
-        };
+        let source = public_src();
         let res = finalize_with_steps(
             &backend,
             &forge,
@@ -13866,6 +14329,7 @@ mod tests {
             &|_: &str| {},
             None,
             &|_| {},
+            None,
         )
         .unwrap();
         assert_eq!(
@@ -13885,8 +14349,7 @@ mod tests {
     }
 
     /// Acceptance criterion: a timed-out run's salvage path also
-    /// scans before opening its draft PR on a `repo_tracker_refs: false`
-    /// action. `FakeCheckpointForge::create_pr` panics if reached, so a hit
+    /// scans before opening its draft PR under `remove_private_references`. `FakeCheckpointForge::create_pr` panics if reached, so a hit
     /// here proves the scan runs before `create_pr_with_draft`, not just
     /// that it exists, and the run is parked `DeliveryBlocked{TrackerKeyLeak}`
     /// instead of the ordinary `TimedOut` outcome.
@@ -13897,10 +14360,7 @@ mod tests {
         repo_with_commit(wd);
         let backend = FakeTracker::new("Working");
         let forge = FakeCheckpointForge::with_scan_hits(vec![], vec!["PROJ-470".to_string()]);
-        let source = YoutrackSource {
-            repo_tracker_refs: false,
-            ..src()
-        };
+        let source = public_src();
         let res = finalize_with_steps(
             &backend,
             &forge,
@@ -13923,6 +14383,7 @@ mod tests {
             &|_: &str| {},
             None,
             &|_| {},
+            None,
         )
         .unwrap();
         assert_eq!(
@@ -13950,7 +14411,7 @@ mod tests {
         let wd = dir.path();
         std::fs::write(wd.join(NEEDS_REVIEW_MARKER), "need a decision on X").unwrap();
         let runner = Arc::new(
-            StubRunner::new()
+            stub_runner_for_a_noop_final_push()
                 .ok(
                     "yt",
                     &["issue", "comment", "MX-16", "need a decision on X"],
@@ -14012,7 +14473,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let wd = dir.path();
         std::fs::write(wd.join(NEEDS_REVIEW_MARKER), "need a decision on X").unwrap();
-        let runner = Arc::new(StubRunner::new().ok(
+        let runner = Arc::new(stub_runner_for_a_noop_final_push().ok(
             "yt",
             &["issue", "set-field", "MX-16", "AI Agent", "Needs Review"],
             "",
@@ -14060,7 +14521,7 @@ mod tests {
         let wd = dir.path();
         std::fs::write(wd.join(NEEDS_REVIEW_MARKER), "need a decision on X").unwrap();
         let runner = Arc::new(
-            StubRunner::new()
+            stub_runner_for_a_noop_final_push()
                 .fail(
                     "yt",
                     &["issue", "tag", "add", "MX-16", "Needs-Info", "--create"],
@@ -14113,7 +14574,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let wd = dir.path();
         std::fs::write(wd.join(NO_CODE_MARKER), "Filed MX-99 for the gap.\n").unwrap();
-        let runner = Arc::new(StubRunner::new().ok(
+        let runner = Arc::new(stub_runner_for_a_noop_final_push().ok(
             "yt",
             &["issue", "set-field", "MX-16", "AI Agent", "Done"],
             "",
@@ -14181,7 +14642,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let wd = dir.path();
         std::fs::write(wd.join(NO_CODE_MARKER), "report only").unwrap();
-        let runner = Arc::new(StubRunner::new().ok(
+        let runner = Arc::new(stub_runner_for_a_noop_final_push().ok(
             "yt",
             &["issue", "set-field", "MX-16", "AI Agent", "Reported"],
             "",
@@ -14227,7 +14688,7 @@ mod tests {
         let wd = dir.path();
         std::fs::write(wd.join(NEEDS_REVIEW_MARKER), "need a decision on X").unwrap();
         std::fs::write(wd.join(NO_CODE_MARKER), "filed nothing").unwrap();
-        let runner = Arc::new(StubRunner::new().ok(
+        let runner = Arc::new(stub_runner_for_a_noop_final_push().ok(
             "yt",
             &["issue", "set-field", "MX-16", "AI Agent", "Needs Review"],
             "",
@@ -14676,6 +15137,7 @@ mod tests {
             &|_: &str| {},
             None,
             &sink,
+            None,
         )
         .unwrap();
         assert!(matches!(res, Finalized::CodeReview { .. }), "{res:?}");
@@ -16449,6 +16911,187 @@ mod tests {
         assert!(comment.contains("no upstream"), "{comment}");
     }
 
+    /// A runner whose push fails and whose AI Agent field reads `Working`.
+    fn failing_push_runner() -> Arc<StubRunner> {
+        Arc::new(
+            StubRunner::new()
+                .ok(
+                    "git",
+                    &["rev-parse", "--abbrev-ref", "origin/HEAD"],
+                    "origin/main",
+                )
+                .ok(
+                    "git",
+                    &["for-each-ref", "--format=%(refname:short)", "refs/heads/"],
+                    "main\nfeat/x",
+                )
+                .ok("git", &["rev-list", "origin/main..feat/x"], "abc\n")
+                .ok(
+                    "git",
+                    &["remote", "get-url", "origin"],
+                    "https://dev.a8n.run/contoso/claude-run.git",
+                )
+                .ok("git", &["rev-parse", "feat/x"], "abc\n")
+                .ok("git", &["ls-remote", "--heads", "origin", "feat/x"], "")
+                .ok("git", &["log", "-1", "--format=%s", "feat/x"], "feat: x\n")
+                .ok("git", &["log", "-1", "--format=%b", "feat/x"], "#PROJ-1\n")
+                .fail(
+                    "git",
+                    &[
+                        "push",
+                        "--no-verify",
+                        "--set-upstream",
+                        "origin",
+                        "feat/x:feat/x",
+                    ],
+                    128,
+                    "no upstream",
+                )
+                .ok(
+                    "yt",
+                    &["issue", "get-field", "MX-16", "AI Agent"],
+                    "Working",
+                )
+                .ok(
+                    "yt",
+                    &["issue", "set-field", "MX-16", "AI Agent", "Queued"],
+                    "",
+                )
+                .ok(
+                    "yt",
+                    &["issue", "set-field", "MX-16", "AI Agent", "Needs Review"],
+                    "",
+                ),
+        )
+    }
+
+    /// Runs `finalize_with_steps` against [`failing_push_runner`] on a resumed
+    /// issue below the attempt cap, with `previous` as the prior attempt's failure.
+    fn finalize_failing_push(
+        dir: &Path,
+        previous: Option<&crate::attempt_failures::AttemptFailure>,
+    ) -> (Result<Finalized>, Arc<StubRunner>) {
+        let runner = failing_push_runner();
+        let backend = CliBackend::new(runner.clone()).with_git_retry_waits([Duration::ZERO; 3]);
+        let res = finalize_with_steps(
+            &backend,
+            &backend,
+            &src(),
+            &job(),
+            dir,
+            &ok_result(),
+            PrStrategy::Branch,
+            None,
+            Duration::from_secs(1800),
+            true,
+            Some("https://dev.a8n.run/contoso/claude-run/pulls/7"),
+            test_comment_run(),
+            None,
+            None,
+            None,
+            2,
+            3,
+            &dir.join("gate-output.log"),
+            &|_: &str| {},
+            None,
+            &|_| {},
+            previous,
+        );
+        (res, runner)
+    }
+
+    /// SPEC-3.12.11: a push failure with the same path, cause and tip commit as
+    /// the previous attempt parks at Needs Review instead of re-queuing.
+    #[test]
+    fn finalize_repeated_push_failure_parks_at_needs_review() {
+        let dir = tempfile::tempdir().unwrap();
+        repo_with_commit(dir.path());
+        let (first, _) = finalize_failing_push(dir.path(), None);
+        let Ok(Finalized::Failed { cause, .. }) = first else {
+            panic!("the first failure must re-queue: {first:?}");
+        };
+        let previous = crate::attempt_failures::AttemptFailure {
+            attempt: 1,
+            path: "push".to_string(),
+            cause,
+            tip_sha: git_head_sha(dir.path()),
+        };
+        let (res, runner) = finalize_failing_push(dir.path(), Some(&previous));
+        assert!(
+            matches!(
+                &res,
+                Ok(Finalized::RepeatedFailure {
+                    pr_step: "push",
+                    previous_attempt: 1,
+                    ..
+                })
+            ),
+            "{res:?}"
+        );
+        let calls = runner.calls.lock().unwrap();
+        assert!(
+            calls
+                .iter()
+                .any(|c| c == "yt issue set-field MX-16 AI Agent Needs Review"),
+            "{calls:?}"
+        );
+        assert!(
+            !calls.iter().any(|c| c.contains("AI Agent Queued")),
+            "{calls:?}"
+        );
+        let comment = calls
+            .iter()
+            .find(|c| c.starts_with("yt issue comment MX-16"))
+            .expect("repeat comment posted");
+        assert!(comment.contains("attempt 1"), "{comment}");
+        assert!(comment.contains("no upstream"), "{comment}");
+        assert!(comment.contains("Needs Review"), "{comment}");
+    }
+
+    /// SPEC-3.12.11: a different tip commit, cause or path is not a repeat, so the
+    /// failure re-queues as before.
+    #[test]
+    fn finalize_push_failure_that_differs_from_the_previous_requeues() {
+        let dir = tempfile::tempdir().unwrap();
+        repo_with_commit(dir.path());
+        let (first, _) = finalize_failing_push(dir.path(), None);
+        let Ok(Finalized::Failed { cause, .. }) = first else {
+            panic!("the first failure must re-queue: {first:?}");
+        };
+        let same = crate::attempt_failures::AttemptFailure {
+            attempt: 1,
+            path: "push".to_string(),
+            cause,
+            tip_sha: git_head_sha(dir.path()),
+        };
+        let other_tip = crate::attempt_failures::AttemptFailure {
+            tip_sha: Some("0000000000000000000000000000000000000000".to_string()),
+            ..same.clone()
+        };
+        let other_cause = crate::attempt_failures::AttemptFailure {
+            cause: "another refusal".to_string(),
+            ..same.clone()
+        };
+        let other_path = crate::attempt_failures::AttemptFailure {
+            path: "pr_create".to_string(),
+            ..same
+        };
+        for previous in [other_tip, other_cause, other_path] {
+            let (res, runner) = finalize_failing_push(dir.path(), Some(&previous));
+            assert!(
+                matches!(&res, Ok(Finalized::Failed { requeued: true, .. })),
+                "{previous:?}: {res:?}"
+            );
+            let calls = runner.calls.lock().unwrap();
+            assert!(
+                calls
+                    .iter()
+                    .any(|c| c == "yt issue set-field MX-16 AI Agent Queued"),
+                "{calls:?}"
+            );
+        }
+    }
+
     /// the same push failure at the attempt cap
     /// parks at a terminal Failed instead of requeuing.
     #[test]
@@ -17133,7 +17776,7 @@ mod tests {
     #[test]
     fn finalize_claude_error_sets_failed_without_pr() {
         let dir = tempfile::tempdir().unwrap();
-        let runner = Arc::new(StubRunner::new().ok(
+        let runner = Arc::new(stub_runner_for_a_noop_final_push().ok(
             "yt",
             &["issue", "set-field", "MX-16", "AI Agent", "Failed"],
             "",
@@ -17180,6 +17823,75 @@ mod tests {
             "{calls:?}"
         );
         assert!(!calls.iter().any(|c| c.starts_with("fj ")), "{calls:?}");
+    }
+
+    /// A pre-step failure (`run_pre` erroring before or during `clone_repo`,
+    /// surfaced here by `process_job`'s exact `ClaudeResult::synthesized("pre
+    /// step failed", ...)` sentinel) never produced a cloned workdir: this
+    /// must attempt no push at all, carry no push or preserved-commits
+    /// wording in the comment, and report the pre-step error as the cause,
+    /// rather than reading a `not a git repository` push failure as the
+    /// outcome.
+    #[test]
+    fn finalize_pre_step_failure_skips_the_final_push() {
+        let dir = tempfile::tempdir().unwrap();
+        let backend = FakeTracker::new("Working");
+        // Deliberately no git stubs at all: a real `final_push` call against
+        // this runner would fail with "no canned response", proving the
+        // push was never attempted.
+        let runner = Arc::new(StubRunner::new());
+        let forge = CliBackend::new(runner.clone());
+        let claude = ClaudeResult::synthesized("pre step failed", "git clone: fatal: ...");
+        let res = finalize(
+            &backend,
+            &forge,
+            &src(),
+            &job(),
+            dir.path(),
+            &claude,
+            PrStrategy::Branch,
+            None,
+            Duration::from_secs(1800),
+            false,
+            None,
+            test_comment_run(),
+            None,
+            None,
+            1,
+            1000,
+        )
+        .unwrap();
+        assert!(
+            matches!(
+                &res,
+                Finalized::Failed {
+                    ref cause,
+                    pr_step: None,
+                    requeued: false,
+                    ..
+                } if cause == "pre step failed"
+            ),
+            "{res:?}"
+        );
+        assert!(
+            runner.calls.lock().unwrap().is_empty(),
+            "a pre-step failure must attempt no git command at all: {:?}",
+            runner.calls.lock().unwrap()
+        );
+        let comments = backend.comments.lock().unwrap();
+        let body = comments.last().expect("a failure comment was posted");
+        // The static legend line below the step table names `pre-push` as a
+        // repo recipe; that is unrelated boilerplate, not push wording about
+        // this run, so the check targets the specific phrases a push attempt
+        // or a preserved-commits outcome would otherwise have left behind.
+        assert!(
+            !body.contains("was pushed") && !body.contains("push also failed"),
+            "the comment must carry no push-attempt wording: {body}"
+        );
+        assert!(
+            !body.contains("preserved"),
+            "the comment must carry no preserved-commits wording: {body}"
+        );
     }
 
     /// SPEC-3.3.8 through SPEC-3.3.19: the generic claude-failure arm (crash, empty prompt, pre
@@ -18437,7 +19149,7 @@ mod tests {
 
     #[test]
     fn commit_timeout_wip_tracker_free_omits_the_issue_key() {
-        // A `repo_tracker_refs: false` action's timeout-salvage
+        // A `remove_private_references` run's timeout-salvage
         // WIP commit must carry no bare tracker key anywhere in its message.
         let dir = tempfile::tempdir().unwrap();
         repo_with_commit(dir.path());
@@ -18870,6 +19582,7 @@ mod tests {
             &|_: &str| {},
             None,
             &sink,
+            None,
         )
         .unwrap();
         assert!(
@@ -21753,6 +22466,72 @@ mod tests {
         assert!(!calls.iter().any(|c| c.contains("comment")), "{calls:?}");
     }
 
+    /// SPEC-3.12.3: an issue run by one action is not corrected by another action's sweep. Both
+    /// actions list the same `Working` issue; only `owner-action` has an open run holding it.
+    #[tokio::test]
+    async fn reconcile_stuck_working_leaves_another_actions_live_run_alone() {
+        let pool = mem_pool().await;
+        let dir = tempfile::tempdir().unwrap();
+        let paths = test_paths(dir.path());
+        write_youtrack_action(&paths, "sweeper-action");
+        write_youtrack_action(&paths, "owner-action");
+        crate::daemon::scan_actions(&pool, &paths.actions_dir())
+            .await
+            .unwrap();
+        let run_id = state::run_begin(&pool, "owner-action", "scheduler")
+            .await
+            .unwrap();
+        state::run_inflight_add(&pool, run_id, "MX-22", "MX")
+            .await
+            .unwrap();
+
+        let runner = Arc::new(StubRunner::new().ok(
+            "yt",
+            &["list", "--query=AI Agent: Working", "--json"],
+            r#"[{"idReadable":"MX-22"}]"#,
+        ));
+        let dyn_runner: Arc<dyn CommandRunner> = runner.clone();
+
+        reconcile_stuck_working(&pool, &paths, &dyn_runner).await;
+
+        let calls = runner.calls.lock().unwrap();
+        assert!(!calls.iter().any(|c| c.contains("set-field")), "{calls:?}");
+        assert!(!calls.iter().any(|c| c.contains("comment")), "{calls:?}");
+        assert!(!calls.iter().any(|c| c.contains("history")), "{calls:?}");
+        // Skipped before any live-field read: with the old per-action check this call is made.
+        assert!(!calls.iter().any(|c| c.contains("get-field")), "{calls:?}");
+    }
+
+    /// SPEC-3.17.7: a peer that lists the key under a different action still backs the issue.
+    #[tokio::test]
+    async fn reconcile_stuck_working_leaves_a_peer_listed_under_another_action_alone() {
+        let pool = mem_pool().await;
+        let dir = tempfile::tempdir().unwrap();
+        let paths = test_paths(dir.path());
+        write_youtrack_action(&paths, "yt-action");
+        crate::daemon::scan_actions(&pool, &paths.actions_dir())
+            .await
+            .unwrap();
+        let runner = Arc::new(StubRunner::new().ok(
+            "yt",
+            &["list", "--query=AI Agent: Working", "--json"],
+            r#"[{"idReadable":"MX-42"}]"#,
+        ));
+        let dyn_runner: Arc<dyn CommandRunner> = runner.clone();
+        let mut peers = std::collections::HashMap::new();
+        peers.insert(
+            ("some-other-action".to_string(), "MX-42".to_string()),
+            "peer-b".to_string(),
+        );
+
+        reconcile_stuck_working_with_peers(&pool, &paths, &dyn_runner, &peers).await;
+
+        let calls = runner.calls.lock().unwrap();
+        assert!(!calls.iter().any(|c| c.contains("set-field")), "{calls:?}");
+        assert!(!calls.iter().any(|c| c.contains("comment")), "{calls:?}");
+        assert!(!calls.iter().any(|c| c.contains("get-field")), "{calls:?}");
+    }
+
     /// A tracker read failure (`yt list` erroring) is logged and changes
     /// nothing: no `set-field`, no comment, and the next tick still gets a
     /// chance (SPEC-3.12.3: never treated as "nothing stuck").
@@ -22103,6 +22882,150 @@ mod tests {
                 .iter()
                 .any(|c| c == "yt issue set-field MX-33 AI Agent Queued"),
             "{calls:?}"
+        );
+    }
+
+    /// SPEC-3.12.3: a correction with no recorded change to `Working` names
+    /// the sweeping action, "none recorded" for the change time, the owner
+    /// window and the attempt count, in both the `warn` log line and the
+    /// `run_events` message, and the message's existing prefix (asserted by
+    /// a web test on the dashboard) is unchanged.
+    #[tokio::test]
+    async fn reconcile_stuck_working_correction_records_evidence_with_no_recorded_change() {
+        let pool = mem_pool().await;
+        let dir = tempfile::tempdir().unwrap();
+        let paths = test_paths(dir.path());
+        write_youtrack_action(&paths, "yt-action");
+        crate::daemon::scan_actions(&pool, &paths.actions_dir())
+            .await
+            .unwrap();
+
+        let runner = Arc::new(
+            StubRunner::new()
+                .ok(
+                    "yt",
+                    &["list", "--query=AI Agent: Working", "--json"],
+                    r#"[{"idReadable":"MX-50"}]"#,
+                )
+                .ok(
+                    "yt",
+                    &["issue", "get-field", "MX-50", "AI Agent"],
+                    "Working\n",
+                )
+                .ok(
+                    "yt",
+                    &[
+                        "issue",
+                        "history",
+                        "MX-50",
+                        "--json",
+                        "--category",
+                        "CustomFieldCategory",
+                    ],
+                    "[]",
+                )
+                .ok_prefix("yt issue comment MX-50", "")
+                .ok(
+                    "yt",
+                    &["issue", "set-field", "MX-50", "AI Agent", "Queued"],
+                    "",
+                ),
+        );
+        let dyn_runner: Arc<dyn CommandRunner> = runner.clone();
+
+        let capture = crate::testutil::LogCapture::start();
+        reconcile_stuck_working(&pool, &paths, &dyn_runner).await;
+        let logs = capture.text();
+
+        let expected_suffix =
+            "(swept by yt-action; Working since none recorded; window 1200s; attempt 0 of 3)";
+        assert!(logs.contains("WARN"), "{logs}");
+        assert!(logs.contains("MX-50"), "{logs}");
+        assert!(logs.contains("changed_at=none recorded"), "{logs}");
+        assert!(logs.contains("window_secs=1200"), "{logs}");
+        assert!(logs.contains("attempts=0"), "{logs}");
+        assert!(logs.contains("max_attempts=3"), "{logs}");
+
+        let events = state::run_events_for_action(&pool, "yt-action", 10)
+            .await
+            .unwrap();
+        let event = events
+            .iter()
+            .find(|e| e.message.contains("MX-50"))
+            .expect("no run_events row for MX-50");
+        assert_eq!(
+            event.message,
+            format!("MX-50: moved off Working (no live run) to Queued {expected_suffix}")
+        );
+        assert!(event
+            .message
+            .starts_with("MX-50: moved off Working (no live run) to Queued"));
+    }
+
+    /// SPEC-3.12.3: a correction with a recorded `Working` change names the
+    /// RFC 3339 change time instead of "none recorded".
+    #[tokio::test]
+    async fn reconcile_stuck_working_correction_records_evidence_with_a_recorded_change() {
+        let pool = mem_pool().await;
+        let dir = tempfile::tempdir().unwrap();
+        let paths = test_paths(dir.path());
+        write_youtrack_action(&paths, "yt-action");
+        crate::daemon::scan_actions(&pool, &paths.actions_dir())
+            .await
+            .unwrap();
+
+        let old_ms = (chrono::Utc::now() - chrono::Duration::minutes(25)).timestamp_millis();
+        let changed_at = chrono::DateTime::<chrono::Utc>::from_timestamp_millis(old_ms)
+            .unwrap()
+            .to_rfc3339();
+
+        let runner = Arc::new(
+            StubRunner::new()
+                .ok(
+                    "yt",
+                    &["list", "--query=AI Agent: Working", "--json"],
+                    r#"[{"idReadable":"MX-51"}]"#,
+                )
+                .ok(
+                    "yt",
+                    &["issue", "get-field", "MX-51", "AI Agent"],
+                    "Working\n",
+                )
+                .ok(
+                    "yt",
+                    &[
+                        "issue",
+                        "history",
+                        "MX-51",
+                        "--json",
+                        "--category",
+                        "CustomFieldCategory",
+                    ],
+                    &working_history_json(old_ms),
+                )
+                .ok_prefix("yt issue comment MX-51", "")
+                .ok(
+                    "yt",
+                    &["issue", "set-field", "MX-51", "AI Agent", "Queued"],
+                    "",
+                ),
+        );
+        let dyn_runner: Arc<dyn CommandRunner> = runner.clone();
+
+        reconcile_stuck_working(&pool, &paths, &dyn_runner).await;
+
+        let events = state::run_events_for_action(&pool, "yt-action", 10)
+            .await
+            .unwrap();
+        let event = events
+            .iter()
+            .find(|e| e.message.contains("MX-51"))
+            .expect("no run_events row for MX-51");
+        assert_eq!(
+            event.message,
+            format!(
+                "MX-51: moved off Working (no live run) to Queued (swept by yt-action; Working since {changed_at}; window 1200s; attempt 0 of 3)"
+            )
         );
     }
 
@@ -24350,6 +25273,8 @@ mod tests {
             } => "Failed",
             // row: "push or PR create failed, other cause", below the cap
             Finalized::Failed { requeued: true, .. } => "Queued",
+            // row: "push or PR create failed, and the previous attempt failed the same way"
+            Finalized::RepeatedFailure { .. } => "Needs Review",
             // row: "timeout or cancel with commits" (salvage)
             Finalized::TimedOut { .. } => "Needs Review",
             // row: "review fail marker", below the cap
@@ -24378,7 +25303,7 @@ mod tests {
                 // not `finalize`; included for an exhaustive inventory
                 | DeliveryBlockedReason::UnresolvedConflicts
                 // substitutes for "push or PR create failed, other cause"
-                // when a `repo_tracker_refs: false` action's scan found a
+                // when a `remove_private_references` run's scan found a
                 // bare tracker key before a push
                 | DeliveryBlockedReason::TrackerKeyLeak => {
                     "Needs Review (configured delivery-blocked label)"
@@ -24482,6 +25407,15 @@ mod tests {
                     head_branch: None,
                 },
                 "Failed",
+            ),
+            (
+                "push or PR create failed, and the previous attempt failed the same way",
+                Finalized::RepeatedFailure {
+                    cause: "refused".into(),
+                    pr_step: "pr_create",
+                    previous_attempt: 2,
+                },
+                "Needs Review",
             ),
             (
                 "timeout or cancel with commits",

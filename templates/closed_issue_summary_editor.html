@@ -1,6 +1,9 @@
 {% extends "base.html" %}
 {% block title %}{{ heading }} - claude-run{% endblock %}
-{% block breadcrumb %}<a href="/">Dashboard</a>{% if let Some(n) = name %}<span class="sep">/</span><a href="/actions/{{ n }}">{{ n }}</a><span class="sep">/</span><span class="current">Edit (form)</span>{% else %}<span class="sep">/</span><a href="/actions/new">New action</a><span class="sep">/</span><span class="current">closed-issue-summary</span>{% endif %}{% endblock %}
+{% block breadcrumb %}<a href="/actions">Actions</a><span aria-hidden="true">/</span>{% if let Some(n) = name %}<a href="/actions/{{ n }}">{{ n }}</a><span aria-hidden="true">/</span><span class="current">Edit</span>{% else %}<a href="/actions/new">New action</a><span aria-hidden="true">/</span><span class="current">Closed-issue summary</span>{% endif %}{% endblock %}
+{% block bar_title %}{{ heading }}{% endblock %}
+{% block heading %}{{ heading }}{% endblock %}
+{% block desc %}Changes apply from the next run.{% endblock %}
 
 {% import "form_macros.html" as m %}
 
@@ -8,26 +11,27 @@
 
 {% call m::form_styles() %}
 
-<h2>{{ heading }}</h2>
+
 
 <div class="card" style="margin-bottom: 16px;">
   <span class="dim">Structured editor for a native <code>kind: closed-issue-summary</code> action: it
   counts and lists every issue closed in a rolling window across a set of projects, files that report
   as a new issue, and hangs it off a nominated parent as a subtask. The run clones no repository,
-  starts no agent session and opens no pull request. Fields this form does not cover are preserved
-  untouched on save - use the <a href="{{ raw_url }}">raw YAML editor</a> for those.</span>
+  starts no agent session and opens no pull request. Every key the action schema accepts has a field
+  here; the YAML editor button opens the same action as text, carrying your unsaved changes.</span>
 </div>
 
 {% if let Some(e) = error %}
-<div class="card" style="border-color: var(--bad); margin-bottom: 16px;">
+<div class="card" style="border-color: var(--bad); margin-bottom: 16px;">{{ crate::web::shell::icon("failure")|safe }} 
   <strong style="color: var(--bad);">Not saved - validation failed</strong>
   <pre class="stream" style="max-height: 240px; margin: 8px 0 0;">{{ e }}</pre>
 </div>
 {% endif %}
 
-<form method="post" action="{{ post_url }}" class="yt-form">
+<form method="post" action="{{ post_url }}" class="yt-form form-grid">
+<div class="form-col">
 
-  {% call m::identity_block(form.common.name, "closed-issue-summary", form.common.enabled, form.common.workdir_base, form.common.link_template) %}
+  {% call m::identity_block(form.common.name, "closed-issue-summary", form.common.enabled, form.common.workdir_base, form.common.link_template, form.common.dedup_key) %}
 
   <div class="card">
     <h3>Report</h3>
@@ -61,11 +65,23 @@
     <em>Done label</em> / <em>Failed label</em>.</p>
   </div>
 
+</div>
+
+<div class="form-col">
+
   {% call m::schedule_block(form.common.schedule_kind, form.common.schedule_spec) %}
 
   {% call m::output_block(form.common.output_file) %}
 
+  {% call m::claude_block(form.common.claude_cwd, form.common.claude_allowed_tools, form.common.claude_permission_mode, form.common.claude_model, form.common.claude_effort, form.common.claude_autocompact) %}
+
   {% call m::limits_block(form.common.limit_max_attempts_per_key, form.common.limit_max_runs_per_day, form.common.limit_claude_timeout_seconds, form.common.limit_daily_budget_usd, form.common.limit_run_budget_usd, form.common.limit_budget_warn_fraction, form.common.limit_max_issues_per_run) %}
+
+  {% call m::review_block(form.common.limit_review_timeout_seconds) %}
+
+  {% call m::concurrency_block(form.common.concurrency_max_parallel, form.common.concurrency_key, form.common.concurrency_max_ci_in_flight_per_repo) %}
+
+</div>
 
   <div class="row-actions" style="margin-top: 12px;">
     <button class="btn" type="submit">Save</button>
@@ -74,7 +90,7 @@
     {% else %}
       <a class="btn" href="/actions/new">Cancel</a>
     {% endif %}
-    <a class="btn" href="{{ raw_url }}">Raw YAML</a>
+    <button class="btn" type="submit" name="switch" value="yaml">YAML editor</button>
   </div>
 </form>
 

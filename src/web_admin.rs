@@ -269,6 +269,26 @@ pub async fn create_invited(
     create_account(pool, username, password, Some(created_by)).await
 }
 
+/// Give a new account its default notification preferences row, in the same
+/// transaction as the account insert.
+async fn insert_default_prefs(
+    pool: &DbPool,
+    tx: &mut sqlx::Transaction<'_, sqlx::Any>,
+    account_id: i64,
+) -> Result<()> {
+    sqlx::query(sqlx::AssertSqlSafe(
+        crate::db::q(
+            pool,
+            "INSERT INTO web_account_notification_prefs (account_id) VALUES (?)",
+        )
+        .into_owned(),
+    ))
+    .bind(account_id)
+    .execute(&mut **tx)
+    .await?;
+    Ok(())
+}
+
 // SPEC-7.9.1 through SPEC-7.9.4: creates the account row, refusing a duplicate username.
 async fn create_account(
     pool: &DbPool,
@@ -287,6 +307,7 @@ async fn create_account(
     let password_hash = hash_password(password)?;
     let session_key = new_session_key()?;
     let now = chrono::Utc::now().to_rfc3339();
+    let mut tx = pool.begin().await?;
     let id: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(
         crate::db::q(
             pool,
@@ -302,8 +323,10 @@ async fn create_account(
     .bind(&now)
     .bind(&now)
     .bind(created_by)
-    .fetch_one(pool)
+    .fetch_one(&mut *tx)
     .await?;
+    insert_default_prefs(pool, &mut tx, id).await?;
+    tx.commit().await?;
     info!(username, created_by, "web account created");
     Ok(Account {
         id,
@@ -343,6 +366,16 @@ pub async fn remove(pool: &DbPool, actor_id: i64, target_id: i64) -> Result<()> 
         crate::db::q(
             pool,
             "DELETE FROM web_account_recovery_codes WHERE account_id = ?",
+        )
+        .into_owned(),
+    ))
+    .bind(target_id)
+    .execute(pool)
+    .await?;
+    sqlx::query(sqlx::AssertSqlSafe(
+        crate::db::q(
+            pool,
+            "DELETE FROM web_account_notification_prefs WHERE account_id = ?",
         )
         .into_owned(),
     ))
@@ -880,6 +913,7 @@ pub async fn accept_invite(
     .bind(invite.created_by)
     .fetch_one(&mut *tx)
     .await?;
+    insert_default_prefs(pool, &mut tx, id).await?;
     sqlx::query(sqlx::AssertSqlSafe(
         crate::db::q(pool, "UPDATE web_invites SET used_at = ? WHERE id = ?").into_owned(),
     ))
@@ -1091,6 +1125,51 @@ mod tests {
             .await
             .unwrap_err();
         assert!(err.to_string().contains("already been used"), "{err}");
+    }
+
+    async fn prefs_row(pool: &DbPool, account_id: i64) -> Option<(i64, i64)> {
+        sqlx::query_as::<_, (i64, i64)>(sqlx::AssertSqlSafe(
+            crate::db::q(
+                pool,
+                "SELECT desktop_enabled, email_enabled FROM web_account_notification_prefs \
+                 WHERE account_id = ?",
+            )
+            .into_owned(),
+        ))
+        .bind(account_id)
+        .fetch_optional(pool)
+        .await
+        .unwrap()
+    }
+
+    /// SPEC-3.18.2: every account has a preferences row, desktop on and email
+    /// off, whether made directly or through an invite, and removal deletes it.
+    #[tokio::test]
+    async fn accounts_get_a_default_prefs_row_and_removal_deletes_it() {
+        let pool = mem_pool().await;
+        let admin = create_first(&pool, "admin", "correct horse battery")
+            .await
+            .unwrap();
+        assert_eq!(prefs_row(&pool, admin.id).await, Some((1, 0)));
+
+        let direct = create_account(&pool, "direct", "another long password", Some(admin.id))
+            .await
+            .unwrap();
+        assert_eq!(prefs_row(&pool, direct.id).await, Some((1, 0)));
+
+        let (token, _id) = create_invite(&pool, admin.id, None).await.unwrap();
+        let invite = find_live_invite_by_token(&pool, &token)
+            .await
+            .unwrap()
+            .unwrap();
+        let invited = accept_invite(&pool, &invite, "invited", "yet another password")
+            .await
+            .unwrap();
+        assert_eq!(prefs_row(&pool, invited.id).await, Some((1, 0)));
+
+        remove(&pool, admin.id, direct.id).await.unwrap();
+        assert_eq!(prefs_row(&pool, direct.id).await, None);
+        assert_eq!(prefs_row(&pool, invited.id).await, Some((1, 0)));
     }
 
     #[tokio::test]
