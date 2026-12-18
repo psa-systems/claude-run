@@ -2,7 +2,7 @@
 //! other than `youtrack`: `closed-issue-summary`.
 //!
 //! Same shape as the YouTrack editor in the parent module: a route pair
-//! (`/actions/new/<kind>` to create, `/actions/:name/form` to edit), one
+//! (`/actions/new/<kind>` to create, `/actions/:name/edit` to edit), one
 //! template per kind, and a `<kind>_form_to_yaml` builder that emits `kind:`
 //! plus the `native:` block. The shared widgets (secret dropdown, schedule /
 //! limits / output / claude blocks) live in `templates/form_macros.html` and are
@@ -22,11 +22,211 @@ use axum::response::{Html, IntoResponse, Redirect, Response};
 
 use super::{
     indexed_action_path, prune_yaml, safe_action_stem, set_or_remove, set_scalar_or_remove,
-    WebError, WebState,
+    yaml_editor_with, WebError, WebState,
 };
 use crate::action::{
-    Action, ClaudeBlock, ClosedIssueSummaryConfig, Limits, NativeConfig, OutputBlock,
+    Action, ClaudeBlock, ClosedIssueSummaryConfig, Concurrency, Limits, NativeConfig, OutputBlock,
 };
+
+// ---- owned keys -----------------------------------------------------------
+
+/// SPEC-4.3.81: every schema key the structured editors own, with the form field that edits it.
+/// An empty field names a key with no input: `kind` is fixed by the editor, and the deprecated
+/// keys are reset on save. A test derives the schema's key list and fails on any gap.
+pub(super) const COMMON_KEYS: &[(&str, &str)] = &[
+    ("name", "name"),
+    ("kind", ""),
+    ("enabled", "enabled"),
+    ("workdir_base", "workdir_base"),
+    ("link_template", "link_template"),
+    ("dedup_key", "dedup_key"),
+    ("schedule.kind", "schedule_kind"),
+    ("schedule.spec", "schedule_spec"),
+    ("claude.cwd", "claude_cwd"),
+    ("claude.allowed_tools", "claude_allowed_tools"),
+    ("claude.permission_mode", "claude_permission_mode"),
+    ("claude.model", "claude_model"),
+    ("claude.effort", "claude_effort"),
+    ("claude.autocompact", "claude_autocompact"),
+    ("output.file", "output_file"),
+    ("limits.max_attempts_per_key", "limit_max_attempts_per_key"),
+    ("limits.max_runs_per_day", "limit_max_runs_per_day"),
+    (
+        "limits.claude_timeout_seconds",
+        "limit_claude_timeout_seconds",
+    ),
+    ("limits.daily_budget_usd", "limit_daily_budget_usd"),
+    ("limits.run_budget_usd", "limit_run_budget_usd"),
+    ("limits.budget_warn_fraction", "limit_budget_warn_fraction"),
+    ("limits.max_issues_per_run", "limit_max_issues_per_run"),
+    (
+        "limits.review_timeout_seconds",
+        "limit_review_timeout_seconds",
+    ),
+    ("concurrency.max_parallel", "concurrency_max_parallel"),
+    ("concurrency.key", "concurrency_key"),
+    (
+        "concurrency.max_ci_in_flight_per_repo",
+        "concurrency_max_ci_in_flight_per_repo",
+    ),
+];
+
+/// SPEC-4.3.81: the `native` keys of `kind: youtrack`.
+pub(super) const YOUTRACK_KEYS: &[(&str, &str)] = &[
+    ("native.youtrack.base_url", "yt_base_url"),
+    ("native.youtrack.token_ref", "yt_token_ref"),
+    ("native.youtrack.query", "yt_query"),
+    ("native.youtrack.custom_field", "yt_custom_field"),
+    ("native.youtrack.audit_project", "yt_audit_project"),
+    ("native.youtrack.audit_target_type", "yt_audit_target_type"),
+    ("native.youtrack.assignee", "yt_assignee"),
+    ("native.youtrack.prompt", "yt_prompt"),
+    ("native.youtrack.prompt_preset", "yt_prompt_preset"),
+    ("native.youtrack.write_projects", "yt_write_projects"),
+    ("native.youtrack.install_hooks", "yt_install_hooks"),
+    ("native.youtrack.states.queued", "state_queued"),
+    ("native.youtrack.states.working", "state_working"),
+    ("native.youtrack.states.code_review", "state_code_review"),
+    ("native.youtrack.states.needs_review", "state_needs_review"),
+    ("native.youtrack.states.failed", "state_failed"),
+    ("native.youtrack.states.done", "state_done"),
+    ("native.youtrack.states.no_code", "state_no_code"),
+    (
+        "native.youtrack.states.delivery_blocked",
+        "state_delivery_blocked",
+    ),
+    ("native.youtrack.states.in_progress", "state_in_progress"),
+    ("native.youtrack.states.state_done", ""),
+    ("native.youtrack.automerge.enabled", "automerge_enabled"),
+    ("native.youtrack.automerge.wait_seconds", ""),
+    ("native.youtrack.automerge.check_interval_seconds", ""),
+    (
+        "native.youtrack.automerge.finalize_status_timeout_secs",
+        "automerge_finalize_status_timeout_secs",
+    ),
+    (
+        "native.youtrack.automerge.branch_up_to_date",
+        "automerge_branch_up_to_date",
+    ),
+    ("native.youtrack.dependencies.enabled", "deps_enabled"),
+    (
+        "native.youtrack.dependencies.recheck_timeout",
+        "deps_recheck_timeout",
+    ),
+    ("native.youtrack.dependencies.block_on", "deps_block_on"),
+    (
+        "native.youtrack.dependencies.block_cross_project",
+        "deps_block_cross_project",
+    ),
+    (
+        "native.youtrack.dependencies.settle_parked",
+        "deps_settle_parked",
+    ),
+    ("native.youtrack.tags.needs_info", "tags_needs_info"),
+    (
+        "native.youtrack.privacy.forge.repo.public.remove_private_references",
+        "privacy_public_remove_private_references",
+    ),
+    (
+        "native.youtrack.privacy.forge.repo.public.include_system_references",
+        "privacy_public_include_system_references",
+    ),
+    (
+        "native.youtrack.privacy.forge.repo.public.include_ac",
+        "privacy_public_include_ac",
+    ),
+    (
+        "native.youtrack.privacy.forge.repo.private.remove_private_references",
+        "privacy_private_remove_private_references",
+    ),
+    (
+        "native.youtrack.privacy.forge.repo.private.include_system_references",
+        "privacy_private_include_system_references",
+    ),
+    (
+        "native.youtrack.privacy.forge.repo.private.include_ac",
+        "privacy_private_include_ac",
+    ),
+    ("native.forgejo.base_url", "fj_base_url"),
+    ("native.forgejo.token_ref", "fj_token_ref"),
+    ("native.forgejo.pr_strategy", "fj_pr_strategy"),
+    ("native.github.hosts", "github_hosts"),
+    ("native.github.mcp_endpoint", "github_mcp_endpoint"),
+    ("native.github.token_ref", "github_token_ref"),
+];
+
+/// SPEC-4.3.81: the `native` keys of `kind: closed-issue-summary`.
+pub(super) const CLOSED_ISSUE_KEYS: &[(&str, &str)] = &[
+    ("native.enabled", "native_enabled"),
+    ("native.parents", "parents"),
+    ("native.query", "query"),
+    ("native.custom_field", "custom_field"),
+    ("native.done_label", "done_label"),
+    ("native.failed_label", "failed_label"),
+    ("native.projects", "projects"),
+    ("native.window_days", "window_days"),
+    ("native.report_project", "report_project"),
+    ("native.link_type", "link_type"),
+    ("native.summary_template", "summary_template"),
+    ("native.max_listed_per_project", "max_listed_per_project"),
+];
+
+/// Top-level keys of the scripted pipeline. A native kind runs none of them, so no native editor
+/// owns them and they are neither flagged nor rewritten.
+pub(super) const PIPELINE_KEYS: &[&str] =
+    &["env", "secrets", "input", "filter", "pre", "prompt", "post"];
+
+/// Every leaf key path of `value`, dotted. An empty mapping holds no key.
+fn leaf_paths(value: &serde_yaml::Value, prefix: &str, out: &mut Vec<String>) {
+    let Some(map) = value.as_mapping() else {
+        out.push(prefix.to_string());
+        return;
+    };
+    for (k, v) in map {
+        let key = match k.as_str() {
+            Some(k) => k.to_string(),
+            None => format!("{k:?}"),
+        };
+        let path = if prefix.is_empty() {
+            key
+        } else {
+            format!("{prefix}.{key}")
+        };
+        leaf_paths(v, &path, out);
+    }
+}
+
+/// SPEC-4.3.83: the first key of a schema-valid `yaml` that the structured editor of its kind
+/// has no field for, or `None` when every key is owned. A YAML that does not parse as a mapping
+/// has no such key: schema validation reports it.
+pub(super) fn unrepresentable(yaml: &str) -> Option<String> {
+    let value: serde_yaml::Value = serde_yaml::from_str(yaml).ok()?;
+    let top = value.as_mapping()?;
+    let kind_keys: &[(&str, &str)] = match top.get("native").and_then(|n| n.as_mapping()) {
+        Some(n)
+            if n.contains_key("youtrack")
+                || n.contains_key("forgejo")
+                || n.contains_key("github") =>
+        {
+            YOUTRACK_KEYS
+        }
+        _ => CLOSED_ISSUE_KEYS,
+    };
+    let mut paths = Vec::new();
+    for (k, v) in top {
+        let key = k.as_str().map_or_else(|| format!("{k:?}"), str::to_string);
+        if PIPELINE_KEYS.contains(&key.as_str()) {
+            continue;
+        }
+        leaf_paths(v, &key, &mut paths);
+    }
+    paths.into_iter().find(|p| {
+        !COMMON_KEYS
+            .iter()
+            .chain(kind_keys)
+            .any(|(owned, _)| owned == p)
+    })
+}
 
 // ---- form body decoding ---------------------------------------------------
 
@@ -127,6 +327,8 @@ pub struct CommonForm {
     pub enabled: bool,
     pub workdir_base: String,
     pub link_template: String,
+    /// Job field that makes two runs the same job (`dedup_key`).
+    pub dedup_key: String,
     pub schedule_kind: String,
     pub schedule_spec: String,
     pub output_file: String,
@@ -152,15 +354,34 @@ pub struct CommonForm {
     pub limit_budget_warn_fraction: String,
     /// Issues one run may create in the tracker.
     pub limit_max_issues_per_run: String,
+    /// Timeout for the post-success review session; zero is rejected.
+    pub limit_review_timeout_seconds: String,
+    pub concurrency_max_parallel: String,
+    /// Comma-separated job-field names composing the concurrency key.
+    pub concurrency_key: String,
+    pub concurrency_max_ci_in_flight_per_repo: String,
 }
 
 impl CommonForm {
+    /// A new action: enabled, with the concurrency block seeded from its defaults.
+    fn defaults() -> Self {
+        let c = Concurrency::default();
+        Self {
+            enabled: true,
+            concurrency_max_parallel: c.max_parallel.to_string(),
+            concurrency_key: c.key.join(", "),
+            concurrency_max_ci_in_flight_per_repo: c.max_ci_in_flight_per_repo.to_string(),
+            ..Self::default()
+        }
+    }
+
     fn from_pairs(p: &FormPairs) -> Self {
         Self {
             name: p.get("name"),
             enabled: p.checked("enabled"),
             workdir_base: p.get("workdir_base"),
             link_template: p.get("link_template"),
+            dedup_key: p.get("dedup_key"),
             schedule_kind: p.get("schedule_kind"),
             schedule_spec: p.get("schedule_spec"),
             output_file: p.get("output_file"),
@@ -177,6 +398,10 @@ impl CommonForm {
             limit_run_budget_usd: p.get("limit_run_budget_usd"),
             limit_budget_warn_fraction: p.get("limit_budget_warn_fraction"),
             limit_max_issues_per_run: p.get("limit_max_issues_per_run"),
+            limit_review_timeout_seconds: p.get("limit_review_timeout_seconds"),
+            concurrency_max_parallel: p.get("concurrency_max_parallel"),
+            concurrency_key: p.get("concurrency_key"),
+            concurrency_max_ci_in_flight_per_repo: p.get("concurrency_max_ci_in_flight_per_repo"),
         }
     }
 
@@ -189,6 +414,7 @@ impl CommonForm {
             enabled: a.enabled,
             workdir_base: s(&a.workdir_base),
             link_template: s(&a.link_template),
+            dedup_key: s(&a.dedup_key),
             schedule_kind: a
                 .schedule
                 .as_ref()
@@ -224,6 +450,13 @@ impl CommonForm {
             limit_run_budget_usd: f(a.limits.run_budget_usd),
             limit_budget_warn_fraction: f(a.limits.budget_warn_fraction),
             limit_max_issues_per_run: n(a.limits.max_issues_per_run),
+            limit_review_timeout_seconds: n(a.limits.review_timeout_seconds),
+            concurrency_max_parallel: a.concurrency.max_parallel.to_string(),
+            concurrency_key: a.concurrency.key.join(", "),
+            concurrency_max_ci_in_flight_per_repo: a
+                .concurrency
+                .max_ci_in_flight_per_repo
+                .to_string(),
         }
     }
 }
@@ -231,16 +464,13 @@ impl CommonForm {
 /// SPEC-4.3.13 through SPEC-4.3.18: "An edit overlays only the fields the form owns onto the
 /// existing YAML mapping ... every other key in the file is untouched." Also
 /// rejects an unrecognized `schedule_kind` rather than silently ignoring it.
-fn apply_common(
-    map: &mut serde_yaml::Mapping,
-    c: &CommonForm,
-    with_claude: bool,
-) -> Result<(), String> {
+fn apply_common(map: &mut serde_yaml::Mapping, c: &CommonForm) -> Result<(), String> {
     use serde_yaml::Value;
 
     map.insert(Value::from("name"), Value::from(c.name.trim()));
     set_scalar_or_remove(map, "workdir_base", opt(&c.workdir_base));
     set_scalar_or_remove(map, "link_template", opt(&c.link_template));
+    set_scalar_or_remove(map, "dedup_key", opt(&c.dedup_key));
     map.insert(Value::from("enabled"), Value::from(c.enabled));
 
     match c.schedule_kind.trim() {
@@ -267,21 +497,19 @@ fn apply_common(
         prune_yaml(serde_yaml::to_value(&output).map_err(|e| e.to_string())?),
     );
 
-    if with_claude {
-        let claude = ClaudeBlock {
-            cwd: opt(&c.claude_cwd),
-            allowed_tools: opt(&c.claude_allowed_tools),
-            permission_mode: opt(&c.claude_permission_mode),
-            model: opt(&c.claude_model),
-            effort: opt(&c.claude_effort),
-            autocompact: opt(&c.claude_autocompact),
-        };
-        set_or_remove(
-            map,
-            "claude",
-            prune_yaml(serde_yaml::to_value(&claude).map_err(|e| e.to_string())?),
-        );
-    }
+    let claude = ClaudeBlock {
+        cwd: opt(&c.claude_cwd),
+        allowed_tools: opt(&c.claude_allowed_tools),
+        permission_mode: opt(&c.claude_permission_mode),
+        model: opt(&c.claude_model),
+        effort: opt(&c.claude_effort),
+        autocompact: opt(&c.claude_autocompact),
+    };
+    set_or_remove(
+        map,
+        "claude",
+        prune_yaml(serde_yaml::to_value(&claude).map_err(|e| e.to_string())?),
+    );
 
     let limits = Limits {
         max_attempts_per_key: parse_opt_u32("Max attempts per key", &c.limit_max_attempts_per_key)?,
@@ -303,16 +531,45 @@ fn apply_common(
             &c.limit_budget_warn_fraction,
         )?,
         max_issues_per_run: parse_opt_u32("Max issues per run", &c.limit_max_issues_per_run)?,
-        // The post-success review session applies only to the
-        // `youtrack` kind, which has its own editor (`YoutrackEditForm` in
-        // `web/mod.rs`); this shared block backs no kind that runs one.
-        review_timeout_seconds: None,
+        review_timeout_seconds: match parse_opt_u32(
+            "Review timeout (seconds)",
+            &c.limit_review_timeout_seconds,
+        )? {
+            Some(0) => return Err("Review timeout (seconds) must be at least 1".to_string()),
+            v => v,
+        },
     };
     set_or_remove(
         map,
         "limits",
         prune_yaml(serde_yaml::to_value(&limits).map_err(|e| e.to_string())?),
     );
+
+    let d = Concurrency::default();
+    let key: Vec<String> = c
+        .concurrency_key
+        .split(',')
+        .map(str::trim)
+        .filter(|k| !k.is_empty())
+        .map(str::to_string)
+        .collect();
+    let concurrency = Concurrency {
+        max_parallel: parse_opt_u32("Max parallel", &c.concurrency_max_parallel)?
+            .unwrap_or(d.max_parallel),
+        key: if key.is_empty() { d.key.clone() } else { key },
+        max_ci_in_flight_per_repo: parse_opt_u32(
+            "Max CI in flight per repo",
+            &c.concurrency_max_ci_in_flight_per_repo,
+        )?
+        .unwrap_or(d.max_ci_in_flight_per_repo),
+    };
+    // The default block is omitted so a freshly created file stays minimal.
+    let concurrency_val = if concurrency == d {
+        None
+    } else {
+        prune_yaml(serde_yaml::to_value(&concurrency).map_err(|e| e.to_string())?)
+    };
+    set_or_remove(map, "concurrency", concurrency_val);
     Ok(())
 }
 
@@ -338,10 +595,7 @@ impl ClosedIssueSummaryForm {
     fn defaults() -> Self {
         let d = ClosedIssueSummaryConfig::default();
         Self {
-            common: CommonForm {
-                enabled: true,
-                ..CommonForm::default()
-            },
+            common: CommonForm::defaults(),
             native_enabled: d.enabled,
             parents: String::new(),
             query: d.query,
@@ -440,9 +694,7 @@ pub fn closed_issue_summary_form_to_yaml(
     };
     map.insert(Value::from("kind"), Value::from("closed-issue-summary"));
     map.insert(Value::from("native"), native_value(&native)?);
-    // `closed-issue-summary` runs no agent session, so the form has no claude
-    // fields and a hand-written block is left alone.
-    apply_common(map, &form.common, false)?;
+    apply_common(map, &form.common)?;
     serde_yaml::to_string(&base).map_err(|e| e.to_string())
 }
 
@@ -460,25 +712,16 @@ struct ClosedIssueSummaryTpl {
     version: &'static str,
     heading: String,
     post_url: String,
-    raw_url: String,
     form: ClosedIssueSummaryForm,
     error: Option<String>,
     name: Option<String>,
 }
 
-/// Heading / POST target / raw-editor link for a create (`None`) or an edit.
-fn urls(name: Option<&String>, kind: &str) -> (String, String, String) {
+/// Heading and POST target for a create (`None`) or an edit.
+fn urls(name: Option<&String>, kind: &str) -> (String, String) {
     match name {
-        Some(n) => (
-            format!("Edit {n}"),
-            format!("/actions/{n}/form"),
-            format!("/actions/{n}/edit"),
-        ),
-        None => (
-            format!("New {kind} action"),
-            format!("/actions/new/{kind}"),
-            "/actions/new/raw".to_string(),
-        ),
+        Some(n) => (format!("Edit {n}"), format!("/actions/{n}/edit")),
+        None => (format!("New {kind} action"), format!("/actions/new/{kind}")),
     }
 }
 
@@ -551,12 +794,11 @@ async fn render_closed_issue_summary(
     form: ClosedIssueSummaryForm,
     error: Option<String>,
 ) -> Result<Response, WebError> {
-    let (heading, post_url, raw_url) = urls(name.as_ref(), "closed-issue-summary");
+    let (heading, post_url) = urls(name.as_ref(), "closed-issue-summary");
     let tpl = ClosedIssueSummaryTpl {
         version: s.api.version,
         heading,
         post_url,
-        raw_url,
         form,
         error,
         name,
@@ -601,6 +843,7 @@ pub(super) async fn closed_issue_summary_create(
     let form = ClosedIssueSummaryForm::from_pairs(&pairs);
     let empty = serde_yaml::Value::Mapping(serde_yaml::Mapping::new());
     let outcome = match closed_issue_summary_form_to_yaml(empty, &form) {
+        Ok(yaml) if pairs.get("switch") == "yaml" => return yaml_editor_with(&s, None, yaml),
         Ok(yaml) => write_new(&s, &yaml).await?,
         Err(msg) => Saved::Rejected(msg),
     };
@@ -613,20 +856,22 @@ pub(super) async fn closed_issue_summary_create(
     }
 }
 
-/// SPEC-4.3.13 through SPEC-4.3.18: `GET /actions/{name}/form`, the structured editor's edit page,
-/// for a `closed-issue-summary` action.
+/// SPEC-4.3.13 through SPEC-4.3.18: `GET /actions/{name}/edit`, the structured editor's edit page,
+/// for a `closed-issue-summary` action. `is_new` renders the create form with `action`'s values.
 pub(super) async fn closed_issue_summary_edit_page(
     s: &WebState,
     name: String,
     action: &Action,
+    is_new: bool,
 ) -> Result<Response, WebError> {
     let Some(form) = action_to_closed_issue_summary_form(action) else {
-        return Ok(Redirect::to(&format!("/actions/{name}/edit")).into_response());
+        return Ok(Redirect::to(&format!("/actions/{name}/edit/yaml")).into_response());
     };
-    render_closed_issue_summary(s, StatusCode::OK, Some(name), form, None).await
+    let name = (!is_new).then_some(name);
+    render_closed_issue_summary(s, StatusCode::OK, name, form, None).await
 }
 
-/// SPEC-4.3.13 through SPEC-4.3.18: `POST /actions/{name}/form`, the structured editor's edit
+/// SPEC-4.3.13 through SPEC-4.3.18: `POST /actions/{name}/edit`, the structured editor's edit
 /// save. "If the on-disk YAML for an edited action fails to parse, the save
 /// is rejected with a message pointing at the raw editor rather than
 /// silently treated as an empty mapping."
@@ -657,7 +902,7 @@ pub(super) async fn closed_issue_summary_edit_save(
         Ok(v) => v,
         Err(e) => {
             let msg = format!(
-                "the action file on disk is not valid YAML, so a form save would drop the keys the form does not show; fix it in the raw YAML editor: {e}"
+                "the action file on disk is not valid YAML, so a form save would drop the keys the form does not show; fix it in the YAML editor: {e}"
             );
             return render_closed_issue_summary(
                 s,
@@ -670,6 +915,7 @@ pub(super) async fn closed_issue_summary_edit_save(
         }
     };
     let outcome = match closed_issue_summary_form_to_yaml(base, &form) {
+        Ok(yaml) if pairs.get("switch") == "yaml" => return yaml_editor_with(s, Some(name), yaml),
         Ok(yaml) => write_existing(s, path, &yaml).await?,
         Err(msg) => Saved::Rejected(msg),
     };
@@ -690,23 +936,23 @@ pub(super) async fn closed_issue_summary_edit_save(
 
 // ---- edit dispatch --------------------------------------------------------
 
-/// SPEC-4.3.13 through SPEC-4.3.18: "A kind with a structured editor ... is edited through
-/// `GET /actions/{name}/form` ... a kind with no structured editor (e.g.
-/// `scripted`) redirects to the raw editor instead of 404ing."
+/// SPEC-4.3.13 through SPEC-4.3.18: a kind with a structured editor is edited through
+/// `GET /actions/{name}/edit`; a kind with none (e.g. `scripted`) redirects to the YAML editor.
 pub(super) async fn edit_page_for_kind(
     s: &WebState,
     name: String,
     action: &Action,
+    is_new: bool,
 ) -> Result<Response, WebError> {
     match action.native {
         Some(NativeConfig::ClosedIssueSummary(_)) => {
-            closed_issue_summary_edit_page(s, name, action).await
+            closed_issue_summary_edit_page(s, name, action, is_new).await
         }
-        _ => Ok(Redirect::to(&format!("/actions/{name}/edit")).into_response()),
+        _ => Ok(Redirect::to(&format!("/actions/{name}/edit/yaml")).into_response()),
     }
 }
 
-/// SPEC-4.3.13 through SPEC-4.3.18: dispatches `POST /actions/{name}/form` to the structured
+/// SPEC-4.3.13 through SPEC-4.3.18: dispatches `POST /actions/{name}/edit` to the structured
 /// editor matching the action's native kind, or redirects to the raw editor.
 pub(super) async fn edit_save_for_kind(
     s: &WebState,
@@ -719,7 +965,7 @@ pub(super) async fn edit_save_for_kind(
         Some(NativeConfig::ClosedIssueSummary(_)) => {
             closed_issue_summary_edit_save(s, name, path, body).await
         }
-        _ => Ok(Redirect::to(&format!("/actions/{name}/edit")).into_response()),
+        _ => Ok(Redirect::to(&format!("/actions/{name}/edit/yaml")).into_response()),
     }
 }
 
@@ -879,9 +1125,9 @@ limits:
     }
 
     #[test]
-    fn keys_no_form_covers_are_preserved() {
-        // `dedup_key` and `concurrency` have no form field; an edit must leave
-        // them untouched rather than dropping them.
+    fn common_keys_survive_the_form() {
+        // `dedup_key`, `concurrency` and `claude` have form fields; a prefilled
+        // save must carry their values over.
         let existing = "name: report\nkind: closed-issue-summary\nnative:\n  projects: [CLAUDE]\ndedup_key: key\nconcurrency:\n  max_parallel: 4\nclaude:\n  allowed_tools: Read\n";
         let loaded = crate::action::validate_str(existing, "<test>").unwrap();
         let form = action_to_closed_issue_summary_form(&loaded.action).unwrap();
@@ -889,8 +1135,6 @@ limits:
         let after = crate::action::validate_str(&yaml, "<test>").unwrap();
         assert_eq!(after.action.dedup_key, Some("key".to_string()));
         assert_eq!(after.action.concurrency.max_parallel, 4);
-        // This kind runs no agent session, so its form has no claude fields and
-        // a hand-written block survives.
         assert_eq!(after.action.claude.allowed_tools, Some("Read".to_string()));
     }
 
@@ -932,7 +1176,6 @@ limits:
             version: "test",
             heading: "h".to_string(),
             post_url: "/p".to_string(),
-            raw_url: "/r".to_string(),
             form: ClosedIssueSummaryForm {
                 common,
                 ..ClosedIssueSummaryForm::defaults()
@@ -978,20 +1221,17 @@ limits:
         assert_eq!(after.action.link_template, None);
     }
 
-    /// [`apply_common`] writes the whole `claude:` block when asked,
-    /// so a pinned `effort:` (including a level outside the documented set)
-    /// survives verbatim. No shipped kind in this module sets `with_claude:
-    /// true` today (`closed-issue-summary` runs no agent session), so this
-    /// exercises the shared helper directly rather than through a form.
+    /// [`apply_common`] writes the whole `claude:` block, so a pinned
+    /// `effort:` (including a level outside the documented set) survives verbatim.
     #[test]
-    fn apply_common_writes_the_claude_block_when_requested() {
+    fn apply_common_writes_the_claude_block() {
         let common = CommonForm {
             claude_model: "opus".to_string(),
             claude_effort: "colossal".to_string(),
             ..CommonForm::default()
         };
         let mut map = serde_yaml::Mapping::new();
-        apply_common(&mut map, &common, true).unwrap();
+        apply_common(&mut map, &common).unwrap();
         let claude = map
             .get(serde_yaml::Value::from("claude"))
             .expect("claude block written");
@@ -1018,5 +1258,229 @@ limits:
         assert_eq!(a.output.file, Some("a.jsonl".to_string()));
         assert_eq!(a.limits.max_runs_per_day, Some(50));
         assert_eq!(a.workdir_base, Some("~/workspace".to_string()));
+    }
+
+    /// The keys a `deny_unknown_fields` struct accepts, read from serde's own error.
+    fn schema_keys<T: serde::de::DeserializeOwned>() -> Vec<String> {
+        let err = serde_yaml::from_str::<T>("zz_probe: 1")
+            .err()
+            .expect("a probe key must be rejected")
+            .to_string();
+        let (_, expected) = err
+            .split_once("expected")
+            .unwrap_or_else(|| panic!("no key list in: {err}"));
+        expected
+            .split('`')
+            .skip(1)
+            .step_by(2)
+            .map(str::to_string)
+            .collect()
+    }
+
+    /// Every dotted key path the action schema accepts, derived from the config structs.
+    fn schema_paths() -> Vec<String> {
+        use crate::action::{
+            Automerge, Dependencies, ForgejoTarget, GithubTarget, Privacy, PrivacyForge,
+            PrivacyOverrides, PrivacyRepo, Schedule, Tags, YoutrackConfig, YoutrackSource,
+            YoutrackStates,
+        };
+        let mut out = Vec::new();
+        let mut add = |prefix: &str, keys: Vec<String>, nested: &[&str]| {
+            for k in keys {
+                if !nested.contains(&k.as_str()) {
+                    out.push(format!("{prefix}{k}"));
+                }
+            }
+        };
+        add(
+            "",
+            schema_keys::<Action>(),
+            &[
+                "schedule",
+                "claude",
+                "output",
+                "limits",
+                "concurrency",
+                "native",
+            ],
+        );
+        add("schedule.", schema_keys::<Schedule>(), &[]);
+        add("claude.", schema_keys::<ClaudeBlock>(), &[]);
+        add("output.", schema_keys::<OutputBlock>(), &[]);
+        add("limits.", schema_keys::<Limits>(), &[]);
+        add("concurrency.", schema_keys::<Concurrency>(), &[]);
+        add(
+            "native.",
+            schema_keys::<YoutrackConfig>(),
+            &["youtrack", "forgejo", "github"],
+        );
+        add(
+            "native.youtrack.",
+            schema_keys::<YoutrackSource>(),
+            &["states", "automerge", "dependencies", "tags", "privacy"],
+        );
+        add(
+            "native.youtrack.states.",
+            schema_keys::<YoutrackStates>(),
+            &[],
+        );
+        add(
+            "native.youtrack.automerge.",
+            schema_keys::<Automerge>(),
+            &[],
+        );
+        add(
+            "native.youtrack.dependencies.",
+            schema_keys::<Dependencies>(),
+            &[],
+        );
+        add("native.youtrack.tags.", schema_keys::<Tags>(), &[]);
+        add(
+            "native.youtrack.privacy.",
+            schema_keys::<Privacy>(),
+            &["forge"],
+        );
+        add(
+            "native.youtrack.privacy.forge.",
+            schema_keys::<PrivacyForge>(),
+            &["repo"],
+        );
+        add(
+            "native.youtrack.privacy.forge.repo.",
+            schema_keys::<PrivacyRepo>(),
+            &["public", "private"],
+        );
+        for visibility in ["public", "private"] {
+            add(
+                &format!("native.youtrack.privacy.forge.repo.{visibility}."),
+                schema_keys::<PrivacyOverrides>(),
+                &[],
+            );
+        }
+        add("native.forgejo.", schema_keys::<ForgejoTarget>(), &[]);
+        add("native.github.", schema_keys::<GithubTarget>(), &[]);
+        // The closed-issue-summary config lives under the same `native` key.
+        add("native.", schema_keys::<ClosedIssueSummaryConfig>(), &[]);
+        out
+    }
+
+    /// SPEC-4.3.81: the registry lists exactly the keys the schema accepts, so a key added to a
+    /// config struct fails here until a field and a registry entry exist for it.
+    #[test]
+    fn registry_matches_the_schema_key_list() {
+        let action_keys = schema_keys::<Action>();
+        for k in PIPELINE_KEYS {
+            assert!(
+                action_keys.iter().any(|a| a == k),
+                "`{k}` is not an action key any more; remove it from PIPELINE_KEYS"
+            );
+        }
+        let mut schema: Vec<String> = schema_paths()
+            .into_iter()
+            .filter(|p| !PIPELINE_KEYS.contains(&p.as_str()))
+            .collect();
+        let mut owned: Vec<String> = COMMON_KEYS
+            .iter()
+            .chain(YOUTRACK_KEYS)
+            .chain(CLOSED_ISSUE_KEYS)
+            .map(|(path, _)| path.to_string())
+            .collect();
+        schema.sort();
+        owned.sort();
+        let missing: Vec<&String> = schema.iter().filter(|p| !owned.contains(p)).collect();
+        let stale: Vec<&String> = owned.iter().filter(|p| !schema.contains(p)).collect();
+        assert!(
+            missing.is_empty() && stale.is_empty(),
+            "schema keys with no registry entry: {missing:?}; registry entries the schema lacks: {stale:?}"
+        );
+    }
+
+    /// SPEC-4.3.81: every registry entry with an input has that input in the rendered editor.
+    #[test]
+    fn closed_issue_editor_has_a_field_for_every_key() {
+        let html = ClosedIssueSummaryTpl {
+            version: "test",
+            heading: "h".to_string(),
+            post_url: "/p".to_string(),
+            form: ClosedIssueSummaryForm::defaults(),
+            error: None,
+            name: None,
+        }
+        .render()
+        .unwrap();
+        for (path, field) in COMMON_KEYS.iter().chain(CLOSED_ISSUE_KEYS) {
+            if field.is_empty() {
+                continue;
+            }
+            assert!(
+                html.contains(&format!("name=\"{field}\"")),
+                "no field `{field}` for `{path}` in the closed-issue-summary editor"
+            );
+        }
+    }
+
+    /// SPEC-4.3.81: the same check for the YouTrack editor.
+    #[test]
+    fn youtrack_editor_has_a_field_for_every_key() {
+        let html = crate::web::YoutrackEditorTpl {
+            version: "test",
+            heading: "h".to_string(),
+            post_url: "/p".to_string(),
+            form: crate::web::youtrack_form_defaults(),
+            secrets: Vec::new(),
+            error: None,
+            name: None,
+            prompt_source: "builtin:default".to_string(),
+            prompt_preset: "default",
+        }
+        .render()
+        .unwrap();
+        for (path, field) in COMMON_KEYS.iter().chain(YOUTRACK_KEYS) {
+            if field.is_empty() {
+                continue;
+            }
+            assert!(
+                html.contains(&format!("name=\"{field}\"")),
+                "no field `{field}` for `{path}` in the youtrack editor"
+            );
+        }
+    }
+
+    #[test]
+    fn unrepresentable_names_the_first_key_with_no_field() {
+        let yaml = "name: x\nkind: youtrack\nnative:\n  youtrack:\n    states:\n      queued: Q\n    bogus: 1\n";
+        assert_eq!(
+            unrepresentable(yaml).as_deref(),
+            Some("native.youtrack.bogus")
+        );
+        let yaml = "name: x\nkind: closed-issue-summary\nnative:\n  window_days: 3\n  bogus: 1\n";
+        assert_eq!(unrepresentable(yaml).as_deref(), Some("native.bogus"));
+    }
+
+    #[test]
+    fn unrepresentable_accepts_owned_keys_and_ignores_the_pipeline() {
+        let yaml = "name: x\nkind: youtrack\nenv:\n  A: b\nfilter: {nu: \"true\"}\nnative:\n  youtrack:\n    privacy:\n      forge:\n        repo:\n          public:\n            include_ac: true\nclaude: {}\n";
+        assert_eq!(unrepresentable(yaml), None);
+    }
+
+    /// SPEC-4.3.83: no shipped native action holds a key its editor cannot show.
+    #[test]
+    fn shipped_native_actions_are_fully_representable() {
+        let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/actions");
+        let mut seen = 0;
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.extension().and_then(|e| e.to_str()) != Some("yml") {
+                continue;
+            }
+            let raw = std::fs::read_to_string(&path).unwrap();
+            let loaded = crate::action::validate_str(&raw, &path.display().to_string()).unwrap();
+            if loaded.action.native.is_none() {
+                continue;
+            }
+            seen += 1;
+            assert_eq!(unrepresentable(&raw), None, "{}", path.display());
+        }
+        assert!(seen > 0, "no shipped native action found under {dir}");
     }
 }

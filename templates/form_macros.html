@@ -6,7 +6,7 @@
 {# Styling for every structured editor. Emitted once per page by the template. #}
 {% macro form_styles() %}
 <style>
-  .yt-form .grid2 { display: grid; grid-template-columns: repeat(auto-fill, minmax(300px, 1fr)); gap: 12px 20px; }
+  .yt-form .grid2 { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(300px, 100%), 1fr)); gap: 12px 20px; }
   .yt-form .fld { display: flex; flex-direction: column; gap: 4px; }
   .yt-form .fld > span { color: var(--fg-dim); font-size: 12px; }
   .yt-form .fld input, .yt-form .fld select {
@@ -16,6 +16,11 @@
   .yt-form .fld-inline { display: flex; align-items: center; gap: 8px; margin-top: 4px; }
   .yt-form .fld-inline span { font-size: 13px; }
   .yt-form .card { margin-bottom: 16px; }
+  /* SPEC-4.3.84: editor cards in two columns when the width allows, one below that. */
+  form.form-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(420px, 100%), 1fr)); gap: 18px 28px; align-items: start; }
+  .form-grid > .form-col { display: flex; flex-direction: column; gap: 18px; min-width: 0; }
+  .form-grid > .form-col > * { margin: 0; }
+  .form-grid > .row-actions { grid-column: 1 / -1; }
   .yt-form .card h3 { color: var(--fg-dim); text-transform: uppercase; letter-spacing: 0.05em; font-size: 12px; }
   .yt-form .hint { font-size: 12px; margin: 8px 0 0; }
   .yt-form textarea {
@@ -88,13 +93,14 @@
 <p class="hint dim">{{ hint }}</p>
 {% endmacro %}
 
-{% macro identity_block(name, name_placeholder, enabled, workdir_base, link_template) %}
+{% macro identity_block(name, name_placeholder, enabled, workdir_base, link_template, dedup_key) %}
 <div class="card">
   <h3>Identity</h3>
   <div class="grid2">
     {% call textfield("Name", "name", name, name_placeholder) %}
     {% call textfield("Workdir base", "workdir_base", workdir_base, "/data/workdirs") %}
     {% call textfield("Link template", "link_template", link_template, "https://youtrack.example.com/issue/{key}") %}
+    {% call textfield("Dedup key", "dedup_key", dedup_key, "blank = one job per issue key") %}
   </div>
   {% call checkbox("enabled", enabled, "Enabled (action is scheduled and eligible to run)") %}
 </div>
@@ -160,9 +166,9 @@
 {% endmacro %}
 
 {% macro limits_block(max_attempts_per_key, max_runs_per_day, claude_timeout_seconds, daily_budget_usd, run_budget_usd, budget_warn_fraction, max_issues_per_run) %}
-<div class="card">
-  <h3>Limits</h3>
-  <div class="grid2">
+<details class="col" data-pref="form-limits"{% if crate::web::shell::open("form-limits", false) %} open{% endif %}>
+  <summary>{{ crate::web::shell::icon("chev")|safe }}<span>Limits</span><span class="fig">Daily budget: {% if daily_budget_usd.is_empty() %}none{% else %}${{ daily_budget_usd }}{% endif %}</span></summary>
+  <div class="body grid2">
     {% call numfield("Max attempts per key", "limit_max_attempts_per_key", max_attempts_per_key, "unset = no cap", "1") %}
     {% call numfield("Max runs per day", "limit_max_runs_per_day", max_runs_per_day, "unset = no cap", "1") %}
     {% call numfield("Claude timeout (seconds)", "limit_claude_timeout_seconds", claude_timeout_seconds, "unset = no timeout", "1") %}
@@ -173,6 +179,40 @@
     {% call numfield("Budget warning fraction", "limit_budget_warn_fraction", budget_warn_fraction, "unset = 0.8", "0.05") %}
     {% call numfield("Max issues per run", "limit_max_issues_per_run", max_issues_per_run, "unset = 25; 0 = create none", "1") %}
   </div>
+</details>
+{% endmacro %}
+
+{# A privacy option: blank keeps the visibility block's default. #}
+{% macro privacy_option(label, fname, value) %}
+<label class="fld">
+  <span>{{ label }}</span>
+  <select name="{{ fname }}">
+    <option value=""{% if value.is_empty() %} selected{% endif %}>(the block default)</option>
+    <option value="true"{% if value.as_str() == "true" %} selected{% endif %}>true</option>
+    <option value="false"{% if value.as_str() == "false" %} selected{% endif %}>false</option>
+  </select>
+</label>
+{% endmacro %}
+
+{% macro review_block(review_timeout_seconds) %}
+<div class="card">
+  <h3>Review</h3>
+  <div class="grid2">
+    {% call numfield("Review timeout (seconds)", "limit_review_timeout_seconds", review_timeout_seconds, "unset = 1800; 0 is rejected", "1") %}
+  </div>
+  <p class="hint dim">Timeout for the post-success review session: a fresh-context claude session that checks the completed work against the issue before the PR is promoted from draft to ready.</p>
+</div>
+{% endmacro %}
+
+{% macro concurrency_block(max_parallel, key, max_ci_in_flight_per_repo) %}
+<div class="card">
+  <h3>Concurrency</h3>
+  <div class="grid2">
+    {% call numfield("Max parallel", "concurrency_max_parallel", max_parallel, "1 = strictly sequential", "1") %}
+    {% call textfield("Concurrency key", "concurrency_key", key, "project, repo, workflow") %}
+    {% call numfield("Max CI in flight per repo", "concurrency_max_ci_in_flight_per_repo", max_ci_in_flight_per_repo, "3 default; 0 = no cap", "0") %}
+  </div>
+  <span class="dim" style="font-size: 12px; margin-top: 4px; display: block;">Max parallel is the per-run cap on distinct-key jobs in flight. The comma-separated key names the job fields whose values compose the per-key serialization scope (per-key concurrency is fixed at 1). Max CI in flight per repo defers a pickup, and holds a behind-base branch update, while that many runner PRs on the repo have CI pending; 0 disables both. The defaults (max parallel 1, key <code>project, repo, workflow</code>, cap 3) are omitted from the saved file.</span>
 </div>
 {% endmacro %}
 

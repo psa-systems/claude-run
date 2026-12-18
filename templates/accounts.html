@@ -1,24 +1,27 @@
 {% extends "base.html" %}
 {% block title %}Accounts - claude-run{% endblock %}
-{% block breadcrumb %}<a href="/">Dashboard</a><span class="sep">/</span><span class="current">Accounts</span>{% endblock %}
+{% block breadcrumb %}<a href="/admin">Admin</a><span aria-hidden="true">/</span><span class="current">Accounts</span>{% endblock %}
+{% block bar_title %}Accounts{% endblock %}
+{% block heading %}Accounts{% endblock %}
+{% block desc %}People who can sign in. Each one sets up a second factor on first sign-in.{% endblock %}
 {% block main %}
 
-<h2>Accounts</h2>
+
 
 {% if let Some(e) = error %}
-<div class="card" style="border-color: var(--bad); margin-bottom: 16px;">
+<div class="card" style="border-color: var(--bad); margin-bottom: 16px;">{{ crate::web::shell::icon("failure")|safe }} 
   <strong style="color: var(--bad);">{{ e }}</strong>
 </div>
 {% endif %}
 
 {% if let Some(addr) = invite_sent_to %}
-<div class="card" style="border-color: var(--ok); margin-bottom: 16px;">
+<div class="card" style="border-color: var(--ok); margin-bottom: 16px;">{{ crate::web::shell::icon("success")|safe }} 
   <strong style="color: var(--ok);">Invite sent to {{ addr }}.</strong>
 </div>
 {% endif %}
 
 {% if let Some(link) = new_invite_link %}
-<div class="card" style="border-color: var(--ok); margin-bottom: 16px;">
+<div class="card" style="border-color: var(--ok); margin-bottom: 16px;">{{ crate::web::shell::icon("success")|safe }} 
   <strong style="color: var(--ok);">Invite created.</strong>
   <span class="dim">This link is shown once and works for 72 hours. Share it with the person you are inviting:</span>
   <div class="kv" style="margin-top: 8px;"><dt>Link</dt><dd>{{ link }}</dd></div>
@@ -35,8 +38,8 @@
     <tbody>
       {% for a in accounts %}
       <tr>
-        <td class="mono">{{ a.username }}{% if a.id == current_id %} <span class="badge neutral">you</span>{% endif %}</td>
-        <td>{% if a.totp_enrolled %}<span class="badge ok">enrolled</span>{% else %}<span class="badge warn">not enrolled</span>{% endif %}</td>
+        <td class="mono">{{ a.username }}{% if a.id == current_id %} <span class="badge neutral">{{ crate::web::shell::badge_icon("neutral")|safe }}you</span>{% endif %}</td>
+        <td>{% if a.totp_enrolled %}<span class="badge ok">{{ crate::web::shell::badge_icon("ok")|safe }}enrolled</span>{% else %}<span class="badge warn">{{ crate::web::shell::badge_icon("warn")|safe }}not enrolled</span>{% endif %}</td>
         <td class="dim">{{ a.created_at }}</td>
         <td class="dim">{% if let Some(c) = a.created_by %}{{ c }}{% else %}-{% endif %}</td>
         <td class="row-actions">
@@ -57,7 +60,7 @@
   <h3>Invites</h3>
   <span class="dim">A single-use link that lets someone create their own account. It expires 72 hours after creation if unused. Give an email address to send the link instead of showing it here.</span>
   <form method="post" action="/settings/accounts/invite" style="margin-top: 12px;">
-    <input type="email" name="email" placeholder="person@example.com" {% if !email_configured %}disabled{% endif %}>
+    <input type="email" name="email" aria-label="Email address to invite" placeholder="person@example.com" {% if !email_configured %}disabled{% endif %}>
     <button type="submit" class="btn">Create invite</button>
     {% if !email_configured %}
     <span class="dim">Set up the Email (SMTP) card in <a href="/settings">Settings</a> to invite by email.</span>

@@ -1,0 +1,11 @@
+{% extends "bare.html" %}
+{% block title %}{{ e.reason }} - claude-run{% endblock %}
+{% block main %}
+<div class="auth wide">
+  <div class="brand"><img src="/static/brand-mark.png" alt="" width="28" height="28"><span>claude-run</span></div>
+  <h1>{% if e.status == 404 %}Page not found{% else %}{{ e.reason }}{% endif %}</h1>
+  <p class="sub">{{ e.message }}</p>
+  <div class="err" role="alert">{{ crate::web::shell::icon("failure")|safe }}<span>Error {{ e.status }}</span></div>
+  <a class="btn primary" href="{{ e.home }}">Go to sign in</a>
+</div>
+{% endblock %}

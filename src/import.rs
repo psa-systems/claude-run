@@ -51,9 +51,12 @@ pub const TABLES: &[&str] = &[
     "web_accounts",
     "web_account_recovery_codes",
     "web_invites",
+    "web_account_notification_prefs",
+    "notification_events",
     "runs",
     "job_outcomes",
     "attempt_steps",
+    "attempt_failures",
     "run_events",
     "run_inflight_jobs",
     "ci_failures",
@@ -65,6 +68,8 @@ pub const TABLES: &[&str] = &[
     "peer_work_events",
     "run_summaries",
     "peer_cursors",
+    "web_ui_prefs",
+    "web_page_visits",
 ];
 
 /// sqlx's own bookkeeping table. The target ran its own migration set before
@@ -80,12 +85,14 @@ const IDENTITY_COLUMNS: &[(&str, &str)] = &[
     ("runs", "id"),
     ("job_outcomes", "id"),
     ("attempt_steps", "id"),
+    ("attempt_failures", "id"),
     ("secrets", "id"),
     ("api_keys", "id"),
     ("web_admin_recovery_codes", "id"),
     ("web_accounts", "id"),
     ("web_account_recovery_codes", "id"),
     ("web_invites", "id"),
+    ("notification_events", "id"),
     ("run_events", "id"),
     ("ci_failures", "id"),
     ("ci_failure_runs", "id"),
@@ -683,6 +690,27 @@ mod tests {
         .execute(pool)
         .await
         .unwrap();
+        sqlx::query(sqlx::AssertSqlSafe(q(
+            "INSERT INTO web_account_notification_prefs (account_id, desktop_enabled, email_enabled, email_address) VALUES (?, ?, ?, ?)",
+        )))
+        .bind(1i64)
+        .bind(1i64)
+        .bind(0i64)
+        .bind(None::<String>)
+        .execute(pool)
+        .await
+        .unwrap();
+        sqlx::query(sqlx::AssertSqlSafe(q(
+            "INSERT INTO notification_events (kind, dedup_key, message, created_at, cleared_at) VALUES (?, ?, ?, ?, ?)",
+        )))
+        .bind("login_required")
+        .bind("login")
+        .bind("[instance] login required")
+        .bind("2026-09-01T00:00:00Z")
+        .bind(None::<String>)
+        .execute(pool)
+        .await
+        .unwrap();
         let run_id: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(q("INSERT INTO runs (action_name, started_at, ended_at, exit_code, jobs_processed, triggered_by) VALUES (?, ?, ?, ?, ?, ?) RETURNING id")))
             .bind("youtrack").bind("2026-09-01T00:00:00Z").bind(None::<String>).bind(None::<i64>).bind(1i64).bind("cli")
             .fetch_one(pool).await.unwrap();
@@ -694,6 +722,10 @@ mod tests {
             .bind(run_id).bind("youtrack").bind("PROJ-1").bind(1i64).bind(1i64).bind("initial")
             .bind("clone").bind("clone").bind("2026-09-01T00:00:00Z").bind("2026-09-01T00:00:10Z")
             .bind(1i64).bind(None::<String>)
+            .execute(pool).await.unwrap();
+        sqlx::query(sqlx::AssertSqlSafe(q("INSERT INTO attempt_failures (action_name, job_key, attempt, path, cause, tip_sha, recorded_at) VALUES (?, ?, ?, ?, ?, ?, ?)")))
+            .bind("youtrack").bind("PROJ-1").bind(1i64).bind("pr_create").bind("refused")
+            .bind("abc123").bind("2026-09-01T00:00:00Z")
             .execute(pool).await.unwrap();
         sqlx::query(sqlx::AssertSqlSafe(q("INSERT INTO run_events (run_id, action_name, ts, level, context, message) VALUES (?, ?, ?, ?, ?, ?)")))
             .bind(run_id).bind("youtrack").bind("2026-09-01T00:00:00Z").bind("info").bind(None::<String>).bind("started")
@@ -846,6 +878,26 @@ mod tests {
         .bind(7i64)
         .bind("2026-09-01T00:00:00Z")
         .bind(None::<String>)
+        .execute(pool)
+        .await
+        .unwrap();
+        sqlx::query(sqlx::AssertSqlSafe(q(
+            "INSERT INTO web_ui_prefs (account_id, key, value, updated_at) VALUES (?, ?, ?, ?)",
+        )))
+        .bind(1i64)
+        .bind("nav:Insights")
+        .bind("closed")
+        .bind("2026-09-01T00:00:00Z")
+        .execute(pool)
+        .await
+        .unwrap();
+        sqlx::query(sqlx::AssertSqlSafe(q(
+            "INSERT INTO web_page_visits (account_id, day, nav_group, visits) VALUES (?, ?, ?, ?)",
+        )))
+        .bind(1i64)
+        .bind("2026-09-01")
+        .bind("Operate")
+        .bind(3i64)
         .execute(pool)
         .await
         .unwrap();

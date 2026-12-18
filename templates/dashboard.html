@@ -1,6 +1,37 @@
 {% extends "base.html" %}
-{% block title %}claude-run dashboard{% endblock %}
-{% block breadcrumb %}<span class="current">Dashboard</span>{% endblock %}
+{% block title %}Overview - claude-run{% endblock %}
+{% block head %}
+<style>
+.lane{border:1px solid var(--line);border-radius:8px;background:var(--panel);padding:12px 14px;margin:8px 0;display:flex;flex-direction:column;gap:8px}
+.lane.at-risk{border-color:var(--bad)}
+.lane.over-median{border-color:var(--warn)}
+.lane-head{display:flex;flex-wrap:wrap;gap:10px;align-items:center}
+.timeline{display:flex;gap:2px;height:12px;border-radius:3px;overflow:hidden;background:var(--bg)}
+.timeline span{display:block;min-width:4px}
+.timeline .seg-done{background:var(--accent)}
+.timeline .seg-failed{background:var(--bad)}
+.timeline .seg-now{background:repeating-linear-gradient(90deg,var(--ok) 0 10px,var(--okbg) 10px 20px);animation:tick 1.2s linear infinite;background-size:20px 100%}
+@keyframes tick{from{background-position:0 0}to{background-position:20px 0}}
+@media (prefers-reduced-motion:reduce){.timeline .seg-now{animation:none}}
+html[data-inflight="compact"] .if-comfy{display:none}
+html:not([data-inflight="compact"]) .if-compact{display:none}
+</style>
+{% endblock %}
+{% block after %}{% include "tour.html" %}
+<script>
+document.querySelectorAll('[data-view]').forEach(function (b) {
+  b.addEventListener('click', function () {
+    document.documentElement.dataset.inflight = b.dataset.view;
+    document.querySelectorAll('[data-view]').forEach(function (x) { x.setAttribute('aria-pressed', String(x === b)); });
+    window.crAppearance(null, null);
+  });
+});
+</script>
+{% endblock %}
+{% block bar_title %}Overview{% endblock %}
+{% block heading %}Overview{% endblock %}
+{% block desc %}What is running now, what needs you, and how the last week went.{% endblock %}
+{% block page_actions %}<a class="btn" href="/runs">All runs</a><a class="btn primary" href="/actions/new">New action</a>{% endblock %}
 {% block main %}
 
 <div id="poll-region"
@@ -36,15 +67,15 @@
    one. #}
 
 {% if events_24h > 0 %}
-  <div class="card" style="border-color: var(--bad); margin-bottom: 16px;">
-    <strong style="color: var(--bad);">{{ events_24h }} errors / warnings in the last 24h.</strong>
+  <div class="banner bad">{{ crate::web::shell::icon("failure")|safe }}<div>
+    <strong>{{ events_24h }} errors / warnings in the last 24h.</strong>
     {% if access_failure_events > 0 %}
       <span>{{ access_failure_events }} of them are still-open repo-access failures across
       {{ access_failure_groups }} repo(s): those issues are skipped each poll and left Queued. Run an
       <a href="/access">access check</a> to see which credential and scope is short.</span>
     {% endif %}
     <a href="/logs?since=24h">View logs</a>
-  </div>
+  </div></div>
 {% endif %}
 
 {# Dependency gates that have held an issue past the staleness
@@ -54,8 +85,8 @@
    hand. Read straight off the gate table, so it clears itself the moment the
    blockers resolve. #}
 {% if !stale_gates.is_empty() %}
-  <div class="card" style="border-color: var(--warn); margin-bottom: 16px;">
-    <strong style="color: var(--warn);">Dependency gates blocked over an hour</strong>
+  <div class="banner warn">{{ crate::web::shell::icon("warning")|safe }}<div style="min-width:0;flex:1">
+    <strong>Dependency gates blocked over an hour</strong>
     <div class="dim" style="margin-top: 6px;">These issues stay Queued and consume no attempt.
     "recheck overdue" means the gate's own re-evaluation deadline passed without the issue being
     re-evaluated, so the blockers may already be resolved.</div>
@@ -71,16 +102,16 @@
           <td class="dim">{{ g.updated_at()|datetime }}</td>
           <td>
             {% if g.recheck_overdue() %}
-              <span class="badge bad">overdue {{ g.recheck_overdue_for() }}</span>
+              <span class="badge bad">{{ crate::web::shell::badge_icon("bad")|safe }}overdue {{ g.recheck_overdue_for() }}</span>
             {% else %}
-              <span class="badge neutral">on schedule</span>
+              <span class="badge neutral">{{ crate::web::shell::badge_icon("neutral")|safe }}on schedule</span>
             {% endif %}
           </td>
         </tr>
         {% endfor %}
       </tbody>
     </table>
-  </div>
+  </div></div>
 {% endif %}
 
 {# Jobs parked at their action's per-key attempt cap, the sibling of
@@ -90,8 +121,8 @@
    Each row carries a Reset control that clears the counter so the
    key can be retried, and the banner clears itself once the row is gone. #}
 {% if !attempt_cap_hits.is_empty() %}
-  <div class="card" style="border-color: var(--warn); margin-bottom: 16px;">
-    <strong style="color: var(--warn);">Jobs parked at the attempt cap</strong>
+  <div class="banner warn">{{ crate::web::shell::icon("warning")|safe }}<div style="min-width:0;flex:1">
+    <strong>Jobs parked at the attempt cap</strong>
     <div class="dim" style="margin-top: 6px;">These jobs have used every attempt their action allows
     (<code>limits.max_attempts_per_key</code>), so each poll skips them and they never move. Finish the
     job by hand (resolve the issue, or change its <code>AI Agent</code> value), then use Reset to clear
@@ -119,13 +150,13 @@
         {% endfor %}
       </tbody>
     </table>
-  </div>
+  </div></div>
 {% endif %}
 
 {% if let Some(g) = global_pause %}
   <h2>Globally paused</h2>
   <div class="card">
-    <span class="badge pause">paused</span>
+    <span class="badge pause">{{ crate::web::shell::badge_icon("pause")|safe }}paused</span>
     Since {{ g.paused_at|datetime }}{% if let Some(r) = g.reason %} - {{ r }}{% endif %}.
     <form hx-post="/api/resume"
           hx-swap="none"
@@ -151,34 +182,63 @@
   </div>
 </div>
 
-<h2>In flight</h2>
+<section aria-labelledby="inflight-h" id="inflight">
+<div style="display:flex;flex-wrap:wrap;gap:12px;align-items:center;justify-content:space-between;margin:28px 0 12px">
+  <h2 id="inflight-h" style="margin:0">In flight</h2>
+  <div class="seg" role="group" aria-label="In-flight view">
+    <button type="button" data-view="comfortable" aria-pressed="{% if crate::web::shell::ctx().appearance.compact %}false{% else %}true{% endif %}">Comfortable</button>
+    <button type="button" data-view="compact" aria-pressed="{% if crate::web::shell::ctx().appearance.compact %}true{% else %}false{% endif %}">Compact</button>
+  </div>
+</div>
 {% if let Some(err) = live.inflight_error %}
-  <div class="card" role="alert" style="border-left: 4px solid var(--bad);"><strong>The in-flight jobs could not be read:</strong> {{ err }}</div>
+  <div class="banner bad" role="alert">{{ crate::web::shell::icon("failure")|safe }}<div><strong>The in-flight jobs could not be read:</strong> {{ err }}</div></div>
 {% else if live.inflight.is_empty() %}
   <div class="card"><span class="dim">No jobs in flight.</span></div>
 {% else %}
   <div class="meta">{{ live.inflight.len() }} job(s) in flight</div>
+  <div class="if-comfy">
+  {% for j in live.inflight %}
+    <div class="lane {{ j.highlight }}">
+      <div class="lane-head">
+        <span class="mono"><strong>{{ j.job_key }}</strong></span>
+        <span class="dim">{{ j.action }}, {{ j.stage }}</span>
+        {% if j.highlight == "at-risk" %}<span class="badge bad">{{ crate::web::shell::badge_icon("bad")|safe }}at risk</span>{% else if j.highlight == "over-median" %}<span class="badge warn">{{ crate::web::shell::badge_icon("warn")|safe }}over median</span>{% endif %}
+        <span class="mono" style="margin-left:auto">{{ j.elapsed }}{% if j.highlight == "at-risk" %} (at risk){% else if j.highlight == "over-median" %} (over median){% endif %}</span>
+        <a href="{{ j.stream_href }}">Stream<span class="sr"> for {{ j.job_key }}</span></a>
+      </div>
+      <div class="timeline" role="img" aria-label="Steps: {% for g in j.segments %}{{ g.label }}{% if !loop.last %}; {% endif %}{% endfor %}">
+        {% for g in j.segments %}<span class="seg-{{ g.class }}" style="flex-grow: {{ g.pct }}" title="{{ g.label }}"></span>{% endfor %}
+      </div>
+      <div class="dim" style="font-size:13px">Current step: {{ j.step }}. Median of last 20: {{ j.median }}.</div>
+    </div>
+  {% endfor %}
+  </div>
+  <div class="if-compact tbl">
   <table>
-    <thead><tr><th>Action</th><th>Issue</th><th>Stage</th><th>Current step</th><th>Elapsed</th><th>Median of last 20</th></tr></thead>
+    <caption class="sr">Jobs in flight</caption>
+    <thead><tr><th scope="col">Issue</th><th scope="col">Action</th><th scope="col">Stage</th><th scope="col">Current step</th><th scope="col">Elapsed</th><th scope="col">Median of last 20</th><th scope="col"><span class="sr">Stream</span></th></tr></thead>
     <tbody>
       {% for j in live.inflight %}
-        <tr class="{{ j.highlight }}"{% if j.highlight == "at-risk" %} style="background: rgba(192, 57, 43, 0.15);"{% else if j.highlight == "over-median" %} style="background: rgba(230, 126, 34, 0.15);"{% endif %}>
-          <td class="mono dim">{{ j.action }}</td>
+        <tr class="{{ j.highlight }}">
           <td class="mono">{{ j.job_key }}</td>
+          <td class="mono dim">{{ j.action }}</td>
           <td class="mono">{{ j.stage }}</td>
           <td class="mono">{{ j.step }}</td>
-          <td class="mono">{{ j.elapsed }}{% if j.highlight == "at-risk" %} (at risk){% else if j.highlight == "over-median" %} (over median){% endif %}</td>
+          <td class="mono">{% if j.highlight == "at-risk" %}{{ crate::web::shell::badge_icon("bad")|safe }} {% else if j.highlight == "over-median" %}{{ crate::web::shell::badge_icon("warn")|safe }} {% endif %}{{ j.elapsed }}{% if j.highlight == "at-risk" %} (at risk){% else if j.highlight == "over-median" %} (over median){% endif %}</td>
           <td class="mono">{{ j.median }}</td>
+          <td><a href="{{ j.stream_href }}">Stream<span class="sr"> for {{ j.job_key }}</span></a></td>
         </tr>
       {% endfor %}
     </tbody>
   </table>
+  </div>
 {% endif %}
+</section>
 
 <h2>Last 7 days</h2>
 <h3>Mean attempt duration by action</h3>
 {% if let Some(err) = live.means_error %}
-  <div class="card" role="alert" style="border-left: 4px solid var(--bad);"><strong>The mean attempt durations could not be read:</strong> {{ err }}</div>
+  <div class="banner bad" role="alert">{{ crate::web::shell::icon("failure")|safe }}<div><strong>The mean attempt durations could not be read:</strong> {{ err }}</div></div>
 {% else if live.means.is_empty() %}
   <div class="card"><span class="dim">No completed attempts in the last 7 days.</span></div>
 {% else %}
@@ -196,7 +256,7 @@
 {% endif %}
 <h3>Time by kind</h3>
 {% if let Some(err) = live.kinds_error %}
-  <div class="card" role="alert" style="border-left: 4px solid var(--bad);"><strong>The time-by-kind series could not be read:</strong> {{ err }}</div>
+  <div class="banner bad" role="alert">{{ crate::web::shell::icon("failure")|safe }}<div><strong>The time-by-kind series could not be read:</strong> {{ err }}</div></div>
 {% else if live.kinds.is_empty() %}
   <div class="card"><span class="dim">No step data recorded in the last 7 days.</span></div>
 {% else %}
@@ -213,24 +273,24 @@
   </table>
 {% endif %}
 
-<h2>Actions <a href="/actions/new" style="float: right; font-size: 11px; text-transform: none; letter-spacing: 0;">+ New action</a></h2>
+<h2>Actions <a href="/actions" style="font-size:14px;font-weight:400;margin-left:10px">All actions</a></h2>
 <div class="grid">
   {% for a in actions %}
     <div class="card">
       <h3><a href="/actions/{{ a.name }}">{{ a.name }}</a></h3>
       <div class="meta">
         {% if a.synthetic %}
-          <span class="badge ok">event-driven</span> - {{ a.name }} (read-only)
-          {% if a.paused.is_some() %}<span class="badge pause">paused</span>{% endif %}
+          <span class="badge ok">{{ crate::web::shell::badge_icon("ok")|safe }}event-driven</span> - {{ a.name }} (read-only)
+          {% if a.paused.is_some() %}<span class="badge pause">{{ crate::web::shell::badge_icon("pause")|safe }}paused</span>{% endif %}
         {% else %}
           {% if a.parse_error.is_some() %}
-            <span class="badge bad">parse error</span>
+            <span class="badge bad">{{ crate::web::shell::badge_icon("bad")|safe }}parse error</span>
           {% else if !a.enabled %}
-            <span class="badge neutral">disabled</span>
+            <span class="badge neutral">{{ crate::web::shell::badge_icon("neutral")|safe }}disabled</span>
           {% else if a.paused.is_some() %}
-            <span class="badge pause">paused</span>
+            <span class="badge pause">{{ crate::web::shell::badge_icon("pause")|safe }}paused</span>
           {% else %}
-            <span class="badge ok">enabled</span>
+            <span class="badge ok">{{ crate::web::shell::badge_icon("ok")|safe }}enabled</span>
           {% endif %}
           {% if let Some(k) = a.schedule_kind %}
             - {{ k }}{% if let Some(s) = a.schedule_spec %} {{ s }}{% endif %}
@@ -289,7 +349,7 @@
       style="margin: 4px 0 14px; display: flex; gap: 12px; align-items: center; flex-wrap: wrap;">
   <label style="font-size: 12px; text-transform: none; letter-spacing: 0; font-weight: normal;">
     State
-    <select name="ci_state" hx-trigger="change"
+    <select name="ci_state" aria-label="CI failure state" hx-trigger="change"
             hx-get="/" hx-include="#ci-failures-form, #search-form"
             hx-target="#poll-region" hx-select="#poll-region" hx-swap="morph:outerHTML">
       <option value=""{% if ci_state.is_empty() %} selected{% endif %}>all</option>
@@ -300,7 +360,7 @@
   </label>
   <label style="font-size: 12px; text-transform: none; letter-spacing: 0; font-weight: normal;">
     Bucket
-    <select name="ci_bucket" hx-trigger="change"
+    <select name="ci_bucket" aria-label="CI failure bucket" hx-trigger="change"
             hx-get="/" hx-include="#ci-failures-form, #search-form"
             hx-target="#poll-region" hx-select="#poll-region" hx-swap="morph:outerHTML">
       <option value=""{% if ci_bucket.is_empty() %} selected{% endif %}>all</option>
@@ -312,7 +372,7 @@
   </label>
   <label style="font-size: 12px; text-transform: none; letter-spacing: 0; font-weight: normal;">
     Repo
-    <select name="ci_repo" hx-trigger="change"
+    <select name="ci_repo" aria-label="CI failure repository" hx-trigger="change"
             hx-get="/" hx-include="#ci-failures-form, #search-form"
             hx-target="#poll-region" hx-select="#poll-region" hx-swap="morph:outerHTML">
       <option value=""{% if ci_repo.is_empty() %} selected{% endif %}>all</option>
@@ -333,8 +393,8 @@
         <td class="mono">{{ f.repo() }}</td>
         <td class="mono">{{ f.workflow_id() }}</td>
         <td class="mono">{{ f.job_name() }}</td>
-        <td><span class="badge neutral">{{ f.state() }}</span></td>
-        <td><span class="badge neutral">{{ f.bucket() }}</span></td>
+        <td><span class="badge neutral">{{ crate::web::shell::badge_icon("neutral")|safe }}{{ f.state() }}</span></td>
+        <td><span class="badge neutral">{{ crate::web::shell::badge_icon("neutral")|safe }}{{ f.bucket() }}</span></td>
         <td class="dim">{{ f.infra_kind() }}</td>
         <td class="mono">{{ f.pr_html()|safe }}</td>
         <td class="mono">{{ f.issue_html()|safe }}</td>
@@ -370,7 +430,7 @@
   </div>
 {% endif %}
 
-<h2>{% if search.is_some() %}Search results{% else %}Recent runs{% endif %}</h2>
+<h2>{% if search.is_some() %}Search results{% else %}Recent runs{% endif %} <a href="/runs" style="font-size:14px;font-weight:400;margin-left:10px">All runs</a></h2>
 
 {# Content search over job summaries, with an opt-in checkbox to
    also grep the per-attempt stream logs. Submitting morph-swaps the poll-region
@@ -382,8 +442,9 @@
       hx-swap="morph:outerHTML"
       hx-trigger="submit"
       style="margin: 4px 0 14px; display: flex; gap: 12px; align-items: center; flex-wrap: wrap;">
-  <input type="search" name="q" value="{{ search_q }}"
-         placeholder="Search run summaries..." autocomplete="off"
+  <label for="dash-q" class="sr">Search run summaries</label>
+  <input id="dash-q" type="search" name="q" value="{{ search_q }}"
+         placeholder="Search run summaries" autocomplete="off"
          style="flex: 1 1 260px; min-width: 160px;">
   <label style="font-size: 12px; text-transform: none; letter-spacing: 0; font-weight: normal; cursor: pointer;">
     <input type="checkbox" name="in_stream" value="true" {% if in_stream %}checked{% endif %}>
@@ -414,7 +475,7 @@
      established whether these runs match, so they are named here instead of
      being folded into the no-match set. #}
   {% if !sr.unreadable.is_empty() %}
-    <div class="card" style="border-color: var(--warn); margin-bottom: 16px;">
+    <div class="card" style="border-color: var(--warn); margin-bottom: 16px;">{{ crate::web::shell::icon("warning")|safe }} 
       <strong style="color: var(--warn);">{{ sr.unreadable.len() }} stream log(s) could not be read</strong>
       <div class="dim" style="margin-top: 6px;">These attempts were skipped mid-read, so this search says nothing
       about them either way: they may contain "{{ sr.q }}". A log truncated by a full disk reads like this.</div>
@@ -448,13 +509,13 @@
             <td class="mono">{{ h.attempt }}</td>
             <td class="mono dim">{{ h.ts|datetime }}</td>
             <td class="mono">
-              {% if h.timed_out %}<span class="badge warn">timed out</span>
-              {% else if h.ok %}<span class="badge ok">ok</span>
-              {% else %}<span class="badge bad">fail</span>{% endif %}
+              {% if h.timed_out %}<span class="badge warn">{{ crate::web::shell::badge_icon("warn")|safe }}timed out</span>
+              {% else if h.ok %}<span class="badge ok">{{ crate::web::shell::badge_icon("ok")|safe }}ok</span>
+              {% else %}<span class="badge bad">{{ crate::web::shell::badge_icon("bad")|safe }}fail</span>{% endif %}
             </td>
             <td>
-              {% if h.matched_summary %}<span class="badge neutral">summary</span>{% endif %}
-              {% if h.matched_stream %}<span class="badge neutral">stream</span>{% endif %}
+              {% if h.matched_summary %}<span class="badge neutral">{{ crate::web::shell::badge_icon("neutral")|safe }}summary</span>{% endif %}
+              {% if h.matched_stream %}<span class="badge neutral">{{ crate::web::shell::badge_icon("neutral")|safe }}stream</span>{% endif %}
             </td>
             <td class="dim" style="font-family: var(--mono); font-size: 11px;">{{ h.snippet }}</td>
           </tr>
@@ -477,13 +538,13 @@
         <th><a href="#" class="sort-link"
                hx-get="/?{{ view.sort_query("run") }}" hx-include="#search-form, #ci-failures-form"
                hx-target="#poll-region" hx-select="#poll-region" hx-swap="morph:outerHTML"
-               >Run{{ view.arrow("run") }}</a></th>
+               >Run{{ view.arrow("run")|safe }}</a></th>
         <th>
           <a href="#" class="sort-link"
              hx-get="/?{{ view.sort_query("action") }}" hx-include="#search-form, #ci-failures-form"
              hx-target="#poll-region" hx-select="#poll-region" hx-swap="morph:outerHTML"
-             >Action{{ view.arrow("action") }}</a>
-          <select name="action" hx-trigger="change"
+             >Action{{ view.arrow("action")|safe }}</a>
+          <select name="action" aria-label="Filter by action" hx-trigger="change"
                   hx-get="/?{{ view.query_without("action") }}" hx-include="#search-form, #ci-failures-form"
                   hx-target="#poll-region" hx-select="#poll-region" hx-swap="morph:outerHTML">
             <option value=""{% if view.action.is_empty() %} selected{% endif %}>all</option>
@@ -495,18 +556,18 @@
         <th><a href="#" class="sort-link"
                hx-get="/?{{ view.sort_query("started") }}" hx-include="#search-form, #ci-failures-form"
                hx-target="#poll-region" hx-select="#poll-region" hx-swap="morph:outerHTML"
-               >Started{{ view.arrow("started") }}</a></th>
+               >Started{{ view.arrow("started")|safe }}</a></th>
         <th><a href="#" class="sort-link"
                hx-get="/?{{ view.sort_query("ended") }}" hx-include="#search-form, #ci-failures-form"
                hx-target="#poll-region" hx-select="#poll-region" hx-swap="morph:outerHTML"
-               >Ended{{ view.arrow("ended") }}</a></th>
+               >Ended{{ view.arrow("ended")|safe }}</a></th>
         <th><a href="#" class="sort-link"
                hx-get="/?{{ view.sort_query("duration") }}" hx-include="#search-form, #ci-failures-form"
                hx-target="#poll-region" hx-select="#poll-region" hx-swap="morph:outerHTML"
-               >Duration{{ view.arrow("duration") }}</a></th>
+               >Duration{{ view.arrow("duration")|safe }}</a></th>
         <th>
           Triggered
-          <select name="triggered" hx-trigger="change"
+          <select name="triggered" aria-label="Filter by trigger" hx-trigger="change"
                   hx-get="/?{{ view.query_without("triggered") }}" hx-include="#search-form, #ci-failures-form"
                   hx-target="#poll-region" hx-select="#poll-region" hx-swap="morph:outerHTML">
             <option value=""{% if view.triggered.is_empty() %} selected{% endif %}>all</option>
@@ -519,14 +580,14 @@
           <a href="#" class="sort-link"
              hx-get="/?{{ view.sort_query("jobs") }}" hx-include="#search-form, #ci-failures-form"
              hx-target="#poll-region" hx-select="#poll-region" hx-swap="morph:outerHTML"
-             >Jobs{{ view.arrow("jobs") }}</a>
+             >Jobs{{ view.arrow("jobs")|safe }}</a>
           {# Sort worst-first by the derived failed-job count. #}
           <a href="#" class="sort-link" style="color: var(--fg-dim);"
              hx-get="/?{{ view.sort_query("failed") }}" hx-include="#search-form, #ci-failures-form"
              hx-target="#poll-region" hx-select="#poll-region" hx-swap="morph:outerHTML"
-             >failed{{ view.arrow("failed") }}</a>
+             >failed{{ view.arrow("failed")|safe }}</a>
           {# Job-level outcome, independent of the run's Exit code. #}
-          <select name="outcome" hx-trigger="change"
+          <select name="outcome" aria-label="Filter by job outcome" hx-trigger="change"
                   hx-get="/?{{ view.query_without("outcome") }}" hx-include="#search-form, #ci-failures-form"
                   hx-target="#poll-region" hx-select="#poll-region" hx-swap="morph:outerHTML">
             <option value=""{% if view.outcome.is_empty() %} selected{% endif %}>all</option>
@@ -538,8 +599,8 @@
           <a href="#" class="sort-link"
              hx-get="/?{{ view.sort_query("exit") }}" hx-include="#search-form, #ci-failures-form"
              hx-target="#poll-region" hx-select="#poll-region" hx-swap="morph:outerHTML"
-             >Exit{{ view.arrow("exit") }}</a>
-          <select name="exit" hx-trigger="change"
+             >Exit{{ view.arrow("exit")|safe }}</a>
+          <select name="exit" aria-label="Filter by exit" hx-trigger="change"
                   hx-get="/?{{ view.query_without("exit") }}" hx-include="#search-form, #ci-failures-form"
                   hx-target="#poll-region" hx-select="#poll-region" hx-swap="morph:outerHTML">
             <option value=""{% if view.exit.is_empty() %} selected{% endif %}>all</option>
@@ -560,17 +621,17 @@
             <td class="mono dim">{{ r.ended_at.as_deref().unwrap_or("-")|datetime }}</td>
             <td class="mono">{{ r.duration() }}</td>
             <td class="dim">{{ r.triggered_by }}</td>
-            <td class="mono">{{ r.jobs_processed }}{% if r.failed_jobs > 0 %} <span style="color: var(--bad);">({{ r.failed_jobs }} failed)</span>{% endif %}</td>
+            <td class="mono">{{ r.jobs_processed }}{% if r.failed_jobs > 0 %} <span class="badge bad">{{ crate::web::shell::badge_icon("bad")|safe }}({{ r.failed_jobs }} failed)</span>{% endif %}</td>
             <td class="mono">
               {% match r.exit_code %}
-                {% when Some(0) %}<span class="badge ok">0</span>
+                {% when Some(0) %}<span class="badge ok">{{ crate::web::shell::badge_icon("ok")|safe }}0</span>
                 {# A run the global pause stopped is neither a
                    failure nor an operator cancel; badge it as its own outcome. #}
-                {% when Some(1) %}<span class="badge pause">paused</span>
-                {% when Some(130) %}<span class="badge cancel">cancelled</span>
-                {% when Some(c) %}<span class="badge bad">{{ c }}</span>
+                {% when Some(1) %}<span class="badge pause">{{ crate::web::shell::badge_icon("pause")|safe }}paused</span>
+                {% when Some(130) %}<span class="badge cancel">{{ crate::web::shell::badge_icon("cancel")|safe }}cancelled</span>
+                {% when Some(c) %}<span class="badge bad">{{ crate::web::shell::badge_icon("bad")|safe }}{{ c }}</span>
                 {% when None %}
-                  <span class="badge warn">running</span>
+                  <span class="badge warn">{{ crate::web::shell::badge_icon("run")|safe }}running</span>
                   <form hx-post="/api/runs/{{ r.id }}/cancel"
                         hx-swap="none"
                         hx-disabled-elt="find button"

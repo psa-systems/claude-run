@@ -345,13 +345,17 @@ PR comment "/claude ..." -> webhook -> authorize -> claude session -> push withi
   `write_projects` (default: the triggering issue's project), linked `relates to` / `depends on` / `is required for`,
   never as a subtask.
 
-- **SPEC-3.3.6**: `repo_tracker_refs: false` (default `true`) is for a public target repo: the built-in prompt's
-  commit-message step drops the `#{{key}}` line, and every push this action makes (the checkpoint push and
-  the final push in SPEC-3.3.8 through SPEC-3.3.19) is preceded by a scan of the branch name, every commit on the branch ahead of base, and (for
-  the final push) the PR title/body, for a bare tracker key. A hit aborts the run: nothing further is pushed, no PR is
-  opened, and the issue is parked Needs Review naming the offending text and where the unpushed work is preserved. The
-  triggering issue still gets its PR link through the runner's own comment, never repo text, and the CI-fix webhook
-  still finds the owning issue through `agent_pull_requests.issue_key`.
+- **SPEC-3.3.6**: `native.youtrack.privacy.forge.repo` holds two blocks, `public` and `private`. Each has three booleans:
+  `remove_private_references`, `include_system_references` and `include_ac`. Each run uses the block for the target
+  repository's visibility (SPEC-3.3.27). The defaults are:
+
+  | Option                      | `public` | `private` |
+  | --------------------------- | -------- | --------- |
+  | `remove_private_references` | `true`   | `false`   |
+  | `include_system_references` | `false`  | `true`    |
+  | `include_ac`                | `false`  | `true`    |
+
+  SPEC-3.3.28 through SPEC-3.3.30 define the options. The key `repo_tracker_refs` is not part of the schema.
 
 - **SPEC-3.3.7**: Finalize runs on every path and is the only place external mutations happen. Every path first applies SPEC-3.3.8 through SPEC-3.3.19, then:
   - marker file `.claude-run-needs-review`: commits pushed, field set to needs-review, no PR, `Needs-Info` tag added (name
@@ -488,6 +492,46 @@ PR comment "/claude ..." -> webhook -> authorize -> claude session -> push withi
   clone has no hooks installed, or the host has no `just install-hooks` recipe to run.
 
 - **SPEC-3.3.26**: Superseded by `SPEC-3.17.16`.
+
+- **SPEC-3.3.27**: At the start of every run, before the prompt is built, the runner asks the forge whether the target
+  repository is public, through one `Forge` method that every forge backend implements (Forgejo, GitHub, and any
+  backend `SPEC-8.2.2` resolves). The answer is public, private or unknown. A failed check is unknown. It is logged at
+  `warn` naming the repository and the cause, and the run's first tracker comment states that visibility could not be
+  determined and the `public` block was used. A public or unknown repository uses the `public` block, and a private
+  one uses the `private` block. The answer is not cached across runs.
+
+- **SPEC-3.3.28**: When the selected block has `remove_private_references: true`:
+  1. The built-in prompt gains a step forbidding any internal tracker reference in repo-visible text: branch names,
+     commit messages, code, comments, the PR title and body, and forge comments the agent writes.
+  2. Every push the run makes (the checkpoint push and the final push, SPEC-3.3.8 through SPEC-3.3.19) is preceded by a
+     scan of the branch name, every commit ahead of base and, for the final push, the PR title and body, for a tracker
+     reference. A tracker reference is a whole-token match of `[A-Z][A-Z0-9]*-[0-9]+`. No other entity (host names,
+     paths, names, secrets) is scanned.
+  3. The scan accepts what the runner itself writes under SPEC-3.3.29 and SPEC-3.3.30, and rejects any other tracker
+     reference.
+  4. A hit aborts the run: nothing further is pushed, no PR is opened, and the issue is parked Needs Review naming the
+     offending text and where the unpushed work is preserved.
+
+  When it is `false`, the prompt carries no such step and no scan runs.
+
+- **SPEC-3.3.29**: A system reference is a runner-written reference to the tracker or to the runner: the issue key
+  block (SPEC-8.7.6) and the runner instance URL, in PR text and in forge comments. `include_system_references`
+  controls only what the runner writes, and it works independently of `remove_private_references`. When true, the
+  runner writes system references. When false, it writes none. Either way, the triggering issue still receives its PR
+  link through the runner's own tracker comment, and the CI-fix webhook still finds the owning issue through
+  `agent_pull_requests.issue_key`.
+
+- **SPEC-3.3.30**: When the selected block has `include_ac: false`, the runner writes no acceptance-criteria checklist
+  to the forge. When it is `true`, the PR body carries a task-list checklist. It holds every acceptance criterion of
+  the issue as read at the start of the run, then each further item the agent recorded as necessary. Checked state is
+  the agent's final checklist, which the agent reports through a file in the workdir named in the prompt. When the same
+  block also has `remove_private_references: true`, `include_ac: true` declares the criteria not private, and the scan
+  of SPEC-3.3.28 exempts the list. A re-queued run keeps the list unchanged. It rebuilds the criteria part from the
+  current issue body only when the body's criteria differ from those the list was built from, and a re-queue after that
+  follows the current body.
+
+- **SPEC-3.3.31**: An action with no tracker source writes no key block and no tracker reference, and the options of
+  SPEC-3.3.28 and SPEC-3.3.29 that concern tracker references have no effect on it.
 
 ### 3.4 Closed-issue summary action (`kind: closed-issue-summary`)
 
@@ -904,7 +948,8 @@ PR comment "/claude ..." -> webhook -> authorize -> claude session -> push withi
    | review fail marker, audit action, follow-up not filed                                             | `Needs Review`                                                               | findings, the filing failure                                                                                               |
    | review gave no verdict (the review session modified the workdir, timed out, or printed no marker) | one fresh review session is run; if it also gives no verdict, `Needs Review` | both causes                                                                                                                |
    | push rejected, remote diverged                                                                    | one conflict-resolution pass (item 4); on failure `Needs Review`             | conflicting files, both SHAs                                                                                               |
-   | push or PR create failed, other cause                                                             | `Queued` below the attempt cap, else `Failed`                                | redacted git error                                                                                                         |
+   | push or PR create failed, other cause, not a repeat (item 10)                                     | `Queued` below the attempt cap, else `Failed`                                | redacted git error                                                                                                         |
+   | push or PR create failed, and the previous attempt failed the same way (item 10)                  | `Needs Review`                                                               | the repeated cause, both attempt numbers, and the one action a person must take                                            |
    | timeout or cancel with commits                                                                    | `Needs Review`                                                               | limit, last step, PR link                                                                                                  |
    | timeout or cancel without commits                                                                 | `Queued` below the attempt cap, else `Failed`                                | limit, last step                                                                                                           |
    | CI remediation ceiling reached                                                                    | `Needs Review` with `Needs-Info`                                             | run links, failure categories                                                                                              |
@@ -955,6 +1000,15 @@ PR comment "/claude ..." -> webhook -> authorize -> claude session -> push withi
 9. **SPEC-3.12.10**: **A review session that changes the workdir** has its changes discarded and is re-run once (item 3); the discard is
    logged at `warn` with the changed paths.
 
+10. **SPEC-3.12.11**: **A repeated finalize failure parks instead of re-queuing.** A finalize failure is repeated only when the
+    previous attempt of the same issue ended in the same finalize failure path, with an equal redacted cause text, and
+    the branch tip is the same commit. Any difference in the path, the cause text or the tip commit makes the failure
+    not a repeat. A repeated failure does not spend another attempt, because re-running the agent against an unchanged
+    tip with the same refusal has not changed the outcome. The runner records the failure path, the redacted cause text
+    and the tip SHA with each attempt (SPEC-3.14.1 through SPEC-3.14.9). The `Needs Review` comment states that the
+    previous attempt failed the same way on the same tip commit, and `Needs-Info` is added only when the action is a
+    decision (item 6).
+
 ### 3.13 Work-start notice and comment provenance
 
 - **SPEC-3.13.1**: Every action that starts work posts a start comment before it clones, as the first runner write for that attempt:
@@ -963,7 +1017,8 @@ PR comment "/claude ..." -> webhook -> authorize -> claude session -> push withi
 
 - **SPEC-3.13.2**: The start comment names: the action, the attempt number and its stage (`SPEC-3.14.1` through `SPEC-3.14.9`), the run link, the session
   timeout, and an expected duration. The expected duration is the median of the last 20 completed attempts of the same
-  action and stage; with fewer than 3 such attempts it says "no history" instead of a number.
+  action and stage that finished within the last 7 days; with fewer than 3 such attempts it says "no history" instead
+  of a number.
 
 - **SPEC-3.13.3**: A comment-command start comment mentions the commenter by login and names the trigger (`/claude`) and the instruction
   length, so the person who typed it sees that it was picked up. Rejections (a missing permission, an over-long body, a
@@ -1023,6 +1078,10 @@ PR comment "/claude ..." -> webhook -> authorize -> claude session -> push withi
 8. **SPEC-3.14.9**: A step that cannot be recorded (a database write failure) is logged at `error` with the issue key, the step and
    the cause. The attempt continues and its report row is marked "step data incomplete".
 
+9. **SPEC-3.14.10**: A `review` step stores its verdict in `detail` as exactly one of `pass`, `fail` or `no_verdict`, and its `ok` is true
+   only for `pass`. The progress table (SPEC-3.15.1 through SPEC-3.15.8) renders the row label from that stored value,
+   not from `ok` alone.
+
 ### 3.15 Progress comment
 
 - **SPEC-3.15.1**: Every runner-posted lifecycle comment on an issue or PR (the start notice, checkpoint push comments `SPEC-8.8.1` through `SPEC-8.8.2`, check
@@ -1071,8 +1130,10 @@ PR comment "/claude ..." -> webhook -> authorize -> claude session -> push withi
    ends the table at `Checks 3 (failed)` and then `Failed`, with no `Verdict` row.
 
 5. **SPEC-3.15.6**: An unhappy path inserts its steps where they happen and numbers them in order: `Checks 1 (failed)`, `Retry 2`,
-   `CI remediation 1`, `Conflict resolution`, `Review (no verdict)`, `Failed`. The table for a run that ended in
-   `Needs Review` or `Failed` ends with that row, marked `<-- This comment`.
+   `CI remediation 1`, `Conflict resolution`, `Review (fail)`, `Review (no verdict)`, `Failed`. `Review (fail)` is a review
+   that wrote the fail marker. `Review (no verdict)` is a review that wrote no marker (it modified the workdir, timed
+   out, or printed none). A review that passed is `Verdict`. The table for a run that ended in `Needs Review` or
+   `Failed` ends with that row, marked `<-- This comment`.
 
 6. **SPEC-3.15.7**: The table is rendered from `attempt_steps` (`SPEC-3.14.1` through `SPEC-3.14.9`), not from comment text, so it survives a restart and a
    resumed run (a resumed run continues the numbering of the branch's earlier attempts).
@@ -1298,6 +1359,34 @@ PR comment "/claude ..." -> webhook -> authorize -> claude session -> push withi
 21. **SPEC-3.17.22**: **Cancel stays local.** `cancel` stops only a run of this instance. A peer's run is shown but not
     cancellable from here, and the Status page names the instance on which it is cancelled.
 
+### 3.18 Notifications
+
+- **SPEC-3.18.1**: The daemon notifies web accounts (`SPEC-7.9.1`) of events that need a person, over two channels:
+  desktop and email. The events are the login events of `SPEC-3.18.5` and `SPEC-3.18.6`.
+
+- **SPEC-3.18.2**: Each account sets its own notification preferences on its user preferences page: desktop on or off,
+  email on or off, and the email address to send to. Every account, existing or new, starts with desktop on and email
+  off.
+
+- **SPEC-3.18.3**: A desktop notification is a browser notification shown while a signed-in claude-run tab is open, once
+  per event in each browser. No notification reaches a closed browser. The preferences page shows whether the browser
+  has granted, denied or not yet been asked for permission, or cannot show notifications, and lets the user grant it.
+
+- **SPEC-3.18.4**: Email is sent through the SMTP configuration of `SPEC-7.11.3`. A failed send, including an
+  unconfigured SMTP environment or an account with email on and no address, is logged at `error` naming the event, the
+  account and the cause. It does not stop delivery to other accounts. There is no separate notification test.
+
+- **SPEC-3.18.5**: **Login required.** Every `login_required` trip (`SPEC-3.7.5`), of either source, is one event, and
+  the message names the failing credential. No further event is raised for that source, including after a daemon
+  restart, until the trip has cleared and the gate trips again.
+
+- **SPEC-3.18.6**: **Login expiring.** When the credential in use is the `login` source and
+  `claudeAiOauth.refreshTokenExpiresAt` (`SPEC-7.4.2`) is 24 hours away or less, one event is raised for that expiry
+  time, naming it. A later sign-in with a new expiry time is eligible again.
+
+- **SPEC-3.18.7**: A notification names the instance and links to its Settings page when `CLAUDE_RUN_PUBLIC_URL` is set.
+  It carries no token, key or other credential value.
+
 ## 4. Interfaces
 
 ### 4.1 CLI
@@ -1392,7 +1481,7 @@ PR comment "/claude ..." -> webhook -> authorize -> claude session -> push withi
 ### 4.3 Web UI (TCP, default port 7321)
 
 - **SPEC-4.3.1**: Pages: `/` dashboard; `/actions/new`, `/actions/new/raw`, `/actions/new/youtrack`, `/actions/new/closed-issue-summary`;
-  `/actions/{name}` with `/durations`, `/events` (redirect), `/edit`, `/form`, `/export`, `/delete`; `/logs`; `/secrets` with
+  `/actions/{name}` with `/durations`, `/events` (redirect), `/edit`, `/edit/yaml`, `/export`, `/delete`; `/logs`; `/secrets` with
   rotate, delete and check; `/access`; `/settings` with per-section saves and the Claude, YouTrack, Forgejo, GitHub and git
   auth cards; `/reports`; `/status` and `/status/activity`, with `/about` and `/about/activity` redirecting permanently to
   them; `/status/cargo-cache/{repo-slug}/delete` and `/status/cargo-cache/delete`; `/status/docker/{category}/prune`; `/runs/{id}`; `/runs/{id}/jobs/{key}/attempt/{attempt}`;
@@ -1428,7 +1517,7 @@ PR comment "/claude ..." -> webhook -> authorize -> claude session -> push withi
 
 #### Action create, edit, export and delete
 
-- **SPEC-4.3.8**: `/actions/new/raw` and `/actions/{name}/edit` both validate the submitted YAML with the same `validate_str` path the
+- **SPEC-4.3.8**: `/actions/new/raw` and `/actions/{name}/edit/yaml` both validate the submitted YAML with the same `validate_str` path the
   loader uses and re-index the action on a successful save; a rejected save re-renders the editor with the validation
   message instead of discarding the submission.
 
@@ -1451,17 +1540,18 @@ PR comment "/claude ..." -> webhook -> authorize -> claude session -> push withi
 
 #### Native action editor forms
 
-- **SPEC-4.3.13**: A kind with a structured editor (`youtrack`, `closed-issue-summary`) is edited through `GET`/`POST
-  /actions/{name}/form` and created through `GET`/`POST /actions/new/{kind}`, instead of the raw YAML editor; a kind
-  with no structured editor (`scripted`) has no `/form` route and uses the raw editor only.
+- **SPEC-4.3.13**: `GET`/`POST /actions/{name}/edit` is the structured editor of a kind that has one (`youtrack`,
+  `closed-issue-summary`), and it is the default way to edit that kind. `GET`/`POST /actions/{name}/edit/yaml` is the
+  YAML editor of every kind. A kind with no structured editor (`scripted`) serves the YAML editor at both paths. Each
+  editor shows a link to the other. A native action is created through `GET`/`POST /actions/new/{kind}`. There is no
+  `/form` route.
 
-- **SPEC-4.3.14**: Every submitted form is serialized to YAML and run through the same `validate_str` + write + re-index path the raw
-  editor uses, so a structured save can never write a file the raw editor would reject; a rejected save re-renders the
+- **SPEC-4.3.14**: Every submitted form is serialized to YAML and run through the same `validate_str` + write + re-index path the YAML
+  editor uses, so a structured save can never write a file the YAML editor would reject; a rejected save re-renders the
   form inline with the validation message rather than discarding the submission.
 
-- **SPEC-4.3.15**: An edit overlays only the fields the form owns onto the existing YAML mapping: every key the structured editor does
-  not expose (for example `dedup_key`, `concurrency`, or a hand-written `claude:` block on a kind that runs no agent
-  session) is left untouched.
+- **SPEC-4.3.15**: A structured save overlays every field the form owns onto the existing YAML mapping and leaves
+  every other key as it was.
 
 - **SPEC-4.3.16**: A checkbox absent from the submitted body is a false value, never a fallback to the loaded action's or the kind's
   default; a cleared text field whose config key has a documented default is written back as that default rather than
@@ -1471,7 +1561,20 @@ PR comment "/claude ..." -> webhook -> authorize -> claude session -> push withi
   only); a save is rejected if that file already exists rather than silently overwritten.
 
 - **SPEC-4.3.18**: If the on-disk YAML for an action being edited fails to parse, the save is rejected with a message pointing at the
-  raw editor rather than silently treated as an empty mapping.
+  YAML editor rather than silently treated as an empty mapping.
+
+- **SPEC-4.3.81**: The structured editor of a kind has a field for every key its schema accepts, at every nesting
+  level, including the common keys (`dedup_key`, `concurrency`, `claude`, `limits`, `schedule`) and the whole `privacy`
+  block. A test derives the key list from the kind's config struct and fails when any key has no field.
+
+- **SPEC-4.3.82**: Each editor's link to the other submits the current, unsaved state, and nothing is written to disk.
+  The structured editor serializes its fields to YAML and renders the YAML editor with that text. The YAML editor
+  parses its current text and renders the structured editor with those values. If the text fails schema validation,
+  the switch is refused with the validation message and the YAML editor keeps its text.
+
+- **SPEC-4.3.83**: A YAML text that passes `validate_str` but that the structured editor cannot represent is a defect.
+  The structured editor renders an error naming the key and the reason and logs it at `error` with the action name. It
+  never drops the key or falls back to the YAML editor silently, and the YAML editor stays reachable.
 
 #### Logs page
 
@@ -1600,8 +1703,12 @@ PR comment "/claude ..." -> webhook -> authorize -> claude session -> push withi
 
 - **SPEC-4.3.40**: Every fallible page handler returns one `WebError` type: a status code plus a plain message, with `From`
   conversions from the error types handlers actually hit (the crate's own error, a database error, a filesystem
-  error, a template error), so a stray `?` can never bypass the page's error rendering. A `WebError` renders as a
-  plain-text response at its status code.
+  error, a template error), so a stray `?` can never bypass the page's error rendering. To a request that accepts
+  `text/html`, a `WebError` renders as an HTML page at its status code: inside the shared layout (`SPEC-4.3.64`) for a
+  signed-in browser, inside the signed-out layout otherwise, naming what went wrong in words and linking to the page
+  one level up and to the dashboard (or to `/login` when signed out). Any other request, and every path under `/api/`,
+  gets the plain-text response at its status code as before. A path that matches no route gets the same HTML `404`
+  page, never an empty body.
 
 #### Reports page and aggregation
 
@@ -1684,6 +1791,151 @@ PR comment "/claude ..." -> webhook -> authorize -> claude session -> push withi
 - **SPEC-4.3.60**: **Stuck work.** A count and list of issues the reconcile sweep corrected (`SPEC-3.12.3`) in the last 7 days.
 
 - **SPEC-4.3.61**: A series that cannot be read renders an error panel naming the cause, not an empty chart.
+
+#### App shell and navigation
+
+- **SPEC-4.3.64**: Every HTML page served to a signed-in browser renders inside one shared layout template. The gate
+  output and review evidence views (`SPEC-4.3.34`) render inside it too, with breadcrumbs back to their run, a Copy
+  control and a "Raw text" link; the same paths still return the plain text, unchanged, for `?raw=1` and for any
+  request that does not accept `text/html`. The layout has a side navigation, a top bar and a
+  main region with `id="main"`, preceded by a "Skip to content" link to that region. The side navigation groups its
+  entries as Operate (Overview `/`, Runs `/runs`, Actions `/actions`, Logs `/logs`) and Insights (Reports
+  `/reports`), and has one Admin link to `GET /admin`. Each group is a disclosure the user can collapse. Until the
+  user opens or closes a group, the group the account uses least starts collapsed, ranked by that account's page
+  visits over the last 30 days (with no visits yet, the group with the fewest entries, ties to the later group),
+  unless it holds the current page or it is the account's most-used group; the group holding the current page is
+  always open. A group the user opens or closes stays that way, remembered
+  per account. It marks the current page's entry with `aria-current="page"` (the Admin link on `/admin` and on every page it
+  lists), and ends with a link to
+  `GET /api/status` labeled "API (JSON)" and the running version. Every path reachable before this layout stays
+  reachable at the same path with the same method.
+
+  `GET /admin` is a page, not a menu: it lists Settings `/settings`, Secrets and access `/secrets`, Accounts
+  `/settings/accounts` and System status `/status`, each as a link with a one-line description, and each of those
+  pages shows breadcrumbs "Admin" then its own name.
+
+- **SPEC-4.3.65**: At viewport widths of `761px` and wider, the side navigation stays in view while the page scrolls.
+  The brand mark and app name at the top of the side navigation stay pinned there while the navigation's own list
+  scrolls under them, and below `761px` they sit in the top bar beside the menu button. The Admin link, a "What is
+  new" link shown while the account has not dismissed the latest entry (`SPEC-4.3.73`), the API link and the version
+  and build line form a footer that stays pinned at the bottom of the side navigation, so only the groups between the
+  brand and the footer scroll.
+  Below `761px` it is hidden behind a menu button in the top bar that opens it as a dialog, from which every entry is one
+  activation away; the dialog closes on Escape and on choosing an entry, and returns focus to the menu button.
+
+- **SPEC-4.3.66**: The top bar stays at the top of the viewport while the page scrolls. It shows the activity status
+  (idle, running with the number of jobs in flight, or paused) as a link to `/status`, the appearance controls
+  (`SPEC-4.3.74`), and an account menu with the signed-in username, a link to Accounts and a Log out button that posts
+  to `/logout`. Once the page has scrolled more than `48px`, the top bar condenses to the page title, the status
+  indicator and the account menu, and it returns to full size when scrolled back above that point. The condensing is
+  script-driven enhancement: without JavaScript the top bar stays full size.
+
+- **SPEC-4.3.67**: Every page has exactly one `h1`, a one-line description under it, and its primary action, if it has
+  one, beside the heading. A page below the top level of the navigation (run detail, job stream, action detail, edit
+  and durations, the Accounts page) shows breadcrumbs from its navigation entry down to itself. Breadcrumbs, Back and
+  Cancel controls are real links to fixed paths, never `history.back()`, so they work on a page opened from a link in
+  an email or a notification.
+
+- **SPEC-4.3.68**: `GET /runs` lists runs newest first with the run search of `SPEC-4.3.3` (summary text, the stream-log
+  option, action, trigger source, recent-run window and the show-empty-runs option) under the same query parameters,
+  and pages through results with real links. The dashboard keeps its recent-runs table and search, under the same
+  parameters, and links to `/runs`.
+
+- **SPEC-4.3.69**: `GET /actions` lists every configured action and the synthetic rows of `SPEC-4.3.2` with each row's
+  kind, schedule, live pause, readiness and dependency-gate state, last run result and next run, and the same trigger,
+  pause and resume controls the dashboard offers, plus a "New action" link to `/actions/new`. `POST /actions` is
+  unchanged: a rejected save re-renders the editor in the POST response (`SPEC-4.3.8`).
+
+- **SPEC-4.3.70**: Secrets, API keys and the access check share one page, `/secrets`, as three sections reached by
+  tabs that are real links. `/access` still answers and shows the same page with the access-check section selected,
+  and every form and post route of the three keeps its path and method. Accounts is reached from the Admin page
+  (`SPEC-4.3.64`). The action detail page shows its durations and
+  events as sections of the same page reached by tabs; their existing paths still answer.
+
+- **SPEC-4.3.71**: A browser sent to `/login` from a page that needed a session returns to that page after a
+  successful sign-in and second factor. The return target is carried as a relative path that must begin with a single
+  `/`; any other value (an absolute URL, a scheme-relative `//` path, a path under `/api/`) is discarded and the browser
+  lands on `/`.
+
+#### Collapsible sections and the update tour
+
+- **SPEC-4.3.72**: Secondary panels that a page shows below its primary content (the step timing on run detail, each
+  report group under "Where the time goes", the outcome table on run detail, the advanced options of an action form)
+  are disclosures built on `details` and `summary`, so they open and close without JavaScript. Each closed disclosure's
+  summary line shows the one figure that matters most from inside it. Primary content is never collapsed by default,
+  a page with three or more disclosures offers "Expand all", and the open or closed state of each is remembered per
+  account.
+
+- **SPEC-4.3.73**: The first time an account signs in after an upgrade whose release declares a "what is new" entry,
+  the Overview opens a modal dialog stepping through that entry's slides (where moved pages and controls now are, and
+  how new views work), with a step count, Back, Next, Skip and Done. The dialog keeps one height across all slides,
+  sits in a corner rather than over the page center, and each slide highlights the page element it describes by
+  dimming the rest of the page around it (the dimming is one fixed overlay that follows the element's
+  position as the page or the side navigation scrolls, so a scrolling container never clips it; a small element also gets an accent outline; the side navigation and top
+  bar are spotlighted only, never outlined, and a collapsed
+  group or section holding the element is opened first; when a slide is presented, the page scrolls once so the
+  element sits fully in view a little above the middle of the space below the top bar, unless it is part of the
+  pinned side navigation or top bar); a slide also shows a short looping illustration of that element in use,
+  which stays still when the browser asks for reduced motion. The dialog has `role="dialog"` and
+  `aria-modal="true"`, keeps keyboard focus inside itself, closes on Escape and returns focus to where it was. The
+  dialog has a "Do not show this again" checkbox, ticked by default. Closing it by Skip, Done or Escape with the box
+  ticked records the entry as dismissed for that account, so the dialog does not open on its own again; closing it with
+  the box unticked records the entry as not dismissed (clearing any earlier dismissal), so the dialog opens again on the
+  account's next Overview visit, including the first one after its next sign-in. The side navigation footer shows its
+  "What is new" link only while the account has not dismissed the latest entry: dismissing removes the link without a
+  page reload, and a release that declares a new entry brings it back. Whenever a release declares an entry, the
+  account menu has a "What is new" item and `/settings` has a "Show the What is new tour again" link, and either
+  reopens the latest entry at any time, dismissed or not. No slide's text names the footer link as a place to reopen
+  the tour. The dialog never blocks a page other than the Overview, and a
+  release with no entry shows nothing.
+
+#### Appearance: palettes and color modes
+
+- **SPEC-4.3.74**: Every page, signed-in or not (the landing page, `/login`, `/login/2fa`, `/setup`,
+  `/account/2fa/setup`, `/invite/{token}` and the error pages of `SPEC-4.3.40` included), takes its colors only from one
+  set of named color tokens, defined once. The token set covers at least: page background, panel, raised surface,
+  divider, text, secondary text, accent, text on accent, control border, focus indicator, and the success, warning,
+  danger and info status colors. No template or stylesheet outside that one definition uses a literal color, except the
+  QR code's white quiet zone.
+
+- **SPEC-4.3.75**: Six palettes define the token set, each with a light and a dark variant: Clarence (the default),
+  Graphite, Phosphor, Dusk, Gruvbox and High contrast. In every one of the twelve variants, text, secondary text,
+  accent text and each status color reach a contrast ratio of at least `4.5:1` against every background they are drawn
+  on, and control borders and the focus indicator reach at least `3:1` against the surfaces next to them (Web Content Accessibility Guidelines 2.2
+  success criteria 1.4.3 and 1.4.11). A unit test computes every such pair from the token definitions and fails on any
+  pair below its minimum.
+
+- **SPEC-4.3.76**: The appearance controls offer the palette and a three-way color mode: System, Light and Dark. System
+  follows the browser's `prefers-color-scheme` and changes with it while the page is open. The choice is stored in a
+  first-party cookie (`SameSite=Lax`; it holds no secret) that the server reads on every
+  request, including signed-out ones, and writes into the root element as attributes, so the first paint already uses
+  the chosen palette and mode with no flash and no script required. With no cookie, the palette is Clarence and the mode
+  is Dark.
+
+- **SPEC-4.3.77**: The page's `color-scheme` follows the active mode, so native form controls, date pickers and
+  scrollbars match it, and every scrolling region (the page itself, the side navigation, wide tables, the job stream)
+  colors its scrollbar from the control-border and background tokens.
+
+- **SPEC-4.3.78**: Status is never carried by color alone: every status badge, banner and table cell pairs its color
+  with a text label and an inline SVG icon from one fixed set (success, failure, warning, information, running, paused,
+  cancelled), and decorative icons are hidden from assistive technology. Typed characters stand in for icons nowhere.
+
+#### Dashboard: in-flight views
+
+- **SPEC-4.3.79**: The in-flight list of `SPEC-4.3.57` has two views, chosen by a control beside its heading and kept
+  in the appearance cookie of `SPEC-4.3.76`. Comfortable (the default) shows one row per job with its issue key,
+  action, a horizontal timeline of the attempt's recorded steps (`SPEC-3.14.1`) with the current step marked as in
+  progress, the elapsed time and a link to the job stream. Compact shows the same jobs as a table of issue key, action,
+  current step in words, elapsed time and the stream link, with no timeline. Both views carry every field and highlight
+  that `SPEC-4.3.57` requires. Any motion in the timeline stops when the browser asks for reduced motion.
+
+#### Accessibility
+
+- **SPEC-4.3.80**: Every page meets Web Content Accessibility Guidelines 2.2 Level AA in each palette and mode. In particular: every form control has a
+  visible label tied to it, and a field error is tied to its field with `aria-describedby` and marks it
+  `aria-invalid`; every control is reachable and operable by keyboard alone with a visible focus indicator; interactive
+  targets are at least `24` by `24` CSS pixels; a live region announces the result of an action that updates the page
+  without a reload; and no page scrolls sideways at a width of `320px` except inside a table or the job stream.
 
 ### 4.4 Webhooks
 
@@ -2654,12 +2906,12 @@ implementation.
   a bare issue reference, mistaken for the commit's one-line subject) before every push or PR-create call on every
   path (branch, AGit, GitHub), naming the branch and the offending subject; a bad tip therefore opens no PR at all.
 
-- **SPEC-8.7.2**: `validate_pr_body` rejects a commit body whose issue-reference tail is not the bare `#KEY-N` block
-  alone: a line anywhere in the body that is only `Closes` / `Fixes` / `Resolves` / `Refs` (any case) or starts
-  with one of those words, or a last block (after dropping trailing blank lines and trailer lines such as
-  `Co-Authored-By:`) that is not one or more bare `#KEY-N` lines. Runs at the same call sites as
-  `validate_pr_subject`, naming the offending line; the operator's rule is a bare issue-reference tail only, never
-  `Closes`-style wording.
+- **SPEC-8.7.2**: `validate_pr_body` rejects a commit body that has a line anywhere that is only `Closes`, `Fixes`,
+  `Resolves` or `Refs` (any case), or that starts with one of those words, and a bare `#KEY-N` line anywhere except
+  the last block. A body that carries an issue-reference block must have it as its last block (after dropping trailing
+  blank lines and trailer lines such as `Co-Authored-By:`), made up only of bare `#KEY-N` lines. A body with no
+  issue-reference block is valid, and the validator never requires one. It runs at the same call sites as
+  `validate_pr_subject`, naming the offending line.
 
 - **SPEC-8.7.3**: A commit body intended as a PR description is reflowed before it is used as one: a hard-wrapped paragraph is
   rejoined onto one line (preserving fenced code blocks, headings, list items, block quotes and trailer lines as
@@ -2668,19 +2920,28 @@ implementation.
 
 - **SPEC-8.7.4**: `refresh_pr_text` re-derives a PR's title and body from its branch's current tip (running the same subject and
   body validation first) and overwrites the forge-side PR, used when a resumed run replaces a timeout-salvage
-  placeholder with the finished tip's own text; it is a no-op on a PR that is not a draft.
+  placeholder with the finished tip's own text; it is a no-op on a PR that is not a draft. It also re-renders the acceptance-criteria
+  checklist per SPEC-3.3.30 and re-applies SPEC-8.7.6.
 
-- **SPEC-8.7.5**: `bare_issue_key` reads the bare `#<KEY>-N` reference every runner-made commit body ends with out of arbitrary
-  text, for a push-comment call site with no YouTrack job key passed in directly.
+- **SPEC-8.7.5**: `bare_issue_key` reads a bare `#<KEY>-N` reference out of arbitrary text, or reports none. A caller
+  that gets none omits the issue key and treats the absence as valid.
+
+- **SPEC-8.7.6**: When the action uses a tracker and the selected block has `include_system_references: true`, the
+  runner ensures the PR body ends, above any trailer lines, with the bare `#KEY-N` block for every issue the run works.
+  It appends the block when the tip body has none and leaves a valid block already present as is, with no duplicate.
+  The built-in prompt does not ask the agent to write it. The same block ends the runner-written checkpoint and draft
+  PR bodies.
 
 ### 8.8 Push comments on every PR-branch write
 
 - **SPEC-8.8.1**: Every runner-owned write to a PR's branch (the initial push, a resumed-run push, a push onto a diverged or merged
   remote branch, a timeout-salvage push, a checkpoint push, the comment-webhook fix push, and the automerge
-  behind-base branch update) posts one PR comment naming the event, the issue key, the PR's resulting draft/ready
+  behind-base branch update) posts one PR comment naming the event, the PR's resulting draft/ready
   state, the old/new SHA range, and the pushed commits' subjects (capped at 20, with the remaining count named
-  beyond that), the SPEC-3.15.1 through SPEC-3.15.8 step list, ending with the SPEC-3.9.1 run footer. A write with no local clone to read commit subjects from (the
-  automerge branch update) says so explicitly rather than omitting the line.
+  beyond that), and the SPEC-3.15.1 through SPEC-3.15.8 step list. When system references are written (SPEC-3.3.29),
+  the comment also names the issue key and ends with the SPEC-3.9.1 run footer; otherwise it carries neither. A write
+  with no local clone to read commit subjects from (the automerge branch update) says so explicitly rather than
+  omitting the line.
 
 - **SPEC-8.8.2**: Posting is best-effort and never retried (forge writes do not retry, SPEC-8.4.1 through SPEC-8.4.3): a failed post is logged at `error`
   and returned as a line the caller folds into whichever outcome comment it already owns, never a second, separate
