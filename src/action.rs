@@ -3013,7 +3013,7 @@ native:
         }
     }
 
-    const GOOD_POST: &str = r###"{"title": "Search finds results as you type", "summary": "Results now  appear while you type.", "body_md": "## App\n\n- **Faster search**: results appear as you type."}"###;
+    const GOOD_POST: &str = r###"{"title": "Search finds results as you type", "summary": "Results now  appear while you type.", "body_html": "<h2>App</h2><ul><li><strong>Faster search</strong>: results appear as you type.</li></ul>"}"###;
     const ARTICLE_TYPES: &str =
         r#"[{"id": "ct-page", "slug": "page"}, {"id": "ct-article", "slug": "article"}]"#;
 
@@ -3078,7 +3078,7 @@ native:
         assert_eq!(sent["summary"], "Results now appear while you type.");
         assert_eq!(
             sent["data"],
-            serde_json::json!({"body": "## App\n\n- **Faster search**: results appear as you type."})
+            serde_json::json!({"body": "<h2>App</h2><ul><li><strong>Faster search</strong>: results appear as you type.</li></ul>"})
         );
         assert_eq!(sent["newsletter"], true);
         assert_eq!(sent["provenance"], "ai");
