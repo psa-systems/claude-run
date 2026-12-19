@@ -34,8 +34,8 @@ humantime = "2.4.0"
 http-body-util = "0.1.5"
 hyperlocal = "0.9.1"
 libc = "0.2.191"
-rpassword = "7"
-serde_json = "1"
+rpassword = "7.5.5"
+serde_json = "1.0.157"
 serde_urlencoded = "0.7.1"
 serde_yaml = "0.9.34"
 sha2 = "0.10"
@@ -44,7 +44,7 @@ thiserror = "2.0.21"
 tokio-util = "0.7.20"
 toml = "1.2.3"
 tower = "0.5.3"
-tracing = "0.1.44"
+tracing = "0.1.45"
 getrandom = "0.2"
 argon2 = "0.6.0"
 qrcodegen = "1.8.0"
@@ -107,7 +107,7 @@ features = [
 version = "2.5.9"
 
 [dependencies.lettre]
-version = "0.11"
+version = "0.11.26"
 default-features = false
 features = [
     "builder",
@@ -148,7 +148,7 @@ version = "1.54.2"
 features = ["full"]
 
 [dependencies.rmcp]
-version = "3.13.0"
+version = "3.16.0"
 default-features = false
 features = ["server", "macros", "transport-io", "transport-streamable-http-server"]
 
@@ -157,7 +157,7 @@ version = "0.1"
 registry = "pandoras-box-cargo"
 
 [dependencies.tracing-subscriber]
-version = "0.3.23"
+version = "0.3.24"
 features = [
     "env-filter",
     "json",
@@ -166,7 +166,7 @@ features = [
 [dev-dependencies]
 
 [dev-dependencies.rmcp]
-version = "3.13.0"
+version = "3.16.0"
 default-features = false
 features = ["client", "transport-streamable-http-client-reqwest"]
 
