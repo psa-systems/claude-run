@@ -67,6 +67,9 @@ cspell_version := "10.5.2"
 # classes, not backslashes, because the recipe's double quotes would unescape a backslash.
 secrets_kingfisher_skip_regex := "claude_run:(claude_run|secret|[(][$]password[)]|<that password>)@|^x-access-token$|oauth2:(secret|tok|tok-123|[(][$]pat[)])@|ghp_(secret|from_login|action)@|user:s3cr3t@"
 
+# Same value as the check-secrets job's noseyparker_secret_exclude_regex in check.yml: the `rpassword` crate pin in Cargo.toml reads as a password.
+secrets_noseyparker_secret_exclude_regex := "[0-9]+([.][0-9]+)+"
+
 # -- Default (override) -------------------------------------------------------
 
 # List available recipes. Must stay the FIRST recipe in this file: just resolves the default recipe by source order, and a top-level definition outranks the imported one, so whatever appears first here wins over common's `default`.

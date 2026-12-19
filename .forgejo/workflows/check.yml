@@ -376,6 +376,8 @@ jobs:
           # Placeholder credentials, also in git history; equals the justfile's secrets_kingfisher_skip_regex
           # (PSTD-1.8.5), so it holds no backslash.
           kingfisher_skip_regex: "claude_run:(claude_run|secret|[(][$]password[)]|<that password>)@|^x-access-token$|oauth2:(secret|tok|tok-123|[(][$]pat[)])@|ghp_(secret|from_login|action)@|user:s3cr3t@"
+          # A bare version number as the "password" is the `rpassword` crate pin in Cargo.toml; equals the justfile's secrets_noseyparker_secret_exclude_regex.
+          noseyparker_secret_exclude_regex: "[0-9]+([.][0-9]+)+"
 
   specification:
     # SPEC-11.2.5, PSTD-1.1.8: runs on every pull request to `main`, including a
