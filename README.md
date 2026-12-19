@@ -11,7 +11,7 @@ A YAML-driven runner for Claude Code: poll a source (YouTrack issues, Forgejo or
 
 ## Install
 
-Docker is the only supported install. `compose.yml` runs the published image, which carries the tools the runner calls (`nu`, `claude`, `yt`, `fj`, `gh`, `git`, `timeout`). The image is published under the private `psa-systems-private` package owner, so pulling it needs a Forgejo PAT that can read it. The full guide is [docs/self-hosting.md](docs/self-hosting.md).
+Docker is the only supported install. `compose.yml` runs the published image, which carries the tools the runner calls (`nu`, `claude`, `yt`, `fj`, `gh`, `git`, `timeout`). The image is published to a private registry, so pulling it needs a Forgejo PAT that can read it. The full guide, with the exact registry path and pull command, is [docs/self-hosting.md](docs/self-hosting.md).
 
 ## Documentation
 
