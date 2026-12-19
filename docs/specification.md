@@ -2513,15 +2513,16 @@ implementation.
 
 ### 7.1 Secrets store and key lifecycle
 
-- **SPEC-7.1.1**: The symmetric key is an `age` X25519 identity read from a file: `CLAUDE_RUN_SECRETS_KEY_FILE` when set, else
-  `<config dir>/secrets.key`. The key is configuration, never written beside the `secrets` table's ciphertext. The key
-  line (`AGE-SECRET-KEY-...`) may sit anywhere on a line of the file, not only alone on one, so a SOPS-decrypted
-  document or an env-style line works unmodified; blank lines and `#` comments are skipped.
+- **SPEC-7.1.1**: The symmetric key is an `age` identity read from a file: `CLAUDE_RUN_SECRETS_KEY_FILE` when set, else
+  `<config dir>/secrets.key`. The identity is post-quantum (`AGE-SECRET-KEY-PQ-...`) or X25519 (`AGE-SECRET-KEY-...`,
+  deprecated). The key is configuration, never written beside the `secrets` table's ciphertext. The key line may sit
+  anywhere on a line of the file, not only alone on one, so a SOPS-decrypted document or an env-style line works
+  unmodified; blank lines and `#` comments are skipped.
 
 - **SPEC-7.1.2**: A missing key file is generated only when the instance has nothing to lose: no key file exists yet, no legacy
-  data-dir key file exists to migrate, and the `secrets` table is empty. The generated file is mode `0600`. A key file
-  readable beyond its owner loads anyway but logs a `warn` naming the mode, since every process able to read it can
-  decrypt every stored token.
+  data-dir key file exists to migrate, and the `secrets` table is empty. The generated identity is post-quantum and the
+  file is mode `0600`. A key file readable beyond its owner loads anyway but logs a `warn` naming the mode, since every
+  process able to read it can decrypt every stored token.
 
 - **SPEC-7.1.3**: An older key found at `<data dir>/secrets.key` is moved (not copied) to the config-dir path on first start after the
   change, so an existing deployment keeps decrypting what it already stored.
@@ -2532,6 +2533,32 @@ implementation.
 
 - **SPEC-7.1.5**: Resolving a secret by name decrypts its ciphertext under the loaded key and bumps `last_used_at`. An unknown name or
   ciphertext that fails to decrypt under the loaded key is a closed failure, never an empty token.
+
+- **SPEC-7.1.6**: An instance whose active key is X25519 keeps decrypting and storing secrets under it. At every start it logs a
+  `warn` naming the key file and stating that X25519 is deprecated. The Secrets page shows a persistent deprecation
+  notice with the rotate action (`SPEC-7.1.7`, `SPEC-7.1.10`), and a notification event is raised once per key.
+
+- **SPEC-7.1.7**: An admin generates a replacement key from the web UI. The runner creates a post-quantum identity in memory and
+  shows its secret key once, in the response to that request, with `Cache-Control: no-store`; this is the one place the
+  UI renders key material, and `SPEC-4.3.22` (stored secret values) does not apply to it because the key is never
+  stored. The runner never logs the key or writes it to disk, and keeps only the matching public recipient as pending
+  state. Generating again replaces the pending state. Reloading the page does not show the key again.
+
+- **SPEC-7.1.8**: After the switch of `SPEC-7.1.10`, every encryption and decryption uses the new key, and the old key and old
+  ciphertext are no longer read. They are kept so the admin can recover from a bad rotation. A separate manual action
+  deletes the old ciphertext. The runner never deletes the old key file; the UI names its path and says it may be
+  removed.
+
+- **SPEC-7.1.9**: Version 0.46.0 removes X25519 support. Its start fails with a hard error naming every secret still stored only
+  under the old key.
+
+- **SPEC-7.1.10**: An admin starts the rotation by submitting the secret key from `SPEC-7.1.7` back. The runner refuses a key that
+  does not match the pending recipient. It then writes the key file next to the active key file as `secrets-pq.key`
+  (mode `0600`, never overwriting an existing file). It encrypts every secret to the new key and stores the result in a
+  new column, leaving the existing ciphertext and the old key file untouched. It decrypts each new ciphertext under the
+  new key to verify it. Only when every secret verifies does it switch the active key, in one transaction. Any failure
+  leaves the old key active and shows the secret name and cause where the admin is looking, and the runner logs the
+  same. `SPEC-7.1.4` applies to the new key file once it is active.
 
 ### 7.2 Per-job credential materialization
 
