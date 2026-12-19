@@ -25,7 +25,7 @@ jobs:
     if: >-
       github.event.pull_request.merged == true
       && startsWith(github.event.pull_request.head.ref, 'release/v')
-    uses: https://dev.a8n.run/psa-systems/common/.forgejo/workflows/create-release.yml@e91b5f90f378aa15f3ad5aef85f85028be769098 # main
+    uses: https://dev.a8n.run/psa-systems/common/.forgejo/workflows/create-release.yml@e499c6868452cea64ccfb1c99430445462fc0ac8 # main
     # MEDIUM: git and API calls only (see header).
     runs-on: ${{ vars.RUNS_ON_OPENSUSE_MEDIUM }}
     secrets: inherit
