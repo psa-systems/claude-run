@@ -32,8 +32,8 @@ flat volumes below.
 
 **Published image.** CI publishes the runtime image to the Forgejo OCI registry on every push to develop (
 `:latest`) and every release tag (`:vX.Y.Z`), the only published artifact. The image publish runs
-in its own workflow, `.forgejo/workflows/build-image.yml`. It is published under the private `psa-systems-private` package owner, so pulling
-needs a one-time login with a Forgejo PAT that can read it:
+in its own workflow, `.forgejo/workflows/build-image.yml`. It is published to a private package owner scoped to the
+organization, so pulling needs a one-time login with a Forgejo PAT that can read it:
 
 ```nu
 docker login dev.a8n.run --username <forgejo-user>
