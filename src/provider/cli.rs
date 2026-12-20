@@ -5541,9 +5541,10 @@ mod tests {
         let wd = tempfile::tempdir().unwrap();
         let keys_dir = tempfile::tempdir().unwrap();
         let keys = keys_dir.path().join("keys.json");
+        let token = crate::testutil::random_secret();
         std::fs::write(
             &keys,
-            r#"{"hosts":{"dev.a8n.run":{"token":"super-secret-token"}}}"#,
+            format!(r#"{{"hosts":{{"forge.example.org":{{"token":"{token}"}}}}}}"#),
         )
         .unwrap();
 
@@ -5557,7 +5558,7 @@ mod tests {
             .ok(
                 "git",
                 &["remote", "get-url", "origin"],
-                "https://dev.a8n.run/contoso/claude-run.git",
+                "https://forge.example.org/contoso/claude-run.git",
             )
             .ok("git", &["rev-parse", "feat/x"], "abc123")
             .ok(
@@ -5606,7 +5607,7 @@ mod tests {
             "fj",
             &[
                 "--host",
-                "dev.a8n.run",
+                "forge.example.org",
                 "pr",
                 "create",
                 "feat(x): do the thing",
@@ -5616,17 +5617,17 @@ mod tests {
                 "feat/x",
                 "--json",
             ],
-            r#"{"number":77,"html_url":"https://dev.a8n.run/n/c/pulls/77"}"#,
+            r#"{"number":77,"html_url":"https://forge.example.org/n/c/pulls/77"}"#,
         );
         let runner = Arc::new(runner);
         let b = CliBackend::new(runner.clone()).with_keys_path(&keys);
-        b.create_pr(wd.path(), "dev.a8n.run", PrStrategy::Branch)
+        b.create_pr(wd.path(), "forge.example.org", PrStrategy::Branch)
             .unwrap();
 
         let calls = runner.calls.lock().unwrap();
         for call in calls.iter() {
             assert!(
-                !call.contains("super-secret-token"),
+                !call.contains(&token),
                 "the token must never appear in argv: {call}"
             );
         }
@@ -5659,7 +5660,7 @@ mod tests {
         for (_, env) in git_envs_with_cred {
             assert!(
                 env.iter()
-                    .any(|(k, v)| k == "CLAUDE_RUN_GIT_PASSWORD" && v == "super-secret-token"),
+                    .any(|(k, v)| k == "CLAUDE_RUN_GIT_PASSWORD" && *v == token),
                 "the token must be carried in the child's env, not argv: {env:?}"
             );
         }
@@ -7618,7 +7619,8 @@ mod tests {
     /// A credential a hook echoes on stdout never reaches the failure text.
     #[test]
     fn push_branch_redacts_the_token_url_secret_from_the_stdout_tail() {
-        let token_url = "https://bot:s3cretTokenValue99@example.invalid/o/r.git";
+        let token = crate::testutil::random_secret();
+        let token_url = format!("https://bot:{token}@example.invalid/o/r.git");
         let args = [
             "push",
             "--no-verify",
@@ -7632,16 +7634,16 @@ mod tests {
             "git",
             &full,
             1,
-            "hook saw s3cretTokenValue99 in its environment\nfailures:\n    a::b\n",
+            &format!("hook saw {token} in its environment\nfailures:\n    a::b\n"),
             "error: failed to push some refs",
         ));
         let b = CliBackend::new(runner).with_git_retry_waits(NO_WAIT);
         let err = b
-            .push_branch(Path::new("/tmp/wd"), "feature", Some(token_url))
+            .push_branch(Path::new("/tmp/wd"), "feature", Some(token_url.as_str()))
             .unwrap_err()
             .to_string();
         assert!(err.contains("a::b"), "{err}");
-        assert!(!err.contains("s3cretTokenValue99"), "{err}");
+        assert!(!err.contains(&token), "{err}");
     }
 
     #[test]

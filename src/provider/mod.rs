@@ -2287,19 +2287,17 @@ mod tests {
     /// credential.helper=` pair, with no userinfo anywhere in them.
     #[test]
     fn authed_git_command_carries_the_credential_only_in_env_never_in_args() {
+        let token = crate::testutil::random_secret();
         let cmd = authed_git_command(
             None,
-            Some("https://user:super-secret-token@example.invalid/o/r.git"),
+            Some(&format!("https://user:{token}@example.invalid/o/r.git")),
         );
         let args: Vec<String> = cmd
             .get_args()
             .map(|a| a.to_string_lossy().into_owned())
             .collect();
         for a in &args {
-            assert!(
-                !a.contains("super-secret-token"),
-                "token leaked into args: {a}"
-            );
+            assert!(!a.contains(&token), "token leaked into args: {a}");
             assert!(!a.contains("user:"), "userinfo leaked into args: {a}");
         }
         assert_eq!(args, credential_helper_args().to_vec());
@@ -2320,7 +2318,7 @@ mod tests {
         );
         assert_eq!(
             envs.get(GIT_CRED_PASS_ENV).map(String::as_str),
-            Some("super-secret-token")
+            Some(token.as_str())
         );
     }
 
@@ -2751,7 +2749,7 @@ mod tests {
 
     #[test]
     fn append_stdout_tail_redacts_known_secrets_before_cutting() {
-        let secret = "s3cretTokenValue99".to_string();
+        let secret = crate::testutil::random_secret();
         let text = append_stdout_tail(
             "e",
             &format!("x {secret} y\nfailures:"),
