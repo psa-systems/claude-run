@@ -16031,7 +16031,9 @@ mod tests {
         use axum::response::IntoResponse;
         use std::sync::Arc;
 
-        /// Writes a fresh legacy X25519 identity, generated and never a committed literal.
+        /// Write a fresh legacy X25519 identity to a key file and return its path,
+        /// mirroring `secrets::tests::write_x25519_key`. Generated, never a
+        /// committed literal, so no secret-shaped string sits in the repo.
         // `Identity::generate` is deprecated since `age` 0.13.0; the legacy path under test needs it.
         #[allow(deprecated)]
         fn write_x25519_key(dir: &std::path::Path) -> std::path::PathBuf {
