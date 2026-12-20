@@ -398,9 +398,14 @@ PR comment "/claude ..." -> webhook -> authorize -> claude session -> push withi
 - **SPEC-3.3.12**: A fresh clone carries the remote's tags, so a repository check that reads tags gives the same verdict in a
   run as on a developer machine.
 
-- **SPEC-3.3.13**: The runner never sets `State` to done. A tracker-side workflow resolves the issue when its PR merges
-  (`docs/yt-workflow-resolve-on-pr-merge.js`). The legacy `states.state_done` key is deprecated and ignored (a
-  load-time warning names it); loading still succeeds so an existing action file keeps working.
+- **SPEC-3.3.13**: A tracker-side workflow resolves the issue when its PR merges
+  (`docs/yt-workflow-resolve-on-pr-merge.js`), matching the PR to the issue by a key in its title, a bare `#KEY-N`
+  line, a `Closes KEY-N` line, or the key leading its branch name. The runner sets `State` to done only for a recorded
+  agent PR that merges carrying none of those, because no tracker workflow can match it (for example a run whose
+  privacy block wrote no key block and whose branch name carries no key): the runner then sets the issue's `State` to
+  the configured resolved value (`mint.resolved_state`, default `Done`) and comments naming the merged PR. Otherwise
+  the runner never sets `State` to done. The legacy `states.state_done` key is deprecated and ignored (a load-time
+  warning names it); loading still succeeds so an existing action file keeps working.
 
 - **SPEC-3.3.14**: Optional `automerge` (default off): merge and set the field to done once checks pass. Finalize never polls for this;
   a reconciler every 300 seconds and action-success webhooks drive the decision for recorded agent PRs. Finalize makes
