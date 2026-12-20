@@ -23200,7 +23200,7 @@ mod tests {
         let stub = review_stub(
             scratch.path(),
             &format!(
-                "#!/bin/sh\nprintf 'Review: PASS\\nfile.rs:42 \\xe2\\x80\\x94 checked\\n' > {}\nprintf '%s\\n' '{REVIEW_RESULT_OK}'\nexit 0\n",
+                "#!/bin/sh\nprintf 'Review: PASS\\nfile.rs:42 \\342\\200\\224 checked\\n' > {}\nprintf '%s\\n' '{REVIEW_RESULT_OK}'\nexit 0\n",
                 REVIEW_PASS_MARKER
             ),
         );
