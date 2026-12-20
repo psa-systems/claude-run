@@ -14321,7 +14321,7 @@ mod tests {
             let _env = crate::secrets::key_file_env_lock().await;
             let tmp = tempfile::tempdir().unwrap();
             let key_path = tmp.path().join("key.txt");
-            let identity = age::x25519::Identity::generate();
+            let identity = age::pq::Identity::generate();
             std::fs::write(&key_path, identity.to_string().expose_secret()).unwrap();
             std::env::set_var(crate::secrets::KEY_FILE_ENV, &key_path);
             let gate = crate::readiness::ReadinessGate::new(
@@ -14374,7 +14374,7 @@ mod tests {
             let _env = crate::secrets::key_file_env_lock().await;
             let tmp = tempfile::tempdir().unwrap();
             let key_path = tmp.path().join("key.txt");
-            let identity = age::x25519::Identity::generate();
+            let identity = age::pq::Identity::generate();
             std::fs::write(&key_path, identity.to_string().expose_secret()).unwrap();
             std::env::set_var(crate::secrets::KEY_FILE_ENV, &key_path);
             let gate = crate::readiness::ReadinessGate::new(
@@ -14434,7 +14434,7 @@ mod tests {
             let _env = crate::secrets::key_file_env_lock().await;
             let tmp = tempfile::tempdir().unwrap();
             let key_path = tmp.path().join("key.txt");
-            let identity = age::x25519::Identity::generate();
+            let identity = age::pq::Identity::generate();
             std::fs::write(&key_path, identity.to_string().expose_secret()).unwrap();
             std::env::set_var(crate::secrets::KEY_FILE_ENV, &key_path);
             let s = web_state(tmp.path()).await;
@@ -14487,7 +14487,7 @@ mod tests {
             let _env = crate::secrets::key_file_env_lock().await;
             let tmp = tempfile::tempdir().unwrap();
             let key_path = tmp.path().join("key.txt");
-            let identity = age::x25519::Identity::generate();
+            let identity = age::pq::Identity::generate();
             std::fs::write(&key_path, identity.to_string().expose_secret()).unwrap();
             std::env::set_var(crate::secrets::KEY_FILE_ENV, &key_path);
             let gate = crate::readiness::ReadinessGate::new(
@@ -15483,7 +15483,7 @@ mod tests {
         /// Point the process-global key env at a throwaway key for one test.
         fn use_temp_key(tmp: &std::path::Path) {
             let key_path = tmp.join("key.txt");
-            let identity = age::x25519::Identity::generate();
+            let identity = age::pq::Identity::generate();
             std::fs::write(&key_path, identity.to_string().expose_secret()).unwrap();
             std::env::set_var(crate::secrets::KEY_FILE_ENV, &key_path);
         }
@@ -15867,7 +15867,7 @@ mod tests {
             let tmp = tempfile::tempdir().unwrap();
             // Generate an age key and point the env at it for this test only.
             let key_path = tmp.path().join("key.txt");
-            let identity = age::x25519::Identity::generate();
+            let identity = age::pq::Identity::generate();
             std::fs::write(&key_path, identity.to_string().expose_secret()).unwrap();
             std::env::set_var(crate::secrets::KEY_FILE_ENV, &key_path);
 

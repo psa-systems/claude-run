@@ -5729,7 +5729,7 @@ mod tests {
     // lock.
     async fn setup_pool(tmp: &FsPath) -> DbPool {
         let key_path = tmp.join("key.txt");
-        let identity = age::x25519::Identity::generate();
+        let identity = age::pq::Identity::generate();
         std::fs::write(&key_path, identity.to_string().expose_secret()).unwrap();
         std::env::set_var(crate::secrets::KEY_FILE_ENV, &key_path);
         let pool = memory_pool().await;

@@ -173,8 +173,11 @@ Auth (and every action `token_ref`) reads from an encrypted secrets store. Two t
 `auth_token_ref` resolves:
 
 1. **A key file, which the runner provides.** The store is encrypted with an
-   [`age`](https://github.com/FiloSottile/age) X25519 identity at `<CLAUDE_RUN_CONFIG_DIR>/secrets.key`, generated at
-   serve start (mode `0600`) when the instance has none. You do not run `age-keygen` to get started.
+   [`age`](https://github.com/FiloSottile/age) identity at `<CLAUDE_RUN_CONFIG_DIR>/secrets.key`, generated at serve
+   start (mode `0600`) when the instance has none. A freshly generated key is always a post-quantum identity
+   (`AGE-SECRET-KEY-PQ-...`); a key file from before this identity existed keeps loading and decrypting as the legacy
+   X25519 identity it already is (`AGE-SECRET-KEY-...`), and the daemon logs a `warn` naming the file at every start
+   while that stays the active key. You do not run `age-keygen` to get started.
 
    The key lives with the config, not the data, on purpose: the ciphertext it decrypts is in the state store (the
    `state.db` file under the data dir, or the `secrets` table on a PostgreSQL backend), and a key stored beside its
