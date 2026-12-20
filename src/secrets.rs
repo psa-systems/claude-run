@@ -2,9 +2,10 @@
 //!
 //! Actions reference a credential by name (`token_ref`) instead of carrying a
 //! raw token in their YAML. The named secret lives encrypted at rest in the
-//! `secrets` table; the symmetric key is an `age` X25519 identity read from a
-//! FILE whose path comes from `CLAUDE_RUN_SECRETS_KEY_FILE` (never stored in the
-//! DB beside the ciphertext). A reference is resolved to a decrypted token only
+//! `secrets` table; the symmetric key is an `age` identity (post-quantum, or
+//! legacy X25519 for a key file predating this change) read from a FILE whose
+//! path comes from `CLAUDE_RUN_SECRETS_KEY_FILE` (never stored in the DB
+//! beside the ciphertext). A reference is resolved to a decrypted token only
 //! at run time, and the plaintext is materialized into per-job credential files
 //! the `yt` / `fj` CLIs read, scoped to one job's lifetime.
 //!
@@ -40,16 +41,30 @@ pub async fn key_file_env_lock() -> tokio::sync::MutexGuard<'static, ()> {
     LOCK.lock().await
 }
 
-/// The symmetric secrets key: an `age` X25519 identity loaded from a key file.
+/// Bech32 HRP prefix of a post-quantum identity line; checked before
+/// `AGE-SECRET-KEY-` since the latter is itself a prefix of this one.
+const PQ_KEY_PREFIX: &str = "AGE-SECRET-KEY-PQ-";
+
+/// The two identity types a key file may hold. Post-quantum (SPEC-7.1.2) is
+/// what a fresh store generates; X25519 is kept readable so an existing key
+/// file never stops decrypting what it already stored (SPEC-7.1.1, SPEC-7.1.6).
+enum KeyIdentity {
+    Pq(age::pq::Identity),
+    X25519(age::x25519::Identity),
+}
+
+/// The symmetric secrets key: an `age` identity loaded from a key file,
+/// either post-quantum or (for a key file predating this change) X25519.
 pub struct SecretsKey {
-    identity: age::x25519::Identity,
+    identity: KeyIdentity,
 }
 
 impl SecretsKey {
-    /// Load the key from `path`. The file holds an `age` secret key line
-    /// (`AGE-SECRET-KEY-1...`); blank lines and `#` comments are ignored, so a
-    /// file written by `age-keygen` works as-is. Fails closed when the file is
-    /// missing, unreadable, or carries no parseable key line.
+    /// Load the key from `path`. The file holds an `age` secret key line,
+    /// either `AGE-SECRET-KEY-PQ-...` or (legacy) `AGE-SECRET-KEY-...`; blank
+    /// lines and `#` comments are ignored, so a file written by `age-keygen`
+    /// works as-is. Fails closed when the file is missing, unreadable, or
+    /// carries no parseable key line.
     // SPEC-7.1.1 through SPEC-7.1.5: key file resolution and fail-closed loading.
     pub fn load_from_file(path: &Path) -> Result<Self> {
         let raw = std::fs::read_to_string(path)
@@ -61,9 +76,22 @@ impl SecretsKey {
             ))
         })?;
         warn_if_readable_by_others(path);
-        let identity = age::x25519::Identity::from_str(&line)
-            .map_err(|e| Error::Secret(format!("parsing key file {}: {e}", path.display())))?;
+        let identity =
+            if line.starts_with(PQ_KEY_PREFIX) {
+                KeyIdentity::Pq(age::pq::Identity::from_str(&line).map_err(|e| {
+                    Error::Secret(format!("parsing key file {}: {e}", path.display()))
+                })?)
+            } else {
+                KeyIdentity::X25519(age::x25519::Identity::from_str(&line).map_err(|e| {
+                    Error::Secret(format!("parsing key file {}: {e}", path.display()))
+                })?)
+            };
         Ok(Self { identity })
+    }
+
+    /// True when the loaded key is the legacy X25519 identity (SPEC-7.1.6).
+    pub fn is_x25519(&self) -> bool {
+        matches!(self.identity, KeyIdentity::X25519(_))
     }
 
     /// Read the key at [`key_file_path`]. One behaviour: the file is there or
@@ -75,32 +103,25 @@ impl SecretsKey {
     }
 
     /// Encrypt `plaintext` to this key's recipient, returning the age ciphertext.
-    // SPEC-7.1.1 through SPEC-7.1.5: age X25519 encryption under the loaded identity.
+    // SPEC-7.1.1 through SPEC-7.1.5: age encryption under the loaded identity, either type.
     pub fn encrypt(&self, plaintext: &str) -> Result<Vec<u8>> {
-        let recipient = self.identity.to_public();
-        let encryptor =
-            age::Encryptor::with_recipients(std::iter::once(&recipient as &dyn age::Recipient))
-                .map_err(|e| Error::Secret(format!("encrypt init: {e}")))?;
-        let mut out = Vec::new();
-        let mut writer = encryptor
-            .wrap_output(&mut out)
-            .map_err(|e| Error::Secret(format!("encrypt: {e}")))?;
-        writer
-            .write_all(plaintext.as_bytes())
-            .map_err(|e| Error::Secret(format!("encrypt write: {e}")))?;
-        writer
-            .finish()
-            .map_err(|e| Error::Secret(format!("encrypt finish: {e}")))?;
-        Ok(out)
+        match &self.identity {
+            KeyIdentity::Pq(id) => encrypt_to_recipient(&id.to_public(), plaintext),
+            KeyIdentity::X25519(id) => encrypt_x25519(id, plaintext),
+        }
     }
 
     /// Decrypt an age `ciphertext` produced by [`SecretsKey::encrypt`].
-    // SPEC-7.1.1 through SPEC-7.1.5: age X25519 decryption under the loaded identity.
+    // SPEC-7.1.1 through SPEC-7.1.5: age decryption under the loaded identity, either type.
     pub fn decrypt(&self, ciphertext: &[u8]) -> Result<String> {
+        let identity: &dyn age::Identity = match &self.identity {
+            KeyIdentity::Pq(id) => id,
+            KeyIdentity::X25519(id) => id,
+        };
         let decryptor = age::Decryptor::new(ciphertext)
             .map_err(|e| Error::Secret(format!("decrypt init: {e}")))?;
         let mut reader = decryptor
-            .decrypt(std::iter::once(&self.identity as &dyn age::Identity))
+            .decrypt(std::iter::once(identity))
             .map_err(|e| Error::Secret(format!("decrypt: {e}")))?;
         let mut buf = Vec::new();
         reader
@@ -108,6 +129,34 @@ impl SecretsKey {
             .map_err(|e| Error::Secret(format!("decrypt read: {e}")))?;
         String::from_utf8(buf).map_err(|e| Error::Secret(format!("decrypt not utf-8: {e}")))
     }
+}
+
+/// Encrypt `plaintext` to `recipient`, returning the age ciphertext. Shared by
+/// both identity types; the X25519 path's deprecated `Recipient` is confined
+/// to [`encrypt_x25519`] below.
+fn encrypt_to_recipient(recipient: &dyn age::Recipient, plaintext: &str) -> Result<Vec<u8>> {
+    let encryptor = age::Encryptor::with_recipients(std::iter::once(recipient))
+        .map_err(|e| Error::Secret(format!("encrypt init: {e}")))?;
+    let mut out = Vec::new();
+    let mut writer = encryptor
+        .wrap_output(&mut out)
+        .map_err(|e| Error::Secret(format!("encrypt: {e}")))?;
+    writer
+        .write_all(plaintext.as_bytes())
+        .map_err(|e| Error::Secret(format!("encrypt write: {e}")))?;
+    writer
+        .finish()
+        .map_err(|e| Error::Secret(format!("encrypt finish: {e}")))?;
+    Ok(out)
+}
+
+/// Legacy X25519 encrypt path. `age::x25519::Recipient` is deprecated since
+/// `age` 0.13.0 in favor of `age::pq::Recipient`; kept only so an instance
+/// still active on an X25519 key (SPEC-7.1.6) keeps encrypting under it until
+/// the sibling issue tracking X25519 removal takes this path out entirely.
+#[allow(deprecated)]
+fn encrypt_x25519(id: &age::x25519::Identity, plaintext: &str) -> Result<Vec<u8>> {
+    encrypt_to_recipient(&id.to_public(), plaintext)
 }
 
 /// Resolve the key file path from the environment, fail-closed when unset.
@@ -162,6 +211,7 @@ fn legacy_key_file_path() -> Result<PathBuf> {
 pub async fn ensure_key(pool: &DbPool) -> Result<PathBuf> {
     let path = key_file_path()?;
     if path.exists() {
+        warn_if_x25519(&path);
         return Ok(path);
     }
 
@@ -185,6 +235,7 @@ pub async fn ensure_key(pool: &DbPool) -> Result<PathBuf> {
             "moved the secrets key out of the data dir; it is configuration, not data, and must \
              not sit beside the ciphertext it decrypts"
         );
+        warn_if_x25519(&path);
         return Ok(path);
     }
 
@@ -261,6 +312,23 @@ fn warn_if_readable_by_others(path: &Path) {
     }
 }
 
+/// Log a `warn` naming `path` when the key file it points at is the legacy
+/// X25519 identity, so an operator still on it sees the deprecation at every
+/// start. A load failure here is not re-reported; the caller already loaded
+/// (or is about to load) the same file and will surface any real problem.
+// SPEC-7.1.6: an X25519 active key logs a warn at every start naming the key file.
+fn warn_if_x25519(path: &Path) {
+    if let Ok(key) = SecretsKey::load_from_file(path) {
+        if key.is_x25519() {
+            tracing::warn!(
+                path = %path.display(),
+                "the secrets key is the legacy X25519 identity, which is deprecated; rotate to a \
+                 post-quantum key"
+            );
+        }
+    }
+}
+
 /// Create a new age identity at `path` with `0600` permissions, creating the
 /// parent directory. Fails rather than overwrites when the file already exists,
 /// so a race between two callers cannot destroy a key mid-flight.
@@ -275,7 +343,7 @@ fn generate_key_file(path: &Path) -> Result<()> {
             ))
         })?;
     }
-    let identity = age::x25519::Identity::generate();
+    let identity = age::pq::Identity::generate();
     let mut f = std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -638,9 +706,26 @@ mod tests {
 
     /// Write a fresh age identity to a key file and return its path + the key dir.
     fn write_key(dir: &Path) -> PathBuf {
-        let identity = age::x25519::Identity::generate();
+        let identity = age::pq::Identity::generate();
         let path = dir.join("key.txt");
         std::fs::write(&path, identity.to_string().expose_secret()).unwrap();
+        path
+    }
+
+    /// A fixed, test-only X25519 identity line. Not generated with
+    /// `age::x25519::Identity::generate()` (deprecated since `age` 0.13.0) so
+    /// these legacy-path tests need no `#[allow(deprecated)]` of their own;
+    /// the sole one in the codebase stays on the real encrypt path it guards.
+    const TEST_X25519_KEY: &str =
+        // cspell:disable-next-line
+        "AGE-SECRET-KEY-1LSVGU4WF5ATG368VKUH7WMNHSWCAJ26TDWTTAARDD9SGQ0W6FYFQ0MK605"; // secrets: ignore-line
+
+    /// Write the fixed legacy X25519 identity to a key file and return its
+    /// path. Only the tests that exist to prove the legacy read path still
+    /// works use this; every other fixture uses [`write_key`] (post-quantum).
+    fn write_x25519_key(dir: &Path) -> PathBuf {
+        let path = dir.join("key.txt");
+        std::fs::write(&path, TEST_X25519_KEY).unwrap();
         path
     }
 
@@ -673,7 +758,7 @@ mod tests {
     fn a_group_readable_key_still_loads() {
         let tmp = tempfile::tempdir().unwrap();
         let path = tmp.path().join("delivered.yml");
-        let identity = age::x25519::Identity::generate();
+        let identity = age::pq::Identity::generate();
         std::fs::write(
             &path,
             format!("data: {}\n", identity.to_string().expose_secret()),
@@ -684,6 +769,33 @@ mod tests {
         let key = SecretsKey::load_from_file(&path).unwrap();
         let ct = key.encrypt("token").unwrap();
         assert_eq!(key.decrypt(&ct).unwrap(), "token");
+    }
+
+    /// A fresh store generates a post-quantum key (SPEC-7.1.2).
+    #[tokio::test]
+    async fn a_fresh_store_generates_a_post_quantum_key() {
+        let _guard = key_file_env_lock().await;
+        let tmp = tempfile::tempdir().unwrap();
+        use_temp_dirs(tmp.path());
+        let pool = mem_pool().await;
+
+        let path = ensure_key(&pool).await.unwrap();
+        let key = SecretsKey::load_from_file(&path).unwrap();
+        assert!(!key.is_x25519(), "a fresh store must generate a PQ key");
+        clear_temp_dirs();
+    }
+
+    /// An existing X25519 key file keeps loading and decrypting stored
+    /// secrets unchanged (SPEC-7.1.1, SPEC-7.1.6).
+    #[test]
+    fn a_legacy_x25519_key_file_still_loads_and_decrypts() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = write_x25519_key(tmp.path());
+
+        let key = SecretsKey::load_from_file(&path).unwrap();
+        assert!(key.is_x25519());
+        let ciphertext = key.encrypt("legacy-secret-value").unwrap();
+        assert_eq!(key.decrypt(&ciphertext).unwrap(), "legacy-secret-value");
     }
 
     /// The auto-generated key is a usable identity, owner-only, and carries the
