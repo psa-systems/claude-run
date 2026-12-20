@@ -16031,16 +16031,13 @@ mod tests {
         use axum::response::IntoResponse;
         use std::sync::Arc;
 
-        /// A fixed, test-only X25519 identity line, mirroring
-        /// `secrets::tests::TEST_X25519_KEY`. Not generated with the deprecated
-        /// `age::x25519::Identity::generate()`.
-        const TEST_X25519_KEY: &str =
-            // cspell:disable-next-line
-            "AGE-SECRET-KEY-1LSVGU4WF5ATG368VKUH7WMNHSWCAJ26TDWTTAARDD9SGQ0W6FYFQ0MK605"; // secrets: ignore-line
-
+        /// Writes a fresh legacy X25519 identity, generated and never a committed literal.
+        // `Identity::generate` is deprecated since `age` 0.13.0; the legacy path under test needs it.
+        #[allow(deprecated)]
         fn write_x25519_key(dir: &std::path::Path) -> std::path::PathBuf {
+            let identity = age::x25519::Identity::generate();
             let path = dir.join("key.txt");
-            std::fs::write(&path, TEST_X25519_KEY).unwrap();
+            std::fs::write(&path, identity.to_string().expose_secret()).unwrap();
             path
         }
 
