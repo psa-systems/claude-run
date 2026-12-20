@@ -28,6 +28,7 @@ use std::collections::HashSet;
 
 const KIND_LOGIN_REQUIRED: &str = "login_required";
 const KIND_LOGIN_EXPIRING: &str = "login_expiring";
+const KIND_X25519_DEPRECATED: &str = "x25519_deprecated";
 
 /// SPEC-3.18.6: an expiry this close or closer raises an event.
 const EXPIRING_WINDOW: chrono::Duration = chrono::Duration::hours(24);
@@ -157,6 +158,37 @@ pub async fn check_login_expiring(pool: &DbPool, state: &CredentialsFileState) -
     let detail = format!("Claude login expires at {dedup_key}");
     let built = build_message(pool, &detail).await?;
     raise(pool, KIND_LOGIN_EXPIRING, &dedup_key, &built).await
+}
+
+/// SPEC-7.1.6: an instance still active on the legacy X25519 secrets key
+/// raises one event per key, deduped on the key file's path, rather than one
+/// per start.
+pub async fn raise_x25519_deprecated(pool: &DbPool, key_path: &str) -> Result<()> {
+    let detail = format!(
+        "The secrets key at {key_path} is the legacy X25519 identity, which is deprecated; \
+         rotate to a post-quantum key."
+    );
+    let built = build_message(pool, &detail).await?;
+    raise(pool, KIND_X25519_DEPRECATED, key_path, &built).await
+}
+
+/// Clear the open X25519-deprecation event for `key_path`, called once a
+/// rotation (SPEC-7.1.10) switches the active key away from it.
+pub async fn clear_x25519_deprecated(pool: &DbPool, key_path: &str) -> Result<()> {
+    sqlx::query(sqlx::AssertSqlSafe(
+        crate::db::q(
+            pool,
+            "UPDATE notification_events SET cleared_at = ? \
+             WHERE kind = ? AND dedup_key = ? AND cleared_at IS NULL",
+        )
+        .into_owned(),
+    ))
+    .bind(crate::state::now_iso())
+    .bind(KIND_X25519_DEPRECATED)
+    .bind(key_path)
+    .execute(pool)
+    .await?;
+    Ok(())
 }
 
 /// One open event as the desktop poll sees it.

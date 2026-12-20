@@ -2452,6 +2452,97 @@ pub async fn secret_get_ciphertext(pool: &DbPool, name: &str) -> Result<Option<V
     Ok(row.map(|(c,)| c))
 }
 
+/// List every stored secret's name and ciphertext from `column`, for the
+/// SPEC-7.1.10 rotation transaction, which reads the legacy column under the
+/// old key before re-encrypting under the new one. `column` is always one of
+/// [`crate::settings::SecretsActiveKey`]'s two fixed column names, never
+/// caller-supplied input.
+pub async fn secret_list_with_ciphertext(
+    pool: &DbPool,
+    column: &str,
+) -> Result<Vec<(String, Vec<u8>)>> {
+    let rows: Vec<(String, Vec<u8>)> = sqlx::query_as(sqlx::AssertSqlSafe(
+        crate::db::q(
+            pool,
+            &format!("SELECT name, {column} FROM secrets WHERE {column} IS NOT NULL"),
+        )
+        .into_owned(),
+    ))
+    .fetch_all(pool)
+    .await?;
+    Ok(rows)
+}
+
+/// Atomically switch the active secrets key (SPEC-7.1.10): write every
+/// `(name, ciphertext)` pair into `ciphertext_pq` and flip
+/// `settings.secrets.active_key` to `"pq"`, in one transaction. The caller
+/// must have already decrypted, re-encrypted and verified every row under the
+/// new key before calling this; any error here rolls everything back, leaving
+/// the old key active.
+pub async fn secret_rotation_commit(
+    pool: &DbPool,
+    new_ciphertexts: &[(String, Vec<u8>)],
+) -> Result<()> {
+    let mut tx = pool.begin().await?;
+    let update =
+        crate::db::q(pool, "UPDATE secrets SET ciphertext_pq = ? WHERE name = ?").into_owned();
+    for (name, ciphertext) in new_ciphertexts {
+        sqlx::query(sqlx::AssertSqlSafe(update.clone()))
+            .bind(ciphertext)
+            .bind(name)
+            .execute(&mut *tx)
+            .await?;
+    }
+    sqlx::query(sqlx::AssertSqlSafe(
+        crate::db::q(
+            pool,
+            "INSERT INTO settings (key, value, updated_at) VALUES (?, ?, ?)
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
+        )
+        .into_owned(),
+    ))
+    .bind(crate::settings::SECRETS_ACTIVE_KEY)
+    .bind("pq")
+    .bind(now_iso())
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(())
+}
+
+/// True when any secret still carries legacy (`ciphertext`) key material,
+/// gating the Secrets page's "clear old ciphertext" action (SPEC-7.1.8).
+pub async fn secret_has_legacy_ciphertext(pool: &DbPool) -> Result<bool> {
+    let row: Option<(i64,)> = sqlx::query_as(sqlx::AssertSqlSafe(
+        crate::db::q(
+            pool,
+            "SELECT id FROM secrets WHERE ciphertext IS NOT NULL LIMIT 1",
+        )
+        .into_owned(),
+    ))
+    .fetch_optional(pool)
+    .await?;
+    Ok(row.is_some())
+}
+
+/// Clear every secret's legacy `ciphertext` column, the separate manual
+/// action SPEC-7.1.8 reserves for discarding the old key material once an
+/// admin is satisfied the rotation succeeded. Returns how many rows were
+/// cleared. Never touches the old key FILE; only the UI, never this function,
+/// names that it may be removed.
+pub async fn secret_clear_legacy_ciphertext(pool: &DbPool) -> Result<u64> {
+    let res = sqlx::query(sqlx::AssertSqlSafe(
+        crate::db::q(
+            pool,
+            "UPDATE secrets SET ciphertext = NULL WHERE ciphertext IS NOT NULL",
+        )
+        .into_owned(),
+    ))
+    .execute(pool)
+    .await?;
+    Ok(res.rows_affected())
+}
+
 /// Bump a secret's `last_used_at` to now (best-effort run-time audit). SPEC-7.1.1 through SPEC-7.1.5.
 pub async fn secret_touch(pool: &DbPool, name: &str) -> Result<()> {
     let now = now_iso();

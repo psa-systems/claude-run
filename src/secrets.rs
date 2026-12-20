@@ -45,6 +45,10 @@ pub async fn key_file_env_lock() -> tokio::sync::MutexGuard<'static, ()> {
 /// `AGE-SECRET-KEY-` since the latter is itself a prefix of this one.
 const PQ_KEY_PREFIX: &str = "AGE-SECRET-KEY-PQ-";
 
+/// File name of the post-quantum key written by a rotation (SPEC-7.1.10),
+/// sibling to the active key file.
+pub const PQ_KEY_FILE: &str = "secrets-pq.key";
+
 /// The two identity types a key file may hold. Post-quantum (SPEC-7.1.2) is
 /// what a fresh store generates; X25519 is kept readable so an existing key
 /// file never stops decrypting what it already stored (SPEC-7.1.1, SPEC-7.1.6).
@@ -94,12 +98,15 @@ impl SecretsKey {
         matches!(self.identity, KeyIdentity::X25519(_))
     }
 
-    /// Read the key at [`key_file_path`]. One behaviour: the file is there or
-    /// this fails. Creating it is [`ensure_key`]'s job, which runs at serve
-    /// start and before the CLI stores anything.
-    // SPEC-7.1.1 through SPEC-7.1.5: the file is there or this fails; creating it is `ensure_key`'s job.
+    /// Read the key at [`active_key_file_path`]: a `secrets-pq.key` sibling
+    /// when a rotation (SPEC-7.1.10) has switched to one, else [`key_file_path`].
+    /// One behaviour: the file is there or this fails. Creating it is
+    /// [`ensure_key`]'s job, which runs at serve start and before the CLI
+    /// stores anything.
+    // SPEC-7.1.1 through SPEC-7.1.5, SPEC-7.1.8: the file is there or this fails; creating it is
+    // `ensure_key`'s job; after a rotation, every load uses the new key.
     pub fn load() -> Result<Self> {
-        Self::load_from_file(&key_file_path()?)
+        Self::load_from_file(&active_key_file_path()?)
     }
 
     /// Encrypt `plaintext` to this key's recipient, returning the age ciphertext.
@@ -185,6 +192,20 @@ pub fn key_file_path() -> Result<PathBuf> {
     Ok(paths.config_dir.join(DEFAULT_KEY_FILE))
 }
 
+/// The key file actually in effect: a [`PQ_KEY_FILE`] sibling next to
+/// [`key_file_path`] when a rotation (SPEC-7.1.10) has written one, else
+/// [`key_file_path`] itself. Every encryption and decryption after a
+/// successful rotation goes through this path (SPEC-7.1.8); the old key file
+/// is left in place but unread once the switch has happened.
+pub fn active_key_file_path() -> Result<PathBuf> {
+    let base = key_file_path()?;
+    let pq_sibling = base.with_file_name(PQ_KEY_FILE);
+    if pq_sibling.exists() {
+        return Ok(pq_sibling);
+    }
+    Ok(base)
+}
+
 /// Where the key used to live: beside `state.db` under the data dir.
 /// [`ensure_key`] moves it to [`key_file_path`] on first start after the change,
 /// so an existing deployment keeps decrypting what it already stored.
@@ -211,7 +232,7 @@ fn legacy_key_file_path() -> Result<PathBuf> {
 pub async fn ensure_key(pool: &DbPool) -> Result<PathBuf> {
     let path = key_file_path()?;
     if path.exists() {
-        warn_if_x25519(&path);
+        warn_if_x25519(&active_key_file_path()?);
         return Ok(path);
     }
 
@@ -235,7 +256,7 @@ pub async fn ensure_key(pool: &DbPool) -> Result<PathBuf> {
             "moved the secrets key out of the data dir; it is configuration, not data, and must \
              not sit beside the ciphertext it decrypts"
         );
-        warn_if_x25519(&path);
+        warn_if_x25519(&active_key_file_path()?);
         return Ok(path);
     }
 
@@ -334,6 +355,18 @@ fn warn_if_x25519(path: &Path) {
 /// so a race between two callers cannot destroy a key mid-flight.
 // SPEC-7.1.1 through SPEC-7.1.5: new key files are mode 0600 and never overwrite an existing key.
 fn generate_key_file(path: &Path) -> Result<()> {
+    let identity = age::pq::Identity::generate();
+    write_key_file(path, &identity)
+}
+
+/// Write `identity` to `path` with `0600` permissions, creating the parent
+/// directory. Fails rather than overwrites when the file already exists, so a
+/// race between two callers (or a repeated rotation attempt) cannot destroy a
+/// key mid-flight. Shared by the initial key generation and the SPEC-7.1.10
+/// rotation, which writes the new identity to [`PQ_KEY_FILE`] under this same
+/// never-overwrite rule.
+// SPEC-7.1.2, SPEC-7.1.10: new key files are mode 0600 and never overwrite an existing key.
+fn write_key_file(path: &Path, identity: &age::pq::Identity) -> Result<()> {
     use std::io::Write as _;
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).map_err(|e| {
@@ -343,7 +376,6 @@ fn generate_key_file(path: &Path) -> Result<()> {
             ))
         })?;
     }
-    let identity = age::pq::Identity::generate();
     let mut f = std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -367,6 +399,102 @@ fn generate_key_file(path: &Path) -> Result<()> {
         ))
     })?;
     Ok(())
+}
+
+/// Generate a fresh post-quantum identity for a pending rotation (SPEC-7.1.7).
+/// Returns `(secret key line, public recipient line)`. Neither is persisted
+/// here: the caller shows the secret key once, with no-store, and keeps only
+/// the recipient as pending state so a later submission can be checked
+/// against it.
+pub fn generate_pending_pq_identity() -> (String, String) {
+    let identity = age::pq::Identity::generate();
+    let recipient = identity.to_public().to_string();
+    let secret = identity.to_string().expose_secret().to_string();
+    (secret, recipient)
+}
+
+/// Perform the SPEC-7.1.10 rotation transaction: check that `submitted`
+/// parses as a post-quantum identity whose public recipient matches
+/// `pending_recipient`, write it to [`PQ_KEY_FILE`] next to the active key
+/// file (never overwriting), then decrypt every stored secret under the old
+/// key, re-encrypt and verify it under the new key, and only once every
+/// secret verifies, switch the active key marker, all in one transaction. Any
+/// failure returns before the key file is treated as active and before any
+/// row is written, so the old key stays active; the error names the secret
+/// and the cause when one is in play. Returns the new key file's path on
+/// success.
+// SPEC-7.1.10: refuse a mismatched key, write-without-overwrite, re-encrypt and verify every
+// secret, then switch the active key in one transaction; a forced failure leaves the old key
+// active and names the secret and cause.
+pub async fn rotate_to_pq(
+    pool: &DbPool,
+    pending_recipient: &str,
+    submitted: &str,
+) -> Result<PathBuf> {
+    let line = extract_key(submitted).ok_or_else(|| {
+        Error::Secret("no AGE-SECRET-KEY- value in the submitted key".to_string())
+    })?;
+    if !line.starts_with(PQ_KEY_PREFIX) {
+        return Err(Error::Secret(
+            "the submitted key is not the post-quantum key generated for this rotation".to_string(),
+        ));
+    }
+    let identity = age::pq::Identity::from_str(&line)
+        .map_err(|e| Error::Secret(format!("parsing the submitted key: {e}")))?;
+    if identity.to_public().to_string() != pending_recipient {
+        return Err(Error::Secret(
+            "the submitted key does not match the key generated for this rotation; generate a \
+             new key and submit that one back"
+                .to_string(),
+        ));
+    }
+
+    let old_path = key_file_path()?;
+    let old_key = SecretsKey::load_from_file(&old_path)?;
+    let new_path = old_path.with_file_name(PQ_KEY_FILE);
+    let new_key = SecretsKey {
+        identity: KeyIdentity::Pq(identity.clone()),
+    };
+
+    let legacy_column = crate::settings::SecretsActiveKey::X25519.column();
+    let rows = state::secret_list_with_ciphertext(pool, legacy_column).await?;
+    let mut new_ciphertexts = Vec::with_capacity(rows.len());
+    for (name, ciphertext) in &rows {
+        let plaintext = old_key.decrypt(ciphertext).map_err(|e| {
+            Error::Secret(format!(
+                "rotating secret `{name}`: decrypting under the old key: {e}"
+            ))
+        })?;
+        let new_ciphertext = new_key.encrypt(&plaintext).map_err(|e| {
+            Error::Secret(format!(
+                "rotating secret `{name}`: encrypting under the new key: {e}"
+            ))
+        })?;
+        let verified = new_key.decrypt(&new_ciphertext).map_err(|e| {
+            Error::Secret(format!(
+                "rotating secret `{name}`: verifying under the new key: {e}"
+            ))
+        })?;
+        if verified != plaintext {
+            return Err(Error::Secret(format!(
+                "rotating secret `{name}`: verification under the new key did not match"
+            )));
+        }
+        new_ciphertexts.push((name.clone(), new_ciphertext));
+    }
+
+    // Only now, with every secret re-encrypted and verified under the new
+    // key, write the key file and switch the DB marker. Writing any earlier
+    // would leave a valid-looking `secrets-pq.key` on disk after a forced
+    // failure, which `active_key_file_path` would then treat as active even
+    // though the DB was never switched (SPEC-7.1.10: a forced failure leaves
+    // the old key active).
+    write_key_file(&new_path, &identity)?;
+    state::secret_rotation_commit(pool, &new_ciphertexts)
+        .await
+        .map_err(|e| Error::Secret(format!("switching the active secrets key: {e}")))?;
+
+    Ok(new_path)
 }
 
 /// Decrypt the secret named `name`, bumping its `last_used_at`. Errors when the
