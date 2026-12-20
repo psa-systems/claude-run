@@ -450,7 +450,11 @@ pub async fn notification_prefs(pool: &DbPool, account_id: i64) -> Result<Notifi
         .bind(account_id)
         .fetch_optional(pool)
         .await?
-        .ok_or_else(|| Error::Secret(format!("account {account_id} has no notification preferences row")))?;
+        .ok_or_else(|| {
+            Error::Secret(format!(
+                "account {account_id} has no notification preferences row"
+            ))
+        })?;
     Ok(NotificationPrefs {
         desktop_enabled: desktop_enabled != 0,
         email_enabled: email_enabled != 0,

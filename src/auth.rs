@@ -469,6 +469,10 @@ pub fn protect(router: Router, gate: TokenGate) -> Router {
         .route("/settings/accounts/invite", post(create_invite_submit))
         .route("/settings/accounts/remove", post(remove_account_submit))
         .route("/settings/accounts/revoke", post(revoke_invite_submit))
+        .route(
+            "/account/notifications",
+            get(notification_prefs_page).post(notification_prefs_submit),
+        )
         .with_state(gate.clone())
         .layer(axum::middleware::from_fn_with_state(
             gate.pool.clone(),
@@ -681,6 +685,19 @@ struct AccountsTpl {
     new_invite_link: Option<String>,
     invite_sent_to: Option<String>,
     email_configured: bool,
+}
+
+/// SPEC-3.18.2/SPEC-3.18.3: the signed-in account's own notification
+/// preferences page.
+#[derive(Template)]
+#[template(path = "notification_preferences.html")]
+struct NotificationPrefsTpl {
+    version: &'static str,
+    desktop_enabled: bool,
+    email_enabled: bool,
+    email_address: String,
+    error: Option<String>,
+    saved: bool,
 }
 
 #[derive(Deserialize)]
@@ -1213,6 +1230,107 @@ async fn accounts_page(
     Extension(account): Extension<Account>,
 ) -> Response {
     render_accounts(&gate, account.id, None, None, StatusCode::OK).await
+}
+
+// SPEC-3.18.2/SPEC-3.18.3: the signed-in account's own notification preferences page.
+/// GET `/account/notifications`: show the signed-in account's desktop/email
+/// preferences and the browser notification-permission control.
+async fn notification_prefs_page(
+    State(gate): State<TokenGate>,
+    Extension(account): Extension<Account>,
+) -> Response {
+    render_notification_prefs(&gate, account.id, None, false, StatusCode::OK).await
+}
+
+#[derive(Deserialize)]
+struct NotificationPrefsForm {
+    #[serde(default)]
+    desktop_enabled: Option<String>,
+    #[serde(default)]
+    email_enabled: Option<String>,
+    #[serde(default)]
+    email_address: String,
+}
+
+// SPEC-3.18.2: saves the signed-in account's own preferences; an invalid address is refused
+// visibly and nothing is saved.
+/// POST `/account/notifications`: save the signed-in account's preferences.
+async fn notification_prefs_submit(
+    State(gate): State<TokenGate>,
+    Extension(account): Extension<Account>,
+    Form(form): Form<NotificationPrefsForm>,
+) -> Response {
+    let Some(pool) = gate.pool.clone() else {
+        return render_notification_prefs(
+            &gate,
+            account.id,
+            Some("no database handle".to_string()),
+            false,
+            StatusCode::INTERNAL_SERVER_ERROR,
+        )
+        .await;
+    };
+    match crate::web_admin::save_notification_prefs(
+        &pool,
+        account.id,
+        form.desktop_enabled.is_some(),
+        form.email_enabled.is_some(),
+        &form.email_address,
+    )
+    .await
+    {
+        Ok(()) => render_notification_prefs(&gate, account.id, None, true, StatusCode::OK).await,
+        Err(e) => {
+            render_notification_prefs(
+                &gate,
+                account.id,
+                Some(e.to_string()),
+                false,
+                StatusCode::BAD_REQUEST,
+            )
+            .await
+        }
+    }
+}
+
+// SPEC-3.18.2/SPEC-3.18.3: renders the notification preferences page from the account's current,
+// or just-rejected, preferences.
+/// Render the notification preferences page. On a rejected save, the fields
+/// shown are the account's still-unchanged, persisted preferences, not the
+/// rejected submission, since nothing was saved.
+async fn render_notification_prefs(
+    gate: &TokenGate,
+    account_id: i64,
+    error: Option<String>,
+    saved: bool,
+    status: StatusCode,
+) -> Response {
+    let Some(pool) = gate.pool.as_ref() else {
+        return (StatusCode::INTERNAL_SERVER_ERROR, "no database handle").into_response();
+    };
+    let prefs = match crate::web_admin::notification_prefs(pool, account_id).await {
+        Ok(p) => p,
+        Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, format!("{e}")).into_response(),
+    };
+    let tpl = NotificationPrefsTpl {
+        version: crate::VERSION,
+        desktop_enabled: prefs.desktop_enabled,
+        email_enabled: prefs.email_enabled,
+        email_address: prefs.email_address.unwrap_or_default(),
+        error,
+        saved,
+    };
+    match tpl.render() {
+        Ok(html) => (status, Html(html)).into_response(),
+        Err(e) => {
+            tracing::error!(error = %e, "notification preferences template failed to render");
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "notification preferences template error",
+            )
+                .into_response()
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -2520,6 +2638,154 @@ mod tests {
             .body(Body::empty())
             .unwrap();
         assert_eq!(router.oneshot(req).await.unwrap().status(), StatusCode::OK);
+    }
+
+    async fn body_string(resp: Response) -> String {
+        let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        String::from_utf8(bytes.to_vec()).unwrap()
+    }
+
+    /// Sign in through the full password + TOTP flow `enrolled_router` sets
+    /// up and return a `Cookie:` header value for the resulting session.
+    async fn signed_in_session(router: &Router, pool: &DbPool, code: &str) -> String {
+        let account = crate::web_admin::load_by_username(pool, "admin")
+            .await
+            .unwrap()
+            .unwrap();
+        let pending = pending_2fa_set_cookie(account.session_key(), account.id, 0);
+        let pending_val = pending.split(';').next().unwrap().to_string();
+        let req = Request::builder()
+            .method(Method::POST)
+            .uri("/login/2fa")
+            .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+            .header(header::COOKIE, pending_val)
+            .body(Body::from(format!("code={code}")))
+            .unwrap();
+        let resp = router.clone().oneshot(req).await.unwrap();
+        resp.headers()
+            .get_all(header::SET_COOKIE)
+            .iter()
+            .map(|v| v.to_str().unwrap().to_string())
+            .find(|c| c.starts_with(SESSION_COOKIE))
+            .unwrap()
+            .split(';')
+            .next()
+            .unwrap()
+            .to_string()
+    }
+
+    /// SPEC-3.18.2: a GET of the preferences page for a freshly migrated
+    /// account reflects the defaults: desktop on, email off, no address.
+    #[tokio::test]
+    async fn notification_prefs_page_reflects_the_defaults() {
+        let (router, pool, _key, code) = enrolled_router().await;
+        let session = signed_in_session(&router, &pool, &code).await;
+        let req = Request::builder()
+            .uri("/account/notifications")
+            .header(header::COOKIE, &session)
+            .body(Body::empty())
+            .unwrap();
+        let resp = router.oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = body_string(resp).await;
+        assert!(body.contains(r#"name="desktop_enabled" checked"#));
+        assert!(!body.contains(r#"name="email_enabled" checked"#));
+        assert!(body.contains(r#"id="email_address" name="email_address" value="""#));
+    }
+
+    /// SPEC-3.18.2: saving valid preferences persists them, and a subsequent
+    /// GET reflects the change.
+    #[tokio::test]
+    async fn saving_valid_preferences_persists_and_reflects_on_the_next_get() {
+        let (router, pool, _key, code) = enrolled_router().await;
+        let session = signed_in_session(&router, &pool, &code).await;
+        let req = Request::builder()
+            .method(Method::POST)
+            .uri("/account/notifications")
+            .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+            .header(header::COOKIE, &session)
+            .body(Body::from(
+                "email_enabled=on&email_address=person%40example.com",
+            ))
+            .unwrap();
+        let resp = router.clone().oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = body_string(resp).await;
+        assert!(body.contains("Preferences saved."));
+        // Desktop was left unchecked in the submitted form, so it is now off.
+        assert!(!body.contains(r#"name="desktop_enabled" checked"#));
+        assert!(body.contains(r#"name="email_enabled" checked"#));
+        assert!(body.contains(r#"value="person@example.com""#));
+
+        let req = Request::builder()
+            .uri("/account/notifications")
+            .header(header::COOKIE, &session)
+            .body(Body::empty())
+            .unwrap();
+        let body = body_string(router.oneshot(req).await.unwrap()).await;
+        assert!(!body.contains(r#"name="desktop_enabled" checked"#));
+        assert!(body.contains(r#"name="email_enabled" checked"#));
+        assert!(body.contains(r#"value="person@example.com""#));
+    }
+
+    /// SPEC-3.18.2: an invalid email address leaves the stored preferences
+    /// unchanged and the response visibly reports the rejection, never a
+    /// silent `200`.
+    #[tokio::test]
+    async fn saving_an_invalid_address_changes_nothing_and_is_refused() {
+        let (router, pool, _key, code) = enrolled_router().await;
+        let session = signed_in_session(&router, &pool, &code).await;
+        let req = Request::builder()
+            .method(Method::POST)
+            .uri("/account/notifications")
+            .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+            .header(header::COOKIE, &session)
+            .body(Body::from(
+                "desktop_enabled=on&email_enabled=on&email_address=not-an-address",
+            ))
+            .unwrap();
+        let resp = router.clone().oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        let body = body_string(resp).await;
+        assert!(body.contains("not a valid email address"));
+
+        // Nothing was saved: the account's preferences row is still the
+        // untouched default.
+        let req = Request::builder()
+            .uri("/account/notifications")
+            .header(header::COOKIE, &session)
+            .body(Body::empty())
+            .unwrap();
+        let body = body_string(router.oneshot(req).await.unwrap()).await;
+        assert!(body.contains(r#"name="desktop_enabled" checked"#));
+        assert!(!body.contains(r#"name="email_enabled" checked"#));
+        assert!(body.contains(r#"value="""#));
+    }
+
+    /// SPEC-3.18.3: the page renders all three browser permission states, the
+    /// "unsupported" fallback, and the request-permission control, as static
+    /// markup/script hooks a headless response assertion can see without a
+    /// real browser executing anything.
+    #[tokio::test]
+    async fn notification_prefs_page_renders_permission_state_markup() {
+        let (router, pool, _key, code) = enrolled_router().await;
+        let session = signed_in_session(&router, &pool, &code).await;
+        let req = Request::builder()
+            .uri("/account/notifications")
+            .header(header::COOKIE, &session)
+            .body(Body::empty())
+            .unwrap();
+        let body = body_string(router.oneshot(req).await.unwrap()).await;
+        for state in ["granted", "denied", "default", "unsupported"] {
+            assert!(
+                body.contains(&format!(r#"data-permission-state="{state}""#)),
+                "{state}"
+            );
+        }
+        assert!(body.contains(r#"id="request-notification-permission""#));
+        assert!(body.contains("Notification.requestPermission()"));
     }
 
     /// An existing account with no TOTP enrolled is redirected to enrollment on
