@@ -712,20 +712,16 @@ mod tests {
         path
     }
 
-    /// A fixed, test-only X25519 identity line. Not generated with
-    /// `age::x25519::Identity::generate()` (deprecated since `age` 0.13.0) so
-    /// these legacy-path tests need no `#[allow(deprecated)]` of their own;
-    /// the sole one in the codebase stays on the real encrypt path it guards.
-    const TEST_X25519_KEY: &str =
-        // cspell:disable-next-line
-        "AGE-SECRET-KEY-1LSVGU4WF5ATG368VKUH7WMNHSWCAJ26TDWTTAARDD9SGQ0W6FYFQ0MK605"; // secrets: ignore-line
-
-    /// Write the fixed legacy X25519 identity to a key file and return its
-    /// path. Only the tests that exist to prove the legacy read path still
-    /// works use this; every other fixture uses [`write_key`] (post-quantum).
+    /// Write a fresh legacy X25519 identity to a key file and return its path.
+    /// Only the tests that prove the legacy read path still works use this;
+    /// every other fixture uses [`write_key`] (post-quantum). Generated, never
+    /// a committed literal, so no secret-shaped string sits in the repo.
+    // `Identity::generate` is deprecated since `age` 0.13.0; the legacy path under test needs it.
+    #[allow(deprecated)]
     fn write_x25519_key(dir: &Path) -> PathBuf {
+        let identity = age::x25519::Identity::generate();
         let path = dir.join("key.txt");
-        std::fs::write(&path, TEST_X25519_KEY).unwrap();
+        std::fs::write(&path, identity.to_string().expose_secret()).unwrap();
         path
     }
 
