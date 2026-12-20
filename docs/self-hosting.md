@@ -194,6 +194,31 @@ docker compose up --detach      # start the daemon from the published image
 docker compose logs --follow    # watch the scheduler
 ```
 
+## Rotating the secrets key
+
+A fresh instance generates a post-quantum `age` identity from the start; an instance carried forward from before that
+change keeps decrypting its existing secrets under the legacy X25519 identity until you rotate. The Secrets page
+(`/secrets`) shows a persistent notice while that legacy key is active, with the steps below built into it:
+
+1. Click **Generate replacement key**. The new key's secret value is shown exactly once, in the page response itself
+   (never written to a log or the database); copy it immediately, since a reload of the page never shows it again.
+2. Paste that same value into the **Complete rotation** form and submit it. The rotation refuses a value that does not
+   match the key just generated, so pasting the wrong line (or an old one from a previous attempt) is a safe no-op: the
+   legacy key stays active and nothing changes on disk or in the store.
+3. On success, every secret is decrypted under the old key, re-encrypted and verified under the new one, and the active
+   key marker switches, all as one step: encryption and decryption for every action from this point use the new key.
+   The new key file lands at `secrets.key`'s own directory, as `secrets-pq.key`; back it up the same way as the
+   original key (see **Secrets** above), since the container's config directory must persist across restarts for
+   either file to survive one.
+4. The page keeps a reminder that old ciphertext remains until you run the separate **Clear old ciphertext** action.
+   Nothing reads the old column once the switch above has happened, so this step is cleanup, not a requirement for the
+   new key to work. The old key FILE is never deleted by claude-run, by this step or any other; remove it by hand once
+   you are satisfied the rotation is correct.
+
+A forced failure partway through (a secret that fails to decrypt, re-encrypt, or verify under the new key) leaves the
+legacy key active and names the secret and the cause, both on the page and in the daemon's log, rather than switching
+to a partially-migrated state.
+
 ## Upgrading across edited migration files
 
 The runner refuses to start when a migration it already applied has a different checksum than the one the image ships ("migration N was previously applied but has been modified"). A release that edits already-applied migration files (comment-only changes, no schema change) therefore needs a one-time checksum refresh. The release that removed the tracker references from the migration files is such a release.
