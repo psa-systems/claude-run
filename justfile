@@ -106,6 +106,11 @@ watch:
 test-postgres:
     cargo run -- test-postgres -- cargo test
 
+# Boot a throwaway standalone claude-run and run the Playwright E2E suite (e2e/) against it. See e2e/README.md.
+[group: 'dev']
+e2e:
+    nu scripts/e2e.nu
+
 # -- Migrations ---------------------------------------------------------------
 
 # Apply pending sqlx migrations against the local state.db (uses the same XDG paths the binary uses at runtime).

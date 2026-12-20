@@ -1,0 +1,18 @@
+{
+  "name": "claude-run-e2e",
+  "version": "0.0.0",
+  "private": true,
+  "description": "Playwright E2E suite for claude-run, run against a standalone instance booted by scripts/e2e.nu.",
+  "type": "module",
+  "scripts": {
+    "test": "playwright test",
+    "test:headed": "playwright test --headed",
+    "report": "playwright show-report"
+  },
+  "devDependencies": {
+    "@playwright/test": "1.66.1",
+    "@types/node": "22.10.5",
+    "otplib": "13.6.0",
+    "typescript": "5.7.2"
+  }
+}
