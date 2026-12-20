@@ -5446,8 +5446,11 @@ struct SecretsTpl {
     /// (SPEC-7.1.7). Shown exactly once, like `new_api_key`: a redirect would
     /// lose it, so generating re-renders this page directly.
     new_pq_secret_key: Option<String>,
-    /// True when any secret still carries legacy ciphertext (SPEC-7.1.8),
-    /// gating the "clear old ciphertext" action.
+    /// True once a rotation has switched the active key away from X25519 AND
+    /// any secret still carries legacy ciphertext (SPEC-7.1.8), gating the
+    /// "clear old ciphertext" action. False while X25519 is still active,
+    /// even if legacy ciphertext exists, since that ciphertext is the only
+    /// copy until a rotation has happened.
     has_legacy_ciphertext: bool,
     /// The old key file's path once a rotation has switched the active key
     /// away from it (SPEC-7.1.8). The runner never deletes this file; the
@@ -5537,7 +5540,12 @@ async fn render_secrets_full(
         }
     }
     let pending_pq_public_key = PENDING_PQ_RECIPIENT.lock().unwrap().clone();
-    let has_legacy_ciphertext = state::secret_has_legacy_ciphertext(&s.api.pool).await?;
+    // SPEC-7.1.8: the card only applies "after the switch" to a post-quantum
+    // key; on an instance that never rotated, the legacy ciphertext is still
+    // the only copy, so gate it on the active key no longer being X25519
+    // rather than merely on legacy ciphertext existing.
+    let has_legacy_ciphertext =
+        !key_is_x25519 && state::secret_has_legacy_ciphertext(&s.api.pool).await?;
     let old_key_file_path = match (
         crate::secrets::key_file_path(),
         crate::secrets::active_key_file_path(),
@@ -16326,6 +16334,21 @@ mod tests {
             std::env::set_var(crate::secrets::KEY_FILE_ENV, &key_path);
             let s = web_state(tmp.path()).await;
 
+            // A secret stored before any rotation carries legacy ciphertext
+            // from the moment it is created. SPEC-7.1.8's "clear old
+            // ciphertext" card must not appear yet: that ciphertext is the
+            // only copy until a rotation switches the active key away from
+            // X25519, so a fresh, never-rotated instance must not show it.
+            secret_create(
+                State(s.clone()),
+                Form(SecretCreateForm {
+                    name: "never-rotated".into(),
+                    value: "v".into(),
+                }),
+            )
+            .await
+            .unwrap();
+
             let page = body_string(
                 secrets_page(State(s.clone()))
                     .await
@@ -16334,6 +16357,10 @@ mod tests {
             )
             .await;
             assert!(page.contains("X25519"), "{page}");
+            assert!(
+                !page.contains("Old ciphertext remains"),
+                "the clear-old-ciphertext card must not show before any rotation: {page}"
+            );
             assert_eq!(
                 open_notification_count(&s.api.pool, "x25519_deprecated").await,
                 1
