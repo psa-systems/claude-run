@@ -1,0 +1,69 @@
+{% extends "base.html" %}
+{% block title %}Notifications - claude-run{% endblock %}
+{% block breadcrumb %}<span class="current">Notifications</span>{% endblock %}
+{% block bar_title %}Notifications{% endblock %}
+{% block heading %}Notifications{% endblock %}
+{% block desc %}How this account is told about events that need a person: a login required or about to expire.{% endblock %}
+{% block main %}
+
+{% if let Some(e) = error %}
+<div class="card" style="border-color: var(--bad); margin-bottom: 16px;">{{ crate::web::shell::icon("failure")|safe }}
+  <strong style="color: var(--bad);">{{ e }}</strong>
+</div>
+{% endif %}
+
+{% if saved %}
+<div class="card" style="border-color: var(--ok); margin-bottom: 16px;">{{ crate::web::shell::icon("success")|safe }}
+  <strong style="color: var(--ok);">Preferences saved.</strong>
+</div>
+{% endif %}
+
+<div class="card" style="margin-bottom: 16px;">
+  <h3>Preferences</h3>
+  <span class="dim">Every account starts with desktop notifications on and email off.</span>
+  <form method="post" action="/account/notifications" style="margin-top: 12px;">
+    <label><input type="checkbox" name="desktop_enabled" {% if desktop_enabled %}checked{% endif %}> Desktop notifications</label>
+    <br>
+    <label><input type="checkbox" name="email_enabled" {% if email_enabled %}checked{% endif %}> Email notifications</label>
+    <br>
+    <label for="email_address">Email address</label>
+    <input type="email" id="email_address" name="email_address" value="{{ email_address }}" placeholder="person@example.com">
+    <button type="submit" class="btn">Save</button>
+  </form>
+</div>
+
+<div class="card" style="margin-bottom: 16px;">
+  <h3>Browser permission</h3>
+  <span class="dim">A desktop notification only shows while a signed-in tab is open, and only once this browser has granted permission.</span>
+  <p id="notification-permission-status" style="margin-top: 12px;">Checking this browser's notification permission&hellip;</p>
+  <p data-permission-state="granted" hidden>This browser has granted notification permission.</p>
+  <p data-permission-state="denied" hidden>This browser has denied notification permission. Change this in the browser's site settings to turn it back on.</p>
+  <p data-permission-state="default" hidden>This browser has not been asked for notification permission yet.</p>
+  <p data-permission-state="unsupported" hidden>Notifications are not available in this browser.</p>
+  <button type="button" id="request-notification-permission" class="btn" hidden>Enable browser notifications</button>
+</div>
+
+<script>
+(function () {
+  var status = document.getElementById('notification-permission-status');
+  var button = document.getElementById('request-notification-permission');
+  var text = function (state) {
+    var el = document.querySelector('[data-permission-state="' + state + '"]');
+    return el ? el.textContent : state;
+  };
+  var render = function (state) {
+    status.textContent = text(state);
+    button.hidden = state !== 'default';
+  };
+  if (typeof Notification === 'undefined') {
+    render('unsupported');
+    return;
+  }
+  render(Notification.permission);
+  button.addEventListener('click', function () {
+    Notification.requestPermission().then(render);
+  });
+})();
+</script>
+
+{% endblock %}
