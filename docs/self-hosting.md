@@ -213,7 +213,8 @@ change keeps decrypting its existing secrets under the legacy X25519 identity un
 4. The page keeps a reminder that old ciphertext remains until you run the separate **Clear old ciphertext** action.
    Nothing reads the old column once the switch above has happened, so this step is cleanup, not a requirement for the
    new key to work. The old key FILE is never deleted by claude-run, by this step or any other; remove it by hand once
-   you are satisfied the rotation is correct.
+   you are satisfied the rotation is correct. The reminder only ever appears after step 3's switch; a fresh instance
+   that has never rotated has no old ciphertext to clear, so it never shows.
 
 A forced failure partway through (a secret that fails to decrypt, re-encrypt, or verify under the new key) leaves the
 legacy key active and names the secret and the cause, both on the page and in the daemon's log, rather than switching
