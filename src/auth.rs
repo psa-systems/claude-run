@@ -2788,6 +2788,30 @@ mod tests {
         assert!(body.contains("Notification.requestPermission()"));
     }
 
+    /// Saving the valid, empty state (both toggles off, no address) is
+    /// accepted rather than treated as an incomplete form: the page lets an
+    /// account opt all the way out, not just switch between desktop and
+    /// email.
+    #[tokio::test]
+    async fn saving_both_toggles_off_with_no_address_is_accepted() {
+        let (router, pool, _key, code) = enrolled_router().await;
+        let session = signed_in_session(&router, &pool, &code).await;
+        let req = Request::builder()
+            .method(Method::POST)
+            .uri("/account/notifications")
+            .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+            .header(header::COOKIE, &session)
+            .body(Body::from(""))
+            .unwrap();
+        let resp = router.clone().oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = body_string(resp).await;
+        assert!(body.contains("Preferences saved."));
+        assert!(!body.contains(r#"name="desktop_enabled" checked"#));
+        assert!(!body.contains(r#"name="email_enabled" checked"#));
+        assert!(body.contains(r#"value="""#));
+    }
+
     /// An existing account with no TOTP enrolled is redirected to enrollment on
     /// every browser GET except the setup page itself, and refused outright
     /// for anything else, so no other page loads until enrollment completes.
