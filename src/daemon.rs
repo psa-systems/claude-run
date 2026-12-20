@@ -2508,10 +2508,15 @@ async fn login_probe_loop(
 }
 
 /// SPEC-7.4.2: what the probe loop remembers between passes so it logs a change once, not every pass.
+/// Also carries the SPEC-3.18.4 email `(event id, account id)` sent tracker
+/// across ticks: there is no durable record of a sent email (this piece adds
+/// no migration), so this process-lifetime set is the only thing standing
+/// between an open event and a resend on the next tick.
 #[derive(Default)]
 struct ProbeWatch {
     last_outcome: Option<&'static str>,
     last_siblings: Vec<PathBuf>,
+    email_sent: crate::notifications::EmailSentTracker,
 }
 
 impl ProbeWatch {
@@ -2604,6 +2609,29 @@ async fn login_probe_tick(
             // failure, a timeout, or unparseable output must never be
             // collapsed into either answer.
             tracing::error!(reason = %reason, "Claude login status probe inconclusive; leaving readiness unchanged");
+        }
+    }
+
+    // SPEC-3.18.4: runs after the event checks above (and after whatever
+    // raised or cleared a `login_required` row elsewhere, since this reads
+    // every currently open row from the DB), so it sees an event raised this
+    // same tick. Built fresh from the environment every tick, same
+    // convention as the existing invite-by-email call site
+    // (`src/mailer.rs`'s doc comment).
+    match crate::config::EmailConfig::from_env() {
+        Ok(email_cfg) => {
+            if let Err(e) = crate::notifications::send_pending_email_notifications(
+                pool,
+                &email_cfg,
+                &mut watch.email_sent,
+            )
+            .await
+            {
+                tracing::error!(error = %e, "failed to send pending login-event email notifications");
+            }
+        }
+        Err(e) => {
+            tracing::error!(error = %e, "CLAUDE_RUN_SMTP_* environment is invalid; skipping login-event emails this tick");
         }
     }
 }
