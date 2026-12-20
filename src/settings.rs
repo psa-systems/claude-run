@@ -322,6 +322,41 @@ pub async fn set_raw(pool: &DbPool, key: &str, value: &str) -> Result<()> {
     Ok(())
 }
 
+/// Settings key naming which column `src/state.rs`'s `secret_*` functions read
+/// and write for every row: `"x25519"` (`ciphertext`) or `"pq"`
+/// (`ciphertext_pq`). Seeded by `migrations/{sqlite,postgres}/..._secrets_pq_key.sql`;
+/// this piece only makes the per-row choice marker-aware, not the multi-row
+/// rotation transaction a sibling issue owns. SPEC-7.1.2.
+pub const SECRETS_ACTIVE_KEY: &str = "secrets.active_key";
+
+/// The `age` identity type a secret's ciphertext is encrypted under, mirroring
+/// [`SECRETS_ACTIVE_KEY`]'s two values.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SecretsActiveKey {
+    X25519,
+    Pq,
+}
+
+impl SecretsActiveKey {
+    /// The `secrets` table column this variant's rows live in.
+    pub fn column(self) -> &'static str {
+        match self {
+            SecretsActiveKey::X25519 => "ciphertext",
+            SecretsActiveKey::Pq => "ciphertext_pq",
+        }
+    }
+}
+
+/// Read [`SECRETS_ACTIVE_KEY`], defaulting to [`SecretsActiveKey::Pq`] when
+/// the row is absent (a store never migrated through the seeding migration
+/// has no legacy rows to read either). SPEC-7.1.2.
+pub async fn secrets_active_key(pool: &DbPool) -> Result<SecretsActiveKey> {
+    Ok(match get_raw(pool, SECRETS_ACTIVE_KEY).await?.as_deref() {
+        Some("x25519") => SecretsActiveKey::X25519,
+        _ => SecretsActiveKey::Pq,
+    })
+}
+
 /// `settings` key holding the wall-clock start of the CURRENT serve.
 /// Not a `config.*` section: it is daemon lifetime state, not a tunable, so it
 /// never appears on the Settings page. SPEC-5.2.1.

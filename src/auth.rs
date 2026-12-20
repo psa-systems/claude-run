@@ -2366,7 +2366,7 @@ mod tests {
         use age::secrecy::ExposeSecret;
         let tmp = tempfile::tempdir().unwrap();
         let path = tmp.path().join("key.txt");
-        let identity = age::x25519::Identity::generate();
+        let identity = age::pq::Identity::generate();
         std::fs::write(&path, identity.to_string().expose_secret()).unwrap();
         // Leak the tempdir so the key file outlives the test; these are
         // short-lived process-local test fixtures, not a resource that

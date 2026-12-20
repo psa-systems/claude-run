@@ -2381,14 +2381,17 @@ pub async fn secret_exists(pool: &DbPool, name: &str) -> Result<bool> {
     Ok(row.is_some())
 }
 
-/// Create a new secret. Errors via the UNIQUE constraint when `name` is taken;
-/// callers should check [`secret_exists`] first for a friendly message. SPEC-7.1.1 through SPEC-7.1.5.
+/// Create a new secret, writing `ciphertext` to whichever column
+/// [`crate::settings::secrets_active_key`] names. Errors via the UNIQUE
+/// constraint when `name` is taken; callers should check [`secret_exists`]
+/// first for a friendly message. SPEC-7.1.1 through SPEC-7.1.5, SPEC-7.1.2.
 pub async fn secret_create(pool: &DbPool, name: &str, ciphertext: &[u8]) -> Result<()> {
     let now = now_iso();
+    let column = crate::settings::secrets_active_key(pool).await?.column();
     sqlx::query(sqlx::AssertSqlSafe(
         crate::db::q(
             pool,
-            "INSERT INTO secrets (name, ciphertext, created_at) VALUES (?, ?, ?)",
+            &format!("INSERT INTO secrets (name, {column}, created_at) VALUES (?, ?, ?)"),
         )
         .into_owned(),
     ))
@@ -2400,11 +2403,18 @@ pub async fn secret_create(pool: &DbPool, name: &str, ciphertext: &[u8]) -> Resu
     Ok(())
 }
 
-/// Rotate an existing secret's value in place (keeps `created_at`). Returns
-/// `false` when no secret with `name` exists. SPEC-7.1.1 through SPEC-7.1.5.
+/// Rotate an existing secret's value in place (keeps `created_at`), writing
+/// to whichever column [`crate::settings::secrets_active_key`] names. Returns
+/// `false` when no secret with `name` exists. SPEC-7.1.1 through SPEC-7.1.5,
+/// SPEC-7.1.2.
 pub async fn secret_rotate(pool: &DbPool, name: &str, ciphertext: &[u8]) -> Result<bool> {
+    let column = crate::settings::secrets_active_key(pool).await?.column();
     let res = sqlx::query(sqlx::AssertSqlSafe(
-        crate::db::q(pool, "UPDATE secrets SET ciphertext = ? WHERE name = ?").into_owned(),
+        crate::db::q(
+            pool,
+            &format!("UPDATE secrets SET {column} = ? WHERE name = ?"),
+        )
+        .into_owned(),
     ))
     .bind(ciphertext)
     .bind(name)
@@ -2424,10 +2434,17 @@ pub async fn secret_delete(pool: &DbPool, name: &str) -> Result<bool> {
     Ok(res.rows_affected() > 0)
 }
 
-/// Fetch a secret's raw ciphertext for decryption at run time. SPEC-7.1.1 through SPEC-7.1.5.
+/// Fetch a secret's raw ciphertext for decryption at run time, reading
+/// whichever column [`crate::settings::secrets_active_key`] names. SPEC-7.1.1
+/// through SPEC-7.1.5, SPEC-7.1.2.
 pub async fn secret_get_ciphertext(pool: &DbPool, name: &str) -> Result<Option<Vec<u8>>> {
+    let column = crate::settings::secrets_active_key(pool).await?.column();
     let row: Option<(Vec<u8>,)> = sqlx::query_as(sqlx::AssertSqlSafe(
-        crate::db::q(pool, "SELECT ciphertext FROM secrets WHERE name = ?").into_owned(),
+        crate::db::q(
+            pool,
+            &format!("SELECT {column} FROM secrets WHERE name = ?"),
+        )
+        .into_owned(),
     ))
     .bind(name)
     .fetch_optional(pool)

@@ -950,7 +950,7 @@ mod tests {
     fn test_key() -> SecretsKey {
         let tmp = tempfile::tempdir().unwrap();
         let path = tmp.path().join("key.txt");
-        let identity = age::x25519::Identity::generate();
+        let identity = age::pq::Identity::generate();
         std::fs::write(&path, identity.to_string().expose_secret()).unwrap();
         SecretsKey::load_from_file(&path).unwrap()
     }

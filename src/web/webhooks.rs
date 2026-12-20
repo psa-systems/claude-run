@@ -9180,7 +9180,7 @@ mod tests {
     async fn log_token_setup(tmp: &std::path::Path) -> (DbPool, Arc<RwLock<WebhookConfig>>) {
         use age::secrecy::ExposeSecret;
         let key_path = tmp.join("key.txt");
-        let identity = age::x25519::Identity::generate();
+        let identity = age::pq::Identity::generate();
         std::fs::write(&key_path, identity.to_string().expose_secret()).unwrap();
         std::env::set_var(crate::secrets::KEY_FILE_ENV, &key_path);
 
@@ -9888,7 +9888,7 @@ mod tests {
         use age::secrecy::ExposeSecret;
         let key_path = tmp.join("key.txt");
         if !key_path.exists() {
-            let identity = age::x25519::Identity::generate();
+            let identity = age::pq::Identity::generate();
             std::fs::write(&key_path, identity.to_string().expose_secret()).unwrap();
         }
         std::env::set_var(crate::secrets::KEY_FILE_ENV, &key_path);
@@ -11708,7 +11708,7 @@ mod tests {
         /// the `resolve_secret` call inside the handler.
         async fn setup_pool(tmp: &std::path::Path) -> DbPool {
             let key_path = tmp.join("key.txt");
-            let identity = age::x25519::Identity::generate();
+            let identity = age::pq::Identity::generate();
             std::fs::write(&key_path, identity.to_string().expose_secret()).unwrap();
             std::env::set_var(crate::secrets::KEY_FILE_ENV, &key_path);
 
