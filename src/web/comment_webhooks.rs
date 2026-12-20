@@ -6019,10 +6019,11 @@ mod tests {
         state::secret_create(&pool_b, "hmac-comment", &key.encrypt(SECRET).unwrap())
             .await
             .unwrap();
-        let node_a = crate::peer::testkit::node_on(pool_a.clone(), "a", 2).await;
-        let node_b = crate::peer::testkit::node_on(pool_b.clone(), "b", 0).await;
+        let mut node_a = crate::peer::testkit::node_on(pool_a.clone(), "a", 2).await;
+        let mut node_b = crate::peer::testkit::node_on(pool_b.clone(), "b", 0).await;
         crate::peer::testkit::link(&node_a, &node_b).await;
         crate::peer::testkit::link(&node_b, &node_a).await;
+        crate::peer::testkit::overlap_claims(&mut node_a, &mut node_b);
         let (tx_a, mut rx_a) = mpsc::channel(8);
         let (tx_b, mut rx_b) = mpsc::channel(8);
         let st_a = CommentWebhookState::new(pool_a, config(), tx_a)

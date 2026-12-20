@@ -1682,6 +1682,12 @@ pub struct PeerClaims {
     /// Resolves an Action-run delivery's commit to its open PR (`SPEC-3.17.18`). `None` where the host
     /// has no usable forge backend, in which case that ownership check is skipped and logged.
     forge: Option<Arc<dyn crate::provider::Forge>>,
+    /// Test-only rendezvous so a paired test's two claim steps are both
+    /// mid-claim before either asks the other, instead of leaving the
+    /// interleaving to `tokio::join!`'s scheduling. Absent from every
+    /// production build and unset outside the tests that opt in.
+    #[cfg(test)]
+    test_barrier: Option<Arc<tokio::sync::Barrier>>,
 }
 
 impl PeerClaims {
@@ -1693,7 +1699,18 @@ impl PeerClaims {
             client: reqwest::Client::new(),
             dispatched: DispatchedClaims::default(),
             forge: None,
+            #[cfg(test)]
+            test_barrier: None,
         }
+    }
+
+    /// Make this claim step rendezvous with its paired peer's right after
+    /// `begin_pending`, so both instances are mid-claim before either asks
+    /// the other.
+    #[cfg(test)]
+    pub(crate) fn with_test_barrier(mut self, barrier: Arc<tokio::sync::Barrier>) -> Self {
+        self.test_barrier = Some(barrier);
+        self
     }
 
     /// Give the claim step the forge it resolves an Action-run delivery's commit through (`SPEC-3.17.18`).
@@ -1736,6 +1753,10 @@ impl PeerClaims {
         // id) pair instead of granting on an empty row (`contend_for_existing`
         // below is otherwise final, so that race would settle wrong).
         let _pending = self.dispatched.begin_pending(event_key);
+        #[cfg(test)]
+        if let Some(barrier) = self.test_barrier.clone() {
+            barrier.wait().await;
+        }
         let own_id = match crate::settings::ensure_instance_id(&self.pool).await {
             Ok(id) => id,
             Err(e) => {
@@ -2377,6 +2398,18 @@ pub(crate) mod testkit {
         link(&b, &a).await;
         (a, b)
     }
+
+    /// Force `a` and `b`'s next, single-in-flight-each claim calls to
+    /// overlap: both reach the rendezvous right after `begin_pending` before
+    /// either can ask the other, so a test delivering one event to both
+    /// forces the real race instead of leaving the interleaving to
+    /// `tokio::join!`'s scheduling. Only call this where both sides are about
+    /// to call `claim` concurrently; otherwise the lone caller waits forever.
+    pub(crate) fn overlap_claims(a: &mut Node, b: &mut Node) {
+        let barrier = Arc::new(tokio::sync::Barrier::new(2));
+        a.claims = a.claims.clone().with_test_barrier(barrier.clone());
+        b.claims = b.claims.clone().with_test_barrier(barrier);
+    }
 }
 
 #[cfg(test)]
@@ -2798,7 +2831,8 @@ mod tests {
         let _env = crate::secrets::key_file_env_lock().await;
         let tmp = tempfile::tempdir().unwrap();
         set_key_file(tmp.path()).await;
-        let (a, b) = pair(2, 1).await;
+        let (mut a, mut b) = pair(2, 1).await;
+        overlap_claims(&mut a, &mut b);
         for i in 0..25 {
             let key = format!("forgejo:o/r:action_run:{i}:failure");
             let (da, db) = tokio::join!(
@@ -2814,8 +2848,9 @@ mod tests {
         let _env = crate::secrets::key_file_env_lock().await;
         let tmp = tempfile::tempdir().unwrap();
         set_key_file(tmp.path()).await;
-        let (a, b) = pair(0, 0).await;
+        let (mut a, mut b) = pair(0, 0).await;
         let a_wins = a.id < b.id;
+        overlap_claims(&mut a, &mut b);
         for i in 0..25 {
             let key = format!("github:o/r:comment:{i}");
             let (da, db) = tokio::join!(
