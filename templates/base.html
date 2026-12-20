@@ -115,6 +115,7 @@ main#main{padding:24px 32px 48px;max-width:1240px;width:100%;outline:none}
         <div class="pop">
           {% if let Some(u) = sh.username %}<span class="who">Signed in as {{ u }}</span>{% endif %}
           <a href="/settings/accounts">Accounts</a>
+          <a href="/account/notifications">Notifications</a>
           {% if sh.has_whats_new() %}<a href="/?whats-new=1">What is new</a>{% endif %}
           {% if sh.has_logout %}<form method="post" action="/logout"><button type="submit">Log out</button></form>{% endif %}
         </div>

@@ -11,7 +11,7 @@ A YAML-driven runner for Claude Code: poll a source (YouTrack issues, Forgejo or
 
 ## Install
 
-Docker is the only supported install. `compose.yml` runs the published image, which carries the tools the runner calls (`nu`, `claude`, `yt`, `fj`, `gh`, `git`, `timeout`). The image is published under the private `psa-systems-private` package owner, so pulling it needs a Forgejo PAT that can read it. The full guide is [docs/self-hosting.md](docs/self-hosting.md).
+Docker is the only supported install. `compose.yml` runs the published image, which carries the tools the runner calls (`nu`, `claude`, `yt`, `fj`, `gh`, `git`, `timeout`). The image is published to a private registry, so pulling it needs a Forgejo PAT that can read it. The full guide, with the exact registry path and pull command, is [docs/self-hosting.md](docs/self-hosting.md).
 
 ## Documentation
 
@@ -26,7 +26,7 @@ Operator and developer docs live in [`docs/`](docs/):
 - [auth.md](docs/auth.md) - web UI and API auth, service logins, the secrets store
 - [webhooks.md](docs/webhooks.md) - CI-failure webhooks, automerge, auto-fix, GitHub setup
 - [comment-commands.md](docs/comment-commands.md) - commands posted as pull request or issue comments
-- [release-notes.md](docs/release-notes.md) - an example action: a weekly release-notes draft into a newsletter system
+- [release-notes.md](docs/release-notes.md) - an example action: a weekly release-notes draft as a blog post or a newsletter edition
 - [blog-newsletter.md](docs/blog-newsletter.md) - an example action: a newsletter draft for review per new blog post
 - [self-hosting.md](docs/self-hosting.md) - install: the container image and `compose.yml`
 - [ROADMAP.md](docs/ROADMAP.md) - planned work

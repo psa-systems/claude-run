@@ -1,7 +1,7 @@
-//! Durable login-event records for SPEC-3.18.5 and SPEC-3.18.6. This is the
-//! foundation piece of section 3.18 only: it raises and clears
-//! `notification_events` rows and nothing else. There is no UI, no email, and
-//! no desktop delivery here; those read these rows in a later piece.
+//! Durable login-event records for SPEC-3.18.5 and SPEC-3.18.6, plus the
+//! email delivery channel of SPEC-3.18.4. The desktop channel's own
+//! `desktop_feed` read and the web page for SPEC-3.18.2/SPEC-3.18.3 live
+//! elsewhere; nothing here writes `web_account_notification_prefs`.
 //!
 //! [`raise_login_required`] / [`clear_login_required`] are called from
 //! [`crate::readiness::ReadinessGate::trip_login_required`] /
@@ -24,9 +24,11 @@ use crate::readiness::CredentialSource;
 use crate::service_auth::CredentialsFileState;
 use crate::settings::Section;
 use chrono::Utc;
+use std::collections::HashSet;
 
 const KIND_LOGIN_REQUIRED: &str = "login_required";
 const KIND_LOGIN_EXPIRING: &str = "login_expiring";
+const KIND_X25519_DEPRECATED: &str = "x25519_deprecated";
 
 /// SPEC-3.18.6: an expiry this close or closer raises an event.
 const EXPIRING_WINDOW: chrono::Duration = chrono::Duration::hours(24);
@@ -158,6 +160,37 @@ pub async fn check_login_expiring(pool: &DbPool, state: &CredentialsFileState) -
     raise(pool, KIND_LOGIN_EXPIRING, &dedup_key, &built).await
 }
 
+/// SPEC-7.1.6: an instance still active on the legacy X25519 secrets key
+/// raises one event per key, deduped on the key file's path, rather than one
+/// per start.
+pub async fn raise_x25519_deprecated(pool: &DbPool, key_path: &str) -> Result<()> {
+    let detail = format!(
+        "The secrets key at {key_path} is the legacy X25519 identity, which is deprecated; \
+         rotate to a post-quantum key."
+    );
+    let built = build_message(pool, &detail).await?;
+    raise(pool, KIND_X25519_DEPRECATED, key_path, &built).await
+}
+
+/// Clear the open X25519-deprecation event for `key_path`, called once a
+/// rotation (SPEC-7.1.10) switches the active key away from it.
+pub async fn clear_x25519_deprecated(pool: &DbPool, key_path: &str) -> Result<()> {
+    sqlx::query(sqlx::AssertSqlSafe(
+        crate::db::q(
+            pool,
+            "UPDATE notification_events SET cleared_at = ? \
+             WHERE kind = ? AND dedup_key = ? AND cleared_at IS NULL",
+        )
+        .into_owned(),
+    ))
+    .bind(crate::state::now_iso())
+    .bind(KIND_X25519_DEPRECATED)
+    .bind(key_path)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
 /// One open event as the desktop poll sees it.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct DesktopEvent {
@@ -202,6 +235,140 @@ pub async fn desktop_feed(pool: &DbPool, account_id: i64) -> Result<Vec<DesktopE
         .into_iter()
         .map(|(id, kind, message)| DesktopEvent { id, kind, message })
         .collect())
+}
+
+/// Tracks which `(event id, account id)` pairs have already been emailed
+/// successfully, for the lifetime of the daemon process. There is no durable
+/// (DB) record of a sent email: this piece reads
+/// `web_account_notification_prefs`, it does not add a migration, so a
+/// daemon restart may re-send an email for an event still open at restart
+/// time. That is an acceptable cost for a secondary, best-effort notification
+/// channel; the event itself (SPEC-3.18.5/SPEC-3.18.6) still dedups durably in
+/// the DB regardless.
+pub type EmailSentTracker = HashSet<(i64, i64)>;
+
+/// What a notification email is sent through. Implemented for
+/// [`crate::mailer::Mailer`]; a test implements it with a stub so SPEC-3.18.4
+/// is testable without a real SMTP server.
+#[async_trait::async_trait]
+trait EmailSender: Send + Sync {
+    async fn send(&self, to: &str, subject: &str, body: &str) -> Result<()>;
+}
+
+#[async_trait::async_trait]
+impl EmailSender for crate::mailer::Mailer {
+    async fn send(&self, to: &str, subject: &str, body: &str) -> Result<()> {
+        crate::mailer::Mailer::send(self, to, subject, body).await
+    }
+}
+
+/// SPEC-3.18.4: send one email per open [`notification_events`] row to every
+/// account with `email_enabled = true`, through `email_cfg`. Builds the
+/// [`crate::mailer::Mailer`] fresh (same convention as the existing
+/// invite-by-email call site) and, when that fails because `email_cfg` is not
+/// [`crate::config::EmailConfig::configured`], logs the cause for every
+/// account/event pair that would otherwise have been attempted rather than
+/// silently skipping them. Called from the same daemon tick as
+/// [`check_login_expiring`] (`src/daemon.rs`'s `login_probe_tick`), after it
+/// runs, so an event it just raised is seen the same tick.
+pub async fn send_pending_email_notifications(
+    pool: &DbPool,
+    email_cfg: &crate::config::EmailConfig,
+    sent: &mut EmailSentTracker,
+) -> Result<()> {
+    match crate::mailer::Mailer::new(email_cfg) {
+        Ok(mailer) => deliver(pool, DeliveryTarget::Sender(&mailer), sent).await,
+        Err(e) => deliver(pool, DeliveryTarget::Unconfigured(e.to_string()), sent).await,
+    }
+}
+
+/// Either a built sender to actually send through, or the reason email is
+/// not configured, logged in place of an attempt.
+enum DeliveryTarget<'a> {
+    Sender(&'a dyn EmailSender),
+    Unconfigured(String),
+}
+
+/// SPEC-3.18.4: the shared delivery loop over every `email_enabled` account
+/// and every open event, factored out from [`send_pending_email_notifications`]
+/// so a test can drive it with a stub [`EmailSender`].
+async fn deliver(
+    pool: &DbPool,
+    target: DeliveryTarget<'_>,
+    sent: &mut EmailSentTracker,
+) -> Result<()> {
+    let accounts: Vec<(i64, Option<String>)> = sqlx::query_as(sqlx::AssertSqlSafe(
+        crate::db::q(
+            pool,
+            "SELECT account_id, email_address FROM web_account_notification_prefs \
+             WHERE email_enabled = 1",
+        )
+        .into_owned(),
+    ))
+    .fetch_all(pool)
+    .await?;
+    let events: Vec<(i64, String, String)> = sqlx::query_as(sqlx::AssertSqlSafe(
+        crate::db::q(
+            pool,
+            "SELECT id, kind, message FROM notification_events WHERE cleared_at IS NULL ORDER BY id",
+        )
+        .into_owned(),
+    ))
+    .fetch_all(pool)
+    .await?;
+
+    for (account_id, address) in &accounts {
+        let address = match address.as_deref() {
+            Some(a) if !a.is_empty() => a,
+            _ => {
+                for (event_id, kind, _) in &events {
+                    tracing::error!(
+                        event_id,
+                        kind,
+                        account_id,
+                        "cannot email this login notification: the account has email \
+                         notifications on but no email address set"
+                    );
+                }
+                continue;
+            }
+        };
+        for (event_id, kind, message) in &events {
+            let key = (*event_id, *account_id);
+            if sent.contains(&key) {
+                continue;
+            }
+            match &target {
+                DeliveryTarget::Sender(sender) => {
+                    let subject = format!("claude-run notification: {kind}");
+                    match sender.send(address, &subject, message).await {
+                        Ok(()) => {
+                            sent.insert(key);
+                        }
+                        Err(e) => {
+                            tracing::error!(
+                                event_id,
+                                kind,
+                                account_id,
+                                error = %e,
+                                "failed to email this login notification"
+                            );
+                        }
+                    }
+                }
+                DeliveryTarget::Unconfigured(reason) => {
+                    tracing::error!(
+                        event_id,
+                        kind,
+                        account_id,
+                        reason,
+                        "cannot email this login notification: email is not configured"
+                    );
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -249,6 +416,197 @@ mod tests {
             .await
             .unwrap();
         }
+    }
+
+    /// Like [`make_account`], but inserts the prefs row with email
+    /// notifications in the state the email tests need: `desktop_enabled`
+    /// stays at its default (1), irrelevant to these tests.
+    async fn make_account_with_email(
+        pool: &DbPool,
+        id: i64,
+        email_enabled: i64,
+        address: Option<&str>,
+    ) {
+        sqlx::query(sqlx::AssertSqlSafe(crate::db::q(
+            pool,
+            "INSERT INTO web_accounts (id, username, username_key, password_hash, session_key, \
+             created_at, updated_at) VALUES (?, ?, ?, 'hash', 'session', \
+             '2026-09-01T00:00:00Z', '2026-09-01T00:00:00Z')",
+        ).into_owned()))
+        .bind(id)
+        .bind(format!("user{id}"))
+        .bind(format!("user{id}"))
+        .execute(pool)
+        .await
+        .unwrap();
+        sqlx::query(sqlx::AssertSqlSafe(crate::db::q(
+            pool,
+            "INSERT INTO web_account_notification_prefs (account_id, email_enabled, email_address) \
+             VALUES (?, ?, ?)",
+        ).into_owned()))
+        .bind(id)
+        .bind(email_enabled)
+        .bind(address)
+        .execute(pool)
+        .await
+        .unwrap();
+    }
+
+    /// Records every `send` call it receives and fails (without attempting
+    /// anything network-shaped) for any `to` address in `fail_for`, so a test
+    /// can simulate one account's SMTP failure without a real server.
+    #[derive(Default)]
+    struct StubSender {
+        fail_for: Vec<&'static str>,
+        calls: std::sync::Mutex<Vec<(String, String, String)>>,
+    }
+
+    #[async_trait::async_trait]
+    impl EmailSender for StubSender {
+        async fn send(&self, to: &str, subject: &str, body: &str) -> Result<()> {
+            self.calls.lock().unwrap().push((
+                to.to_string(),
+                subject.to_string(),
+                body.to_string(),
+            ));
+            if self.fail_for.contains(&to) {
+                return Err(crate::error::Error::Other(anyhow::anyhow!(
+                    "simulated SMTP failure for {to}"
+                )));
+            }
+            Ok(())
+        }
+    }
+
+    /// SPEC-3.18.4: an opted-in account with an address receives one email
+    /// per open event, and calling `deliver` again for the same tracker (a
+    /// second tick) sends nothing more for that event/account pair.
+    #[tokio::test]
+    async fn sends_one_email_per_open_event_and_does_not_resend_on_a_later_tick() {
+        let pool = test_pool().await;
+        make_account_with_email(&pool, 1, 1, Some("a@example.com")).await;
+        raise_login_required(&pool, CredentialSource::Login, "expired")
+            .await
+            .unwrap();
+
+        let sender = StubSender::default();
+        let mut sent = EmailSentTracker::new();
+        deliver(&pool, DeliveryTarget::Sender(&sender), &mut sent)
+            .await
+            .unwrap();
+        assert_eq!(sender.calls.lock().unwrap().len(), 1);
+        assert_eq!(sender.calls.lock().unwrap()[0].0, "a@example.com");
+        assert!(sender.calls.lock().unwrap()[0]
+            .1
+            .contains(KIND_LOGIN_REQUIRED));
+
+        // Second tick: same open event, same tracker.
+        deliver(&pool, DeliveryTarget::Sender(&sender), &mut sent)
+            .await
+            .unwrap();
+        assert_eq!(
+            sender.calls.lock().unwrap().len(),
+            1,
+            "a second tick must not resend the same event to the same account"
+        );
+    }
+
+    /// SPEC-3.18.4: an account with email notifications off, and an account
+    /// with them on but no address, both receive no send attempt; the
+    /// no-address case logs an error naming the event and the account.
+    #[tokio::test]
+    async fn skips_accounts_with_email_off_or_no_address_and_logs_the_no_address_case() {
+        let pool = test_pool().await;
+        make_account_with_email(&pool, 1, 0, Some("off@example.com")).await;
+        make_account_with_email(&pool, 2, 1, None).await;
+        raise_login_required(&pool, CredentialSource::Login, "expired")
+            .await
+            .unwrap();
+
+        let sender = StubSender::default();
+        let mut sent = EmailSentTracker::new();
+        let capture = crate::testutil::LogCapture::start();
+        deliver(&pool, DeliveryTarget::Sender(&sender), &mut sent)
+            .await
+            .unwrap();
+        let logs = capture.text();
+        assert!(sender.calls.lock().unwrap().is_empty());
+        assert!(logs.contains("ERROR"), "{logs}");
+        assert!(
+            logs.contains("account_id=2") || logs.contains("account_id: 2"),
+            "{logs}"
+        );
+    }
+
+    /// SPEC-3.18.4: one account's send failure is logged at `error` and does
+    /// not stop delivery to the other opted-in account in the same tick.
+    #[tokio::test]
+    async fn one_accounts_send_failure_does_not_block_the_other() {
+        let pool = test_pool().await;
+        make_account_with_email(&pool, 1, 1, Some("fails@example.com")).await;
+        make_account_with_email(&pool, 2, 1, Some("ok@example.com")).await;
+        raise_login_required(&pool, CredentialSource::Login, "expired")
+            .await
+            .unwrap();
+
+        let sender = StubSender {
+            fail_for: vec!["fails@example.com"],
+            ..StubSender::default()
+        };
+        let mut sent = EmailSentTracker::new();
+        let capture = crate::testutil::LogCapture::start();
+        deliver(&pool, DeliveryTarget::Sender(&sender), &mut sent)
+            .await
+            .unwrap();
+        let logs = capture.text();
+        assert!(logs.contains("ERROR"), "{logs}");
+        assert!(logs.contains("simulated SMTP failure"), "{logs}");
+        assert_eq!(
+            sender.calls.lock().unwrap().len(),
+            2,
+            "both accounts must be attempted"
+        );
+
+        let event_id: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(
+            crate::db::q(
+                &pool,
+                "SELECT id FROM notification_events ORDER BY id LIMIT 1",
+            )
+            .into_owned(),
+        ))
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert!(
+            sent.contains(&(event_id, 2)),
+            "the account that succeeded must be marked sent"
+        );
+        assert!(
+            !sent.contains(&(event_id, 1)),
+            "the account whose send failed must not be marked sent"
+        );
+    }
+
+    /// SPEC-3.18.4: email that is not configured is logged at `error` naming
+    /// the event and the account, for an account that would otherwise have
+    /// been sent to, and never attempts a send.
+    #[tokio::test]
+    async fn unconfigured_email_logs_the_cause_instead_of_sending() {
+        let pool = test_pool().await;
+        make_account_with_email(&pool, 1, 1, Some("a@example.com")).await;
+        raise_login_required(&pool, CredentialSource::Login, "expired")
+            .await
+            .unwrap();
+
+        let mut sent = EmailSentTracker::new();
+        let capture = crate::testutil::LogCapture::start();
+        send_pending_email_notifications(&pool, &crate::config::EmailConfig::default(), &mut sent)
+            .await
+            .unwrap();
+        let logs = capture.text();
+        assert!(logs.contains("ERROR"), "{logs}");
+        assert!(logs.contains("not configured"), "{logs}");
+        assert!(sent.is_empty());
     }
 
     /// SPEC-3.18.3: the feed lists open events only, empty for an account with

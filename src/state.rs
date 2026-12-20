@@ -1858,13 +1858,16 @@ pub async fn peer_cursor_record_error(
 pub const EXPECTED_WINDOW: usize = 20;
 /// SPEC-3.13.1 through SPEC-3.13.5: fewer completed attempts than this say "no history".
 pub const EXPECTED_MIN_ATTEMPTS: usize = 3;
+/// SPEC-3.13.1 through SPEC-3.13.5: attempts older than this many days are left out, so a
+/// slow period ages out of the estimate instead of lingering in a quiet action's last 20.
+pub const EXPECTED_MAX_AGE_DAYS: i64 = 7;
 
 /// SPEC-3.13.1 through SPEC-3.13.5: what a start notice says about how long the work should take.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ExpectedDuration {
     /// Fewer than [`EXPECTED_MIN_ATTEMPTS`] completed attempts of the action and stage.
     NoHistory,
-    /// The median of the last [`EXPECTED_WINDOW`] completed attempts.
+    /// The median of the last [`EXPECTED_WINDOW`] completed attempts within [`EXPECTED_MAX_AGE_DAYS`].
     Median(std::time::Duration),
     /// The history could not be read; the failure is logged where it happened.
     Unavailable,
@@ -1909,21 +1912,26 @@ pub fn median_duration(durations_ms: &[i64]) -> ExpectedDuration {
 }
 
 /// SPEC-3.13.1 through SPEC-3.13.5: the durations of the last [`EXPECTED_WINDOW`] completed attempts
-/// of `action` at `stage`, newest first. A row with no measured duration
-/// (`duration_ms = 0`, as the webhook runs record) is not a completed measurement.
+/// of `action` at `stage` that finished within [`EXPECTED_MAX_AGE_DAYS`], newest first. A row with
+/// no measured duration (`duration_ms = 0`, as the webhook runs record) is not a completed measurement.
 pub async fn recent_attempt_durations_ms(
     pool: &DbPool,
     action: &str,
     stage: &str,
 ) -> Result<Vec<i64>> {
+    // `ts` is RFC 3339 UTC at second precision, so a string comparison orders it.
+    let since = (Utc::now() - chrono::Duration::days(EXPECTED_MAX_AGE_DAYS))
+        .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
     let sql = format!(
         "SELECT duration_ms FROM job_outcomes WHERE action_name = ? AND stage = ? \
-         AND attempt_counted = 1 AND duration_ms > 0 ORDER BY ts DESC, id DESC LIMIT {EXPECTED_WINDOW}"
+         AND attempt_counted = 1 AND duration_ms > 0 AND ts >= ? \
+         ORDER BY ts DESC, id DESC LIMIT {EXPECTED_WINDOW}"
     );
     let rows: Vec<i64> =
         sqlx::query_scalar(sqlx::AssertSqlSafe(crate::db::q(pool, &sql).into_owned()))
             .bind(action)
             .bind(stage)
+            .bind(since)
             .fetch_all(pool)
             .await?;
     Ok(rows)
@@ -2373,14 +2381,17 @@ pub async fn secret_exists(pool: &DbPool, name: &str) -> Result<bool> {
     Ok(row.is_some())
 }
 
-/// Create a new secret. Errors via the UNIQUE constraint when `name` is taken;
-/// callers should check [`secret_exists`] first for a friendly message. SPEC-7.1.1 through SPEC-7.1.5.
+/// Create a new secret, writing `ciphertext` to whichever column
+/// [`crate::settings::secrets_active_key`] names. Errors via the UNIQUE
+/// constraint when `name` is taken; callers should check [`secret_exists`]
+/// first for a friendly message. SPEC-7.1.1 through SPEC-7.1.5, SPEC-7.1.2.
 pub async fn secret_create(pool: &DbPool, name: &str, ciphertext: &[u8]) -> Result<()> {
     let now = now_iso();
+    let column = crate::settings::secrets_active_key(pool).await?.column();
     sqlx::query(sqlx::AssertSqlSafe(
         crate::db::q(
             pool,
-            "INSERT INTO secrets (name, ciphertext, created_at) VALUES (?, ?, ?)",
+            &format!("INSERT INTO secrets (name, {column}, created_at) VALUES (?, ?, ?)"),
         )
         .into_owned(),
     ))
@@ -2392,11 +2403,18 @@ pub async fn secret_create(pool: &DbPool, name: &str, ciphertext: &[u8]) -> Resu
     Ok(())
 }
 
-/// Rotate an existing secret's value in place (keeps `created_at`). Returns
-/// `false` when no secret with `name` exists. SPEC-7.1.1 through SPEC-7.1.5.
+/// Rotate an existing secret's value in place (keeps `created_at`), writing
+/// to whichever column [`crate::settings::secrets_active_key`] names. Returns
+/// `false` when no secret with `name` exists. SPEC-7.1.1 through SPEC-7.1.5,
+/// SPEC-7.1.2.
 pub async fn secret_rotate(pool: &DbPool, name: &str, ciphertext: &[u8]) -> Result<bool> {
+    let column = crate::settings::secrets_active_key(pool).await?.column();
     let res = sqlx::query(sqlx::AssertSqlSafe(
-        crate::db::q(pool, "UPDATE secrets SET ciphertext = ? WHERE name = ?").into_owned(),
+        crate::db::q(
+            pool,
+            &format!("UPDATE secrets SET {column} = ? WHERE name = ?"),
+        )
+        .into_owned(),
     ))
     .bind(ciphertext)
     .bind(name)
@@ -2416,15 +2434,113 @@ pub async fn secret_delete(pool: &DbPool, name: &str) -> Result<bool> {
     Ok(res.rows_affected() > 0)
 }
 
-/// Fetch a secret's raw ciphertext for decryption at run time. SPEC-7.1.1 through SPEC-7.1.5.
+/// Fetch a secret's raw ciphertext for decryption at run time, reading
+/// whichever column [`crate::settings::secrets_active_key`] names. SPEC-7.1.1
+/// through SPEC-7.1.5, SPEC-7.1.2.
 pub async fn secret_get_ciphertext(pool: &DbPool, name: &str) -> Result<Option<Vec<u8>>> {
+    let column = crate::settings::secrets_active_key(pool).await?.column();
     let row: Option<(Vec<u8>,)> = sqlx::query_as(sqlx::AssertSqlSafe(
-        crate::db::q(pool, "SELECT ciphertext FROM secrets WHERE name = ?").into_owned(),
+        crate::db::q(
+            pool,
+            &format!("SELECT {column} FROM secrets WHERE name = ?"),
+        )
+        .into_owned(),
     ))
     .bind(name)
     .fetch_optional(pool)
     .await?;
     Ok(row.map(|(c,)| c))
+}
+
+/// List every stored secret's name and ciphertext from `column`, for the
+/// SPEC-7.1.10 rotation transaction, which reads the legacy column under the
+/// old key before re-encrypting under the new one. `column` is always one of
+/// [`crate::settings::SecretsActiveKey`]'s two fixed column names, never
+/// caller-supplied input.
+pub async fn secret_list_with_ciphertext(
+    pool: &DbPool,
+    column: &str,
+) -> Result<Vec<(String, Vec<u8>)>> {
+    let rows: Vec<(String, Vec<u8>)> = sqlx::query_as(sqlx::AssertSqlSafe(
+        crate::db::q(
+            pool,
+            &format!("SELECT name, {column} FROM secrets WHERE {column} IS NOT NULL"),
+        )
+        .into_owned(),
+    ))
+    .fetch_all(pool)
+    .await?;
+    Ok(rows)
+}
+
+/// Atomically switch the active secrets key (SPEC-7.1.10): write every
+/// `(name, ciphertext)` pair into `ciphertext_pq` and flip
+/// `settings.secrets.active_key` to `"pq"`, in one transaction. The caller
+/// must have already decrypted, re-encrypted and verified every row under the
+/// new key before calling this; any error here rolls everything back, leaving
+/// the old key active.
+pub async fn secret_rotation_commit(
+    pool: &DbPool,
+    new_ciphertexts: &[(String, Vec<u8>)],
+) -> Result<()> {
+    let mut tx = pool.begin().await?;
+    let update =
+        crate::db::q(pool, "UPDATE secrets SET ciphertext_pq = ? WHERE name = ?").into_owned();
+    for (name, ciphertext) in new_ciphertexts {
+        sqlx::query(sqlx::AssertSqlSafe(update.clone()))
+            .bind(ciphertext)
+            .bind(name)
+            .execute(&mut *tx)
+            .await?;
+    }
+    sqlx::query(sqlx::AssertSqlSafe(
+        crate::db::q(
+            pool,
+            "INSERT INTO settings (key, value, updated_at) VALUES (?, ?, ?)
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
+        )
+        .into_owned(),
+    ))
+    .bind(crate::settings::SECRETS_ACTIVE_KEY)
+    .bind("pq")
+    .bind(now_iso())
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(())
+}
+
+/// True when any secret still carries legacy (`ciphertext`) key material,
+/// gating the Secrets page's "clear old ciphertext" action (SPEC-7.1.8).
+pub async fn secret_has_legacy_ciphertext(pool: &DbPool) -> Result<bool> {
+    let row: Option<(i64,)> = sqlx::query_as(sqlx::AssertSqlSafe(
+        crate::db::q(
+            pool,
+            "SELECT id FROM secrets WHERE ciphertext IS NOT NULL LIMIT 1",
+        )
+        .into_owned(),
+    ))
+    .fetch_optional(pool)
+    .await?;
+    Ok(row.is_some())
+}
+
+/// Clear every secret's legacy `ciphertext` column, the separate manual
+/// action SPEC-7.1.8 reserves for discarding the old key material once an
+/// admin is satisfied the rotation succeeded. Returns how many rows were
+/// cleared. Never touches the old key FILE; only the UI, never this function,
+/// names that it may be removed.
+pub async fn secret_clear_legacy_ciphertext(pool: &DbPool) -> Result<u64> {
+    let res = sqlx::query(sqlx::AssertSqlSafe(
+        crate::db::q(
+            pool,
+            "UPDATE secrets SET ciphertext = NULL WHERE ciphertext IS NOT NULL",
+        )
+        .into_owned(),
+    ))
+    .execute(pool)
+    .await?;
+    Ok(res.rows_affected())
 }
 
 /// Bump a secret's `last_used_at` to now (best-effort run-time audit). SPEC-7.1.1 through SPEC-7.1.5.
@@ -4047,6 +4163,67 @@ mod tests {
             .unwrap();
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].job_key, "deadbeef");
+    }
+
+    /// SPEC-3.13.1 through SPEC-3.13.5: attempts older than the age bound are left out, so old
+    /// slow rows neither count toward the median nor toward the 3-attempt minimum.
+    #[tokio::test]
+    async fn expected_duration_ignores_attempts_older_than_the_age_bound() {
+        let pool = crate::db::test_pool().await;
+        let run_id = run_begin(&pool, "yt", "cli").await.unwrap();
+        for (i, ms) in [600_000, 600_000, 600_000, 600_000, 5_000, 5_000]
+            .into_iter()
+            .enumerate()
+        {
+            job_outcome_insert(
+                &pool,
+                &JobOutcome {
+                    run_id,
+                    action_name: "yt",
+                    job_key: &format!("K-{i}"),
+                    attempt: 1,
+                    ok: true,
+                    claude_ran: true,
+                    claude_ok: true,
+                    claude_cost_usd: 0.0,
+                    attempt_counted: true,
+                    summary: None,
+                    stream_log_path: None,
+                    duration_ms: ms,
+                    timed_out: false,
+                    stage: "initial",
+                    outcome: "success",
+                },
+            )
+            .await
+            .unwrap();
+        }
+        // Age the four slow rows past the bound.
+        let old = (Utc::now() - chrono::Duration::days(EXPECTED_MAX_AGE_DAYS + 1))
+            .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        sqlx::query(sqlx::AssertSqlSafe(
+            crate::db::q(
+                &pool,
+                "UPDATE job_outcomes SET ts = ? WHERE duration_ms = 600000",
+            )
+            .into_owned(),
+        ))
+        .bind(&old)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        // Two recent rows: under the minimum, even with four old ones.
+        assert_eq!(
+            expected_duration(&pool, "yt", "initial").await,
+            ExpectedDuration::NoHistory
+        );
+        assert_eq!(
+            recent_attempt_durations_ms(&pool, "yt", "initial")
+                .await
+                .unwrap(),
+            vec![5_000, 5_000]
+        );
     }
 
     /// SPEC-3.13.1 through SPEC-3.13.5: the expected duration is the median of the last

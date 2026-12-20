@@ -20,7 +20,7 @@ run `claude` once to log in, or set `ANTHROPIC_API_KEY`. A regular `.credentials
 is left alone rather than replaced by the link, because in a container that file is the login itself. On macOS
 credentials live in the Keychain rather than `.credentials.json`, so the symlink step is Linux-only.
 
-**Image.** `oci-build/Dockerfile` has a `runtime` target built on `dev.a8n.run/pandoras-box/opensuse-dev:v1.16.0-leap-16.0`,
+**Image.** `oci-build/Dockerfile` has a `runtime` target built on `dev.a8n.run/pandoras-box/opensuse-dev:v1.22.0-leap-16.1`,
 the org's dev image. It already carries the whole runtime toolchain: `nu`, the `claude` CLI, coreutils
 `timeout`, `git`, `yt` (youtrack-cli), `fj` (forgejo-cli), `just`, `kingfisher`, and `docker` (client, Compose, buildx).
 Tool versions come from the base image tag; moving a tool means bumping that tag, not editing a Dockerfile `RUN` block.
@@ -32,8 +32,8 @@ flat volumes below.
 
 **Published image.** CI publishes the runtime image to the Forgejo OCI registry on every push to develop (
 `:latest`) and every release tag (`:vX.Y.Z`), the only published artifact. The image publish runs
-in its own workflow, `.forgejo/workflows/build-image.yml`. It is published under the private `psa-systems-private` package owner, so pulling
-needs a one-time login with a Forgejo PAT that can read it:
+in its own workflow, `.forgejo/workflows/build-image.yml`. It is published to a private package owner scoped to the
+organization, so pulling needs a one-time login with a Forgejo PAT that can read it:
 
 ```nu
 docker login dev.a8n.run --username <forgejo-user>
@@ -193,6 +193,32 @@ bearer token for API clients stays optional and separate (`web.auth_token_ref`, 
 docker compose up --detach      # start the daemon from the published image
 docker compose logs --follow    # watch the scheduler
 ```
+
+## Rotating the secrets key
+
+A fresh instance generates a post-quantum `age` identity from the start; an instance carried forward from before that
+change keeps decrypting its existing secrets under the legacy X25519 identity until you rotate. The Secrets page
+(`/secrets`) shows a persistent notice while that legacy key is active, with the steps below built into it:
+
+1. Click **Generate replacement key**. The new key's secret value is shown exactly once, in the page response itself
+   (never written to a log or the database); copy it immediately, since a reload of the page never shows it again.
+2. Paste that same value into the **Complete rotation** form and submit it. The rotation refuses a value that does not
+   match the key just generated, so pasting the wrong line (or an old one from a previous attempt) is a safe no-op: the
+   legacy key stays active and nothing changes on disk or in the store.
+3. On success, every secret is decrypted under the old key, re-encrypted and verified under the new one, and the active
+   key marker switches, all as one step: encryption and decryption for every action from this point use the new key.
+   The new key file lands at `secrets.key`'s own directory, as `secrets-pq.key`; back it up the same way as the
+   original key (see **Secrets** above), since the container's config directory must persist across restarts for
+   either file to survive one.
+4. The page keeps a reminder that old ciphertext remains until you run the separate **Clear old ciphertext** action.
+   Nothing reads the old column once the switch above has happened, so this step is cleanup, not a requirement for the
+   new key to work. The old key FILE is never deleted by claude-run, by this step or any other; remove it by hand once
+   you are satisfied the rotation is correct. The reminder only ever appears after step 3's switch; a fresh instance
+   that has never rotated has no old ciphertext to clear, so it never shows.
+
+A forced failure partway through (a secret that fails to decrypt, re-encrypt, or verify under the new key) leaves the
+legacy key active and names the secret and the cause, both on the page and in the daemon's log, rather than switching
+to a partially-migrated state.
 
 ## Upgrading across edited migration files
 
