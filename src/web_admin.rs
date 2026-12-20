@@ -425,6 +425,81 @@ pub async fn set_password(pool: &DbPool, id: i64, password: &str) -> Result<Acco
     })
 }
 
+/// SPEC-3.18.2: a signed-in account's own notification preferences.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NotificationPrefs {
+    pub desktop_enabled: bool,
+    pub email_enabled: bool,
+    pub email_address: Option<String>,
+}
+
+// SPEC-3.18.2: reads the signed-in account's own preferences row, created for every account by
+// `insert_default_prefs`.
+/// Load `account_id`'s notification preferences. Every account has a row (see
+/// `insert_default_prefs`), so a missing row is a bug, not a user-facing case.
+pub async fn notification_prefs(pool: &DbPool, account_id: i64) -> Result<NotificationPrefs> {
+    let (desktop_enabled, email_enabled, email_address): (i64, i64, Option<String>) =
+        sqlx::query_as(sqlx::AssertSqlSafe(
+            crate::db::q(
+                pool,
+                "SELECT desktop_enabled, email_enabled, email_address \
+                 FROM web_account_notification_prefs WHERE account_id = ?",
+            )
+            .into_owned(),
+        ))
+        .bind(account_id)
+        .fetch_optional(pool)
+        .await?
+        .ok_or_else(|| Error::Secret(format!("account {account_id} has no notification preferences row")))?;
+    Ok(NotificationPrefs {
+        desktop_enabled: desktop_enabled != 0,
+        email_enabled: email_enabled != 0,
+        email_address,
+    })
+}
+
+// SPEC-3.18.2: an invalid address is refused visibly and nothing is saved; validation mirrors the
+// invite-by-email path (`email.parse::<lettre::message::Mailbox>()` in `src/auth.rs`).
+/// Save `account_id`'s notification preferences. `email_address`, when
+/// non-blank, must parse as a mailbox; a blank address is always accepted
+/// (SPEC-3.18.4 already covers "email on, no address" as a delivery-time
+/// error, not a save-time one).
+pub async fn save_notification_prefs(
+    pool: &DbPool,
+    account_id: i64,
+    desktop_enabled: bool,
+    email_enabled: bool,
+    email_address: &str,
+) -> Result<()> {
+    let email_address = email_address.trim();
+    if !email_address.is_empty() && email_address.parse::<lettre::message::Mailbox>().is_err() {
+        return Err(Error::Secret(format!(
+            "`{email_address}` is not a valid email address"
+        )));
+    }
+    let email_address = if email_address.is_empty() {
+        None
+    } else {
+        Some(email_address)
+    };
+    sqlx::query(sqlx::AssertSqlSafe(
+        crate::db::q(
+            pool,
+            "UPDATE web_account_notification_prefs \
+             SET desktop_enabled = ?, email_enabled = ?, email_address = ? \
+             WHERE account_id = ?",
+        )
+        .into_owned(),
+    ))
+    .bind(desktop_enabled as i64)
+    .bind(email_enabled as i64)
+    .bind(email_address)
+    .bind(account_id)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
 // SPEC-7.9.1 through SPEC-7.9.4: the username/password rules setup and invite-accept enforce.
 /// Reject the credentials the setup and invite-accept forms must not accept.
 /// Returned as an error the page renders verbatim, so the operator is told
