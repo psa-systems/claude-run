@@ -119,57 +119,58 @@ pub fn ensure_coreutils_timeout_on_path() {
         // marker file records that the watchdog fired: exit 124 when it did
         // (the run was killed for exceeding the budget), otherwise forward the
         // child's own exit status.
-        // The watcher's own `sleep "$secs"` must be killable
-        // directly. Killing only the watcher subshell (the old shape) does
-        // NOT kill a child that subshell already forked: `sleep` survives
-        // as an orphan, reparented to init, and keeps running for the rest
-        // of its duration. An orphaned `sleep` inherits this script's
-        // stdout/stderr fds (the pipe `ClaudeInvoker::invoke` reads to
-        // EOF), so on every run that finishes before `secs` elapses, the
-        // caller's relay thread blocks reading that pipe until the orphan
-        // itself exits, i.e. for the full `secs`. The trap lets the normal
-        // exit path (`kill "$watcher"`, below) reach the grandchild `sleep`
-        // and terminate it immediately instead of leaving it to run out
-        // its clock.
         //
-        // The trap must name that grandchild through `jobs -p`, never
-        // through a `spid=$!` variable (SPEC-10.1.1 through SPEC-10.1.4): capturing `$!` is a
-        // separate statement from the `sleep "$secs" &` that forks it, and
-        // under the scheduling delay `SPEC-10.1.1`/`SPEC-10.1.3` require
-        // tolerating, `TERM` can land in the gap between the two, between the
-        // fork completing and the assignment running. The trap then reads a
-        // stale (empty) `$spid` and kills nothing, leaking `sleep` as the
-        // orphan described above. `jobs -p` instead reads the subshell's own
-        // job table, which the fork updates atomically as part of the same
-        // command that creates the job, so it is never stale: empty before
-        // the fork (nothing to kill yet, and the fork never runs because
-        // `exit 0` in the handler already ended the subshell), accurate after.
+        // The budget's `sleep "$secs"` must be killable directly the moment
+        // the child exits early. An earlier shape wrapped that `sleep` in a
+        // watcher subshell and relied on a `TERM` trap plus `jobs -p` to find
+        // and kill it; on dash (the trixie shim's own `/bin/sh`), `jobs -p`
+        // run non-interactively never lists a background job at all (not a
+        // timing race: it is unconditionally empty), so the trap killed
+        // nothing and the `sleep` survived as an orphan, reparented to init,
+        // for the rest of its duration. An orphaned `sleep` inherits this
+        // script's stdout/stderr fds (the pipe `ClaudeInvoker::invoke` reads
+        // to EOF), so on every run that finishes before `secs` elapses, the
+        // caller's relay thread blocked reading that pipe until the orphan
+        // itself exited, i.e. for the full `secs`.
+        //
+        // A later shape tried `wait "$spid"` from a separate watcher
+        // subshell: `spid` is a direct child of this script, not of that
+        // subshell (its sibling), and POSIX `wait` can only wait on a
+        // process's own children, so dash returned 127 (no such child)
+        // instead of ever observing the sleep's real exit status.
+        //
+        // This shape instead keeps `child` and `spid` both direct children of
+        // this one process, with nothing else forked, and polls with `kill
+        // -0` for whichever exits first; whichever pid still answers after
+        // the loop tells it which one that was. There is a short polling
+        // granularity (50ms) but no orphan: the loser of the race is killed
+        // and reaped before this script exits.
         let body = r#"#!/bin/sh
 secs=$1; shift
 secs=${secs%s}
-fired="$(mktemp)"
-rm -f "$fired"
 "$@" &
 child=$!
-(
-    trap 'kill -TERM $(jobs -p) 2>/dev/null; exit 0' TERM
-    sleep "$secs" &
-    wait
-    : > "$fired"
+sleep "$secs" &
+spid=$!
+while kill -0 "$child" 2>/dev/null && kill -0 "$spid" 2>/dev/null; do
+    sleep 0.05 2>/dev/null || sleep 1
+done
+if kill -0 "$child" 2>/dev/null; then
     kill -TERM "$child" 2>/dev/null
-    sleep 1
+    i=0
+    while kill -0 "$child" 2>/dev/null && [ "$i" -lt 20 ]; do
+        sleep 0.05 2>/dev/null || sleep 1
+        i=$((i + 1))
+    done
     kill -KILL "$child" 2>/dev/null
-) &
-watcher=$!
-wait "$child"
-code=$?
-kill "$watcher" 2>/dev/null
-wait "$watcher" 2>/dev/null
-if [ -e "$fired" ]; then
-    rm -f "$fired"
+    wait "$child" 2>/dev/null
+    wait "$spid" 2>/dev/null
     exit 124
 fi
-rm -f "$fired"
+wait "$child" 2>/dev/null
+code=$?
+kill "$spid" 2>/dev/null
+wait "$spid" 2>/dev/null
 exit "$code"
 "#;
         write_stub(&shim, body);
