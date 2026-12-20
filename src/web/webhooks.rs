@@ -12785,7 +12785,17 @@ mod tests {
             node_b: crate::peer::testkit::Node,
         }
 
-        async fn claim_pair(tmp: &std::path::Path, load_a: usize, load_b: usize) -> ClaimPair {
+        /// `overlap` forces both nodes' claim steps to rendezvous mid-claim
+        /// before either asks the other peer, for a test that delivers one
+        /// event to both concurrently and asserts which side wins; leave it
+        /// `false` where only one side ever calls `claim`, or the other
+        /// side's claim would wait on the rendezvous forever.
+        async fn claim_pair(
+            tmp: &std::path::Path,
+            load_a: usize,
+            load_b: usize,
+            overlap: bool,
+        ) -> ClaimPair {
             let pool_a = setup_pool(tmp).await;
             let pool_b = memory_pool().await;
             let key = SecretsKey::load().unwrap();
@@ -12794,10 +12804,13 @@ mod tests {
                     .await
                     .unwrap();
             }
-            let node_a = crate::peer::testkit::node_on(pool_a.clone(), "a", load_a).await;
-            let node_b = crate::peer::testkit::node_on(pool_b.clone(), "b", load_b).await;
+            let mut node_a = crate::peer::testkit::node_on(pool_a.clone(), "a", load_a).await;
+            let mut node_b = crate::peer::testkit::node_on(pool_b.clone(), "b", load_b).await;
             crate::peer::testkit::link(&node_a, &node_b).await;
             crate::peer::testkit::link(&node_b, &node_a).await;
+            if overlap {
+                crate::peer::testkit::overlap_claims(&mut node_a, &mut node_b);
+            }
             let build = |pool: DbPool, node: &crate::peer::testkit::Node| {
                 let (tx, rx) = mpsc::channel(8);
                 let (pr_tx, pr_rx) = mpsc::channel(8);
@@ -12835,7 +12848,7 @@ mod tests {
         async fn one_action_run_event_delivered_to_both_instances_is_processed_once() {
             let _env = crate::secrets::key_file_env_lock().await;
             let tmp = tempfile::tempdir().unwrap();
-            let mut p = claim_pair(tmp.path(), 3, 1).await;
+            let mut p = claim_pair(tmp.path(), 3, 1, true).await;
             let raw = failure_payload("contoso/claude-run");
             let (sa, sb) = tokio::join!(
                 deliver(&p.a.0, &raw, "d-a", None),
@@ -12856,7 +12869,7 @@ mod tests {
         async fn one_pull_request_event_delivered_to_both_instances_is_processed_once() {
             let _env = crate::secrets::key_file_env_lock().await;
             let tmp = tempfile::tempdir().unwrap();
-            let mut p = claim_pair(tmp.path(), 0, 2).await;
+            let mut p = claim_pair(tmp.path(), 0, 2, true).await;
             let raw = pull_request_payload("contoso/claude-run", 42, "closed", true);
             let (sa, sb) = tokio::join!(
                 deliver(&p.a.0, &raw, "d-a", Some(PULL_REQUEST_EVENT_TYPE)),
@@ -12871,7 +12884,7 @@ mod tests {
         async fn a_success_event_is_claimed_too_and_a_later_loser_is_refused() {
             let _env = crate::secrets::key_file_env_lock().await;
             let tmp = tempfile::tempdir().unwrap();
-            let p = claim_pair(tmp.path(), 0, 4).await;
+            let p = claim_pair(tmp.path(), 0, 4, false).await;
             let (tx, mut rx_a) = mpsc::channel(8);
             let st_a = p.a.0.clone().with_success_events(tx);
             let (tx, mut rx_b) = mpsc::channel(8);
@@ -12898,7 +12911,7 @@ mod tests {
         async fn a_paused_instance_drops_without_claiming_so_its_peer_processes() {
             let _env = crate::secrets::key_file_env_lock().await;
             let tmp = tempfile::tempdir().unwrap();
-            let mut p = claim_pair(tmp.path(), 0, 9).await;
+            let mut p = claim_pair(tmp.path(), 0, 9, false).await;
             state::global_pause_set(&p.node_a.pool, Some("maintenance"))
                 .await
                 .unwrap();
@@ -12923,7 +12936,7 @@ mod tests {
         async fn disabled_peering_writes_no_claim_row_and_processes_the_event() {
             let _env = crate::secrets::key_file_env_lock().await;
             let tmp = tempfile::tempdir().unwrap();
-            let mut p = claim_pair(tmp.path(), 5, 0).await;
+            let mut p = claim_pair(tmp.path(), 5, 0, false).await;
             p.node_a.cfg.write().await.enabled = false;
             let raw = failure_payload("contoso/claude-run");
             assert_eq!(
@@ -12946,7 +12959,7 @@ mod tests {
         async fn an_unbuildable_identity_is_processed_without_a_claim() {
             let _env = crate::secrets::key_file_env_lock().await;
             let tmp = tempfile::tempdir().unwrap();
-            let mut p = claim_pair(tmp.path(), 5, 0).await;
+            let mut p = claim_pair(tmp.path(), 5, 0, false).await;
             // An empty head commit leaves the pull-request identity blank.
             let raw = pull_request_payload("contoso/claude-run", 9, "closed", true)
                 .replace("deadbeefcafefeed", "");
