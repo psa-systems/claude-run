@@ -69,7 +69,7 @@ jobs:
 
       - name: Classify the diff
         id: classify
-        uses: https://dev.a8n.run/psa-systems/common/.forgejo/actions/classify-diff@89d36ced85f0e35c0eafafa020bc95198dad0b61 # main
+        uses: https://dev.a8n.run/psa-systems/common/.forgejo/actions/classify-diff@d060b8ec1ec98e8009d03355b29c16314fcc6c8d # main
 
   claude-md:
     # Runs on every push and PR, docs-only ones included, since
@@ -135,10 +135,10 @@ jobs:
       - name: Take build parallelism from the runner
         # Exports CARGO_BUILD_JOBS / NEXTEST_TEST_THREADS / CI_JOBS; warns and
         # falls back to a low CPU-derived value when the runner did not set them.
-        uses: https://dev.a8n.run/psa-systems/common/.forgejo/actions/build-parallelism@89d36ced85f0e35c0eafafa020bc95198dad0b61 # main
+        uses: https://dev.a8n.run/psa-systems/common/.forgejo/actions/build-parallelism@d060b8ec1ec98e8009d03355b29c16314fcc6c8d # main
 
       - name: Start job metrics sampler
-        uses: https://dev.a8n.run/psa-systems/common/.forgejo/actions/job-metrics-start@89d36ced85f0e35c0eafafa020bc95198dad0b61 # main
+        uses: https://dev.a8n.run/psa-systems/common/.forgejo/actions/job-metrics-start@d060b8ec1ec98e8009d03355b29c16314fcc6c8d # main
 
       - name: Start test profile sampler
         # PSPEC-2.7.1, PSPEC-2.1.3: samples host MemAvailable and this job's own
@@ -321,7 +321,7 @@ jobs:
       - name: Report job metrics
         # Last and always(), so a failing job still reports (composite actions have no post hook).
         if: always()
-        uses: https://dev.a8n.run/psa-systems/common/.forgejo/actions/job-metrics-report@89d36ced85f0e35c0eafafa020bc95198dad0b61 # main
+        uses: https://dev.a8n.run/psa-systems/common/.forgejo/actions/job-metrics-report@d060b8ec1ec98e8009d03355b29c16314fcc6c8d # main
 
   image:
     # Full checks only (SPEC-11.3.4): compiles the builder stage and pushes
@@ -343,7 +343,7 @@ jobs:
           submodules: true
 
       - name: Set up buildx builder
-        uses: https://dev.a8n.run/psa-systems/common/.forgejo/actions/setup-buildx@89d36ced85f0e35c0eafafa020bc95198dad0b61 # main
+        uses: https://dev.a8n.run/psa-systems/common/.forgejo/actions/setup-buildx@d060b8ec1ec98e8009d03355b29c16314fcc6c8d # main
         with:
           name: check-image
 
@@ -371,7 +371,7 @@ jobs:
           persist-credentials: false
 
       - name: Secrets scan
-        uses: https://dev.a8n.run/psa-systems/common/.forgejo/actions/check-secrets@89d36ced85f0e35c0eafafa020bc95198dad0b61 # main
+        uses: https://dev.a8n.run/psa-systems/common/.forgejo/actions/check-secrets@d060b8ec1ec98e8009d03355b29c16314fcc6c8d # main
         with:
           # Placeholder credentials (including the credential-URI test fixtures in src/provider/{cli,mod}.rs that kingfisher's generic-credential-uri rule flags since 2.23) and a retired test-only age key (fixture, no longer in the tree), also in git history; equals the justfile's secrets_kingfisher_skip_regex
           # (PSTD-1.8.5), so it holds no backslash.
@@ -393,7 +393,7 @@ jobs:
           fetch-depth: 1
 
       - name: Check specification scope
-        uses: https://dev.a8n.run/psa-systems/common/.forgejo/actions/check-specification@89d36ced85f0e35c0eafafa020bc95198dad0b61 # main
+        uses: https://dev.a8n.run/psa-systems/common/.forgejo/actions/check-specification@d060b8ec1ec98e8009d03355b29c16314fcc6c8d # main
 
   dprint:
     # PSTD-1.3.7: runs on every pull request, with no continue-on-error and no
@@ -428,7 +428,7 @@ jobs:
           fetch-depth: 1
 
       - name: Check spelling
-        uses: https://dev.a8n.run/psa-systems/common/.forgejo/actions/check-spelling@89d36ced85f0e35c0eafafa020bc95198dad0b61 # main
+        uses: https://dev.a8n.run/psa-systems/common/.forgejo/actions/check-spelling@d060b8ec1ec98e8009d03355b29c16314fcc6c8d # main
         with:
           # PSTD-1.3.3: pinned MAJOR.MINOR.PATCH, never a range or `latest` (SPEC-8.18.1).
           version: "10.5.2"
