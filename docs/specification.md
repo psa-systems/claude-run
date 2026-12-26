@@ -1925,6 +1925,18 @@ PR comment "/claude ..." -> webhook -> authorize -> claude session -> push withi
   with a text label and an inline SVG icon from one fixed set (success, failure, warning, information, running, paused,
   cancelled), and decorative icons are hidden from assistive technology. Typed characters stand in for icons nowhere.
 
+- **SPEC-4.3.85**: The appearance controls of `SPEC-4.3.76` also offer a form layout: Two columns (the default) or One
+  column. The choice is stored in a first-party `form_layout` cookie (`SameSite=Lax`; it holds no secret) whose value
+  is `two` or `one`, and the server reads it on every request and renders the chosen layout, so the first paint already
+  uses it with no layout shift and no script required. A missing or unknown value means Two columns. Two columns lays
+  the structured editors out as `SPEC-4.3.84` describes. One column puts their cards in a single column capped at
+  `760px` wide, with the row of form actions below the fields.
+
+- **SPEC-4.3.86**: In each settings card grid that shows more than one column (on `GET /admin`, on `/settings` and in
+  the structured editors of `SPEC-4.3.84`), every card is as tall as the tallest card in the whole grid, across all
+  rows, not only the tallest card in its own row. A grid that shows one column, at a narrow width or under the One
+  column layout of `SPEC-4.3.85`, keeps each card at its own height.
+
 #### Dashboard: in-flight views
 
 - **SPEC-4.3.79**: The in-flight list of `SPEC-4.3.57` has two views, chosen by a control beside its heading and kept
