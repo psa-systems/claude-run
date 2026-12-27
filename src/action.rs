@@ -281,6 +281,19 @@ pub struct YoutrackSource {
     /// verification gate and CI, which still run unconditionally.
     #[serde(skip_serializing_if = "is_true")]
     pub install_hooks: bool,
+    /// SPEC-3.3.33: name of the environment variable holding the repository's
+    /// check command, used by the verification gate (`SPEC-3.3.20` through `SPEC-3.3.25`), the
+    /// base-branch comparison (`SPEC-3.3.22`) and the prompt. When unset the runner
+    /// reads `CLAUDE_RUN_CHECK_COMMAND` instead. Neither has a default value;
+    /// a command with no variable set is disabled (`SPEC-3.3.34`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub check_command_env: Option<String>,
+    /// SPEC-3.3.33: name of the environment variable holding the repository's
+    /// install-hooks command (`SPEC-3.3.4`). When unset the runner reads
+    /// `CLAUDE_RUN_INSTALL_HOOKS_COMMAND` instead. Neither has a default
+    /// value; a command with no variable set is disabled (`SPEC-3.3.34`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub install_hooks_command_env: Option<String>,
     /// SPEC-3.3.6: what a run may write into the target repository's public text,
     /// per repository visibility (`privacy.forge.repo.{public,private}`).
     #[serde(skip_serializing_if = "Privacy::is_default")]
@@ -311,6 +324,8 @@ impl Default for YoutrackSource {
             dependencies: Dependencies::default(),
             tags: Tags::default(),
             install_hooks: true,
+            check_command_env: None,
+            install_hooks_command_env: None,
             privacy: Privacy::default(),
             repo_visibility: RepoVisibility::default(),
         }
@@ -324,7 +339,102 @@ fn is_true(b: &bool) -> bool {
     *b
 }
 
+/// SPEC-3.3.33: the environment variable the check command is read from when
+/// `check_command_env` is unset.
+pub const CHECK_COMMAND_DEFAULT_ENV: &str = "CLAUDE_RUN_CHECK_COMMAND";
+
+/// SPEC-3.3.33: the environment variable the install-hooks command is read
+/// from when `install_hooks_command_env` is unset.
+pub const INSTALL_HOOKS_COMMAND_DEFAULT_ENV: &str = "CLAUDE_RUN_INSTALL_HOOKS_COMMAND";
+
+/// SPEC-3.3.33 through SPEC-3.3.35: a youtrack action's check command and
+/// install-hooks command each resolve to one of these against their `*_env`
+/// key and the matching default variable (`CHECK_COMMAND_DEFAULT_ENV` /
+/// `INSTALL_HOOKS_COMMAND_DEFAULT_ENV`). The runner never names a
+/// repository-specific program itself (`SPEC-3.3.32`): the whole command
+/// line comes from the resolved environment variable, split with POSIX
+/// shell-word rules, and run with no shell.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ResolvedCommand {
+    /// Neither a named `*_env` key nor the default variable is set
+    /// (`SPEC-3.3.34`): the command is disabled.
+    Disabled,
+    /// The resolved command line, split into POSIX shell words. `[0]` is the
+    /// program, run directly with no shell.
+    Command(Vec<String>),
+    /// SPEC-3.3.35: a `*_env` key names a variable that is unset. An
+    /// incomplete configuration at run time; not fatal at daemon start,
+    /// since the variable may simply not apply to this host yet.
+    UnsetVar { var: String },
+    /// SPEC-3.3.34: the variable that would be used (named or default) is
+    /// set but empty or fails POSIX shell-word splitting. Fatal at daemon
+    /// start; an incomplete configuration if ever reached at run time.
+    Invalid { var: String, reason: String },
+}
+
+impl ResolvedCommand {
+    /// Resolve `env_key` (the action's `check_command_env` /
+    /// `install_hooks_command_env`, when set) against `default_var`, reading
+    /// through `lookup` rather than `std::env::var` directly so tests need no
+    /// process-global env mutation.
+    pub fn resolve(
+        env_key: Option<&str>,
+        default_var: &str,
+        lookup: impl Fn(&str) -> Option<String>,
+    ) -> Self {
+        let var = env_key.unwrap_or(default_var);
+        match lookup(var) {
+            None => {
+                if env_key.is_some() {
+                    ResolvedCommand::UnsetVar {
+                        var: var.to_string(),
+                    }
+                } else {
+                    ResolvedCommand::Disabled
+                }
+            }
+            Some(raw) => {
+                if raw.trim().is_empty() {
+                    return ResolvedCommand::Invalid {
+                        var: var.to_string(),
+                        reason: "is empty".to_string(),
+                    };
+                }
+                match shlex::split(&raw) {
+                    Some(words) if !words.is_empty() => ResolvedCommand::Command(words),
+                    _ => ResolvedCommand::Invalid {
+                        var: var.to_string(),
+                        reason: "could not be split into shell words".to_string(),
+                    },
+                }
+            }
+        }
+    }
+}
+
 impl YoutrackSource {
+    /// SPEC-3.3.33: resolve the check command used by the verification gate,
+    /// the base-branch comparison and the prompt's `{{check_command}}`.
+    pub fn resolve_check_command(&self, lookup: impl Fn(&str) -> Option<String>) -> ResolvedCommand {
+        ResolvedCommand::resolve(
+            self.check_command_env.as_deref(),
+            CHECK_COMMAND_DEFAULT_ENV,
+            lookup,
+        )
+    }
+
+    /// SPEC-3.3.33: resolve the install-hooks command run on a fresh clone.
+    pub fn resolve_install_hooks_command(
+        &self,
+        lookup: impl Fn(&str) -> Option<String>,
+    ) -> ResolvedCommand {
+        ResolvedCommand::resolve(
+            self.install_hooks_command_env.as_deref(),
+            INSTALL_HOOKS_COMMAND_DEFAULT_ENV,
+            lookup,
+        )
+    }
+
     /// Where this action's agent prompt comes from: the YAML override when set,
     /// otherwise the built-in preset.
     pub fn prompt_source(&self) -> PromptSource {
@@ -3767,6 +3877,30 @@ fn validate_native(action: &Action, label: &str) -> Result<()> {
                 path = %label,
                 "states.state_done is deprecated and ignored: a YouTrack workflow now resolves an issue when its own PR merges, not the runner. Remove the key from the action file, or save the action's structured form, which resets it."
             );
+        }
+        // SPEC-3.3.34: a check/install-hooks variable that is set but empty
+        // or unparsable stops the daemon at start, naming the variable and
+        // the action; an unset variable is fine here (deferred to run time as
+        // disabled, or an incomplete configuration for a named `*_env` key).
+        for (field, resolved) in [
+            (
+                "native.youtrack.check_command_env",
+                cfg.youtrack.resolve_check_command(|k| std::env::var(k).ok()),
+            ),
+            (
+                "native.youtrack.install_hooks_command_env",
+                cfg.youtrack
+                    .resolve_install_hooks_command(|k| std::env::var(k).ok()),
+            ),
+        ] {
+            if let ResolvedCommand::Invalid { var, reason } = resolved {
+                return Err(Error::ActionInvalidField {
+                    name: action.name.clone(),
+                    field: field.to_string(),
+                    reason: format!("environment variable `{var}` {reason}"),
+                    path: label.to_string(),
+                });
+            }
         }
     }
     Ok(())
