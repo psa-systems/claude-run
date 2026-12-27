@@ -9633,6 +9633,34 @@ mod tests {
         }
     }
 
+    /// SPEC-3.3.35: a resolved command whose program itself cannot be
+    /// spawned (here, a path that does not exist, so `Command::spawn` fails
+    /// with `NotFound` rather than exiting) is an incomplete configuration
+    /// naming the variable and the program, same as `UnsetVar`/`Invalid`,
+    /// never a 127 exit (which requires the process to have started).
+    #[test]
+    fn run_verification_gate_program_not_found_is_an_incomplete_configuration() {
+        let dir = tempfile::tempdir().unwrap();
+        let gate = run_verification_gate(
+            dir.path(),
+            &action::ResolvedCommand::Command {
+                var: "MY_CHECK".to_string(),
+                words: vec!["/definitely/does/not/exist/claude-run-check-bin".to_string()],
+            },
+        );
+        assert_eq!(
+            gate.command.as_deref(),
+            Some("/definitely/does/not/exist/claude-run-check-bin")
+        );
+        match gate.failure {
+            Some(GateFailure::Cause(cause)) => {
+                assert!(cause.contains("MY_CHECK"), "{cause}");
+                assert!(cause.contains("was not found"), "{cause}");
+            }
+            _ => panic!("expected a Cause failure naming the variable and the missing program"),
+        }
+    }
+
     /// Acceptance criterion: the gate's full output is stored
     /// beside the attempt's stream log, creating the `streams/` directory
     /// first since nothing earlier in a claude-never-ran attempt necessarily
@@ -14118,6 +14146,72 @@ mod tests {
         );
     }
 
+    /// SPEC-3.3.35: an install-hooks command with an incomplete
+    /// configuration (here, a named `*_env` key whose variable is unset)
+    /// must not fail pickup: `run_pre` still returns `Ok`, no hook is
+    /// written, and the cause is posted as an issue comment (`warn` is
+    /// logged too, but not test-observable here) so a reader is told why
+    /// the clone has no local pre-commit hook.
+    #[test]
+    fn run_pre_install_hooks_incomplete_config_warns_comments_and_continues() {
+        let base = tempfile::tempdir().unwrap();
+        let origin = base.path().join("origin");
+        std::fs::create_dir_all(&origin).unwrap();
+        git_in(&origin, &["init"]);
+        set_identity(&origin);
+        std::fs::write(origin.join("f.txt"), "main").unwrap();
+        git_in(&origin, &["add", "."]);
+        git_in(&origin, &["commit", "-m", "feat: base"]);
+
+        let wd = base.path().join("clone");
+        let cause = "Incomplete configuration: `install_hooks_command_env` names \
+            `CLAUDE_RUN_TEST_UNSET_INSTALL_HOOKS_VAR_XYZ`, which is unset.";
+        let runner = Arc::new(
+            StubRunner::new()
+                .ok(
+                    "yt",
+                    &["issue", "set-field", "MX-16", "AI Agent", "Working"],
+                    "",
+                )
+                .ok("yt", &["issue", "set-state", "MX-16", "In Progress"], "")
+                .ok("yt", &["issue", "comment", "MX-16", cause], ""),
+        );
+        let keys = base.path().join("keys.json");
+        std::fs::write(&keys, r#"{"hosts":{}}"#).unwrap();
+        let backend = CliBackend::new(runner.clone()).with_keys_path(&keys);
+        let mut j = job();
+        j.clone_url = origin.to_str().unwrap().to_string();
+        let mut s = src();
+        s.install_hooks = true;
+        s.install_hooks_command_env = Some("CLAUDE_RUN_TEST_UNSET_INSTALL_HOOKS_VAR_XYZ".into());
+
+        let mut clone_timing = None;
+        run_pre(
+            &backend,
+            &backend,
+            &s,
+            &j,
+            &wd,
+            None,
+            "test-action",
+            &mut clone_timing,
+            &mut None,
+        )
+        .expect("an incomplete install-hooks configuration must not abort pickup");
+
+        assert!(
+            !wd.join(".git/hooks/pre-commit").exists(),
+            "an incomplete configuration must write no hook"
+        );
+        let calls = runner.calls.lock().unwrap();
+        assert!(
+            calls
+                .iter()
+                .any(|c| c == &format!("yt issue comment MX-16 {cause}")),
+            "the incomplete-configuration cause must be posted as an issue comment: {calls:?}"
+        );
+    }
+
     #[test]
     fn finalize_needs_review_parks_and_writes_skip_marker() {
         let dir = tempfile::tempdir().unwrap();
@@ -15672,6 +15766,182 @@ mod tests {
         );
     }
 
+    /// SPEC-3.3.35: `check_command_env` names a variable that is unset, so
+    /// `run_verification_gate` never starts a command at all and reports a
+    /// [`GateFailure::Cause`] rather than an [`GateFailure::Output`]. `finalize`
+    /// must still record `Failed`, keep the draft PR (never promote it), and
+    /// post the incomplete-configuration cause rather than any command output.
+    #[test]
+    fn finalize_verification_gate_cause_failure_records_failed_and_keeps_the_draft_pr() {
+        let dir = tempfile::tempdir().unwrap();
+        let git_dir = dir.path().join(".git");
+        let body_path = git_dir
+            .join("claude-run")
+            .join(".claude-run-pr-body.md")
+            .to_string_lossy()
+            .to_string();
+        // Derived at runtime from `job()`/`src()` rather than spelled out
+        // here, so this fixture's forge host is never a literal in this test's
+        // own source text.
+        let host = job().repo_host.trim_start_matches("https://").to_string();
+        let repo = job().repo_path.clone();
+        let clone_url = job().clone_url.clone();
+        let pulls_url = format!("https://{host}/{repo}/pulls/7");
+        let gate_comment_prefix = format!(
+            "fj --host {host} pr comment {repo}#7 --body-file {}",
+            std::env::temp_dir()
+                .join("claude-run-gate-pr-comment-MX-16-")
+                .display()
+        );
+        let runner = Arc::new(
+            StubRunner::new()
+                .ok(
+                    "git",
+                    &["rev-parse", "--abbrev-ref", "origin/HEAD"],
+                    "origin/main",
+                )
+                .ok(
+                    "git",
+                    &["for-each-ref", "--format=%(refname:short)", "refs/heads/"],
+                    "main\nfeat/x",
+                )
+                .ok("git", &["rev-list", "origin/main..feat/x"], "abc\n")
+                .ok("git", &["remote", "get-url", "origin"], &clone_url)
+                .ok("git", &["rev-parse", "feat/x"], "abc\n")
+                .ok("git", &["ls-remote", "--heads", "origin", "feat/x"], "")
+                .ok(
+                    "fj",
+                    &[
+                        "--host",
+                        host.as_str(),
+                        "pr",
+                        "search",
+                        "--repo",
+                        repo.as_str(),
+                        "--state",
+                        "open",
+                        "--json",
+                    ],
+                    "[]",
+                )
+                .ok(
+                    "git",
+                    &[
+                        "push",
+                        "--no-verify",
+                        "--set-upstream",
+                        "origin",
+                        "feat/x:feat/x",
+                    ],
+                    "",
+                )
+                .ok("git", &["log", "-1", "--format=%s", "feat/x"], "feat: x\n")
+                .ok(
+                    "git",
+                    &["log", "-1", "--format=%b", "feat/x"],
+                    "body\n\n#MX-16\n",
+                )
+                .ok(
+                    "git",
+                    &["rev-parse", "--absolute-git-dir"],
+                    &git_dir.to_string_lossy(),
+                )
+                .ok(
+                    "fj",
+                    &[
+                        "--host",
+                        host.as_str(),
+                        "pr",
+                        "create",
+                        "WIP: feat: x",
+                        "--body-file",
+                        body_path.as_str(),
+                        "--head",
+                        "feat/x",
+                        "--json",
+                    ],
+                    &format!(r#"{{"number":7,"html_url":"{pulls_url}"}}"#),
+                )
+                .ok_prefix(&gate_comment_prefix, "")
+                .ok_prefix("yt issue comment MX-16", "")
+                .ok(
+                    "yt",
+                    &["issue", "set-field", "MX-16", "AI Agent", "Failed"],
+                    "",
+                ),
+        );
+        let backend = CliBackend::new(runner.clone()).with_git_retry_waits([Duration::ZERO; 3]);
+        let mut s = src();
+        s.check_command_env = Some("CLAUDE_RUN_TEST_UNSET_CHECK_VAR_XYZ".into());
+        let res = finalize(
+            &backend,
+            &backend,
+            &s,
+            &job(),
+            dir.path(),
+            &ok_result(),
+            PrStrategy::Branch,
+            None,
+            Duration::from_secs(1800),
+            false,
+            None,
+            test_comment_run(),
+            None,
+            None,
+            1,
+            1000,
+        )
+        .unwrap();
+        assert_eq!(
+            res,
+            Finalized::Failed {
+                cause: "SPEC-3.3.20 through SPEC-3.3.25 verification gate failed (`none`)"
+                    .to_string(),
+                pr_step: Some("verify"),
+                requeued: false,
+                pr_number: Some(7),
+                head_branch: Some("feat/x".into()),
+            }
+        );
+        let calls = runner.calls.lock().unwrap();
+        assert!(
+            calls
+                .iter()
+                .any(|c| c == "git push --no-verify --set-upstream origin feat/x:feat/x"),
+            "{calls:?}"
+        );
+        assert!(
+            calls.iter().any(|c| c.contains("pr create")),
+            "the draft PR from the push must still be created: {calls:?}"
+        );
+        assert!(
+            !calls.iter().any(|c| c.contains("pr edit")),
+            "a gate failure must never promote the draft PR: {calls:?}"
+        );
+        assert!(
+            calls.iter().any(|c| c.contains("pr comment")),
+            "the gate failure must be posted on the PR: {calls:?}"
+        );
+        let comment_call = calls
+            .iter()
+            .find(|c| c.starts_with("yt issue comment MX-16"))
+            .unwrap_or_else(|| panic!("no issue comment call found: {calls:?}"));
+        assert!(
+            comment_call.contains("Incomplete configuration"),
+            "the issue comment must name the incomplete-configuration cause: {comment_call}"
+        );
+        assert!(
+            comment_call.contains("CLAUDE_RUN_TEST_UNSET_CHECK_VAR_XYZ"),
+            "the issue comment must name the unset variable: {comment_call}"
+        );
+        assert!(
+            calls
+                .iter()
+                .any(|c| c == "yt issue set-field MX-16 AI Agent Failed"),
+            "{calls:?}"
+        );
+    }
+
     /// A [`ConflictResolver`] that always refuses, so `finalize` falls
     /// through to the abort path exactly as it would with no resolver
     /// configured, but with `Error::ConflictResolutionFailed` naming the
@@ -16302,6 +16572,75 @@ mod tests {
         install_hooks(dir.path(), &resolved);
         install_hooks(dir.path(), &resolved);
         assert!(dir.path().join(".git/hooks/pre-commit").exists());
+    }
+
+    /// SPEC-3.3.35: a named `*_env` key whose variable is unset at run time
+    /// is an incomplete configuration, not a disabled command: no hook is
+    /// written and the outcome names the variable.
+    #[test]
+    fn install_hooks_unset_var_is_an_incomplete_configuration() {
+        let dir = tempfile::tempdir().unwrap();
+        git_in(dir.path(), &["init"]);
+        let outcome = install_hooks(
+            dir.path(),
+            &action::ResolvedCommand::UnsetVar {
+                var: "MY_HOOKS".to_string(),
+            },
+        );
+        match outcome {
+            Some(InstallHooksOutcome::IncompleteConfig(cause)) => {
+                assert!(cause.contains("MY_HOOKS"), "{cause}")
+            }
+            _ => panic!("expected an IncompleteConfig outcome naming the variable"),
+        }
+        assert!(!dir.path().join(".git/hooks/pre-commit").exists());
+    }
+
+    /// SPEC-3.3.35: a variable that is set but unparsable is also an
+    /// incomplete configuration.
+    #[test]
+    fn install_hooks_invalid_is_an_incomplete_configuration() {
+        let dir = tempfile::tempdir().unwrap();
+        git_in(dir.path(), &["init"]);
+        let outcome = install_hooks(
+            dir.path(),
+            &action::ResolvedCommand::Invalid {
+                var: "MY_HOOKS".to_string(),
+                reason: "is empty".to_string(),
+            },
+        );
+        match outcome {
+            Some(InstallHooksOutcome::IncompleteConfig(cause)) => {
+                assert!(cause.contains("MY_HOOKS"), "{cause}");
+                assert!(cause.contains("is empty"), "{cause}");
+            }
+            _ => panic!("expected an IncompleteConfig outcome naming the variable"),
+        }
+        assert!(!dir.path().join(".git/hooks/pre-commit").exists());
+    }
+
+    /// SPEC-3.3.35: a resolved command whose program cannot even be spawned
+    /// (a path that does not exist) is also an incomplete configuration,
+    /// never a hard pickup failure.
+    #[test]
+    fn install_hooks_program_not_found_is_an_incomplete_configuration() {
+        let dir = tempfile::tempdir().unwrap();
+        git_in(dir.path(), &["init"]);
+        let outcome = install_hooks(
+            dir.path(),
+            &action::ResolvedCommand::Command {
+                var: "MY_HOOKS".to_string(),
+                words: vec!["/definitely/does/not/exist/claude-run-hooks-bin".to_string()],
+            },
+        );
+        match outcome {
+            Some(InstallHooksOutcome::IncompleteConfig(cause)) => {
+                assert!(cause.contains("MY_HOOKS"), "{cause}");
+                assert!(cause.contains("was not found"), "{cause}");
+            }
+            _ => panic!("expected an IncompleteConfig outcome naming the variable and program"),
+        }
+        assert!(!dir.path().join(".git/hooks/pre-commit").exists());
     }
 
     // Build an origin + single-branch clone, mimicking the shallow
