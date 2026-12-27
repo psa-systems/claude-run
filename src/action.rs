@@ -421,7 +421,10 @@ impl ResolvedCommand {
     /// (`Disabled`, `UnsetVar`, `Invalid`).
     pub fn display(&self) -> Option<String> {
         match self {
-            ResolvedCommand::Command { words, .. } => Some(shlex::try_join(words.iter().map(String::as_str)).unwrap_or_else(|_| words.join(" "))),
+            ResolvedCommand::Command { words, .. } => Some(
+                shlex::try_join(words.iter().map(String::as_str))
+                    .unwrap_or_else(|_| words.join(" ")),
+            ),
             _ => None,
         }
     }
@@ -467,7 +470,10 @@ impl ResolvedCommand {
 impl YoutrackSource {
     /// SPEC-3.3.33: resolve the check command used by the verification gate,
     /// the base-branch comparison and the prompt's `{{check_command}}`.
-    pub fn resolve_check_command(&self, lookup: impl Fn(&str) -> Option<String>) -> ResolvedCommand {
+    pub fn resolve_check_command(
+        &self,
+        lookup: impl Fn(&str) -> Option<String>,
+    ) -> ResolvedCommand {
         ResolvedCommand::resolve(
             self.check_command_env.as_deref(),
             CHECK_COMMAND_DEFAULT_ENV,
@@ -3937,7 +3943,8 @@ fn validate_native(action: &Action, label: &str) -> Result<()> {
         for (field, resolved) in [
             (
                 "native.youtrack.check_command_env",
-                cfg.youtrack.resolve_check_command(|k| std::env::var(k).ok()),
+                cfg.youtrack
+                    .resolve_check_command(|k| std::env::var(k).ok()),
             ),
             (
                 "native.youtrack.install_hooks_command_env",

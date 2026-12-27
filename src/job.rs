@@ -620,8 +620,12 @@ pub async fn process_job(ctx: &JobContext<'_>, job: &Value, idx: usize) -> Resul
         if let Some((log_path, invoke_start, invoke_end)) = claude_span.as_ref() {
             // SPEC-3.3.33: a scripted action has no `check_command_env`
             // concept, so none of its Bash calls are classified `check`.
-            match crate::attempt_steps::derive_claude_steps(log_path, *invoke_start, *invoke_end, None)
-            {
+            match crate::attempt_steps::derive_claude_steps(
+                log_path,
+                *invoke_start,
+                *invoke_end,
+                None,
+            ) {
                 Ok(steps) => {
                     for step in steps {
                         recorder

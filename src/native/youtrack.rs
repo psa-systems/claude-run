@@ -4103,7 +4103,10 @@ enum InstallHooksOutcome {
 ///
 /// Returns `Some(outcome)` when the command was disabled is `None`, so the
 /// caller times only a real attempt (SPEC-3.14.4).
-fn install_hooks(workdir: &Path, resolved: &action::ResolvedCommand) -> Option<InstallHooksOutcome> {
+fn install_hooks(
+    workdir: &Path,
+    resolved: &action::ResolvedCommand,
+) -> Option<InstallHooksOutcome> {
     let words = match resolved {
         action::ResolvedCommand::Disabled => return None,
         action::ResolvedCommand::UnsetVar { .. } | action::ResolvedCommand::Invalid { .. } => {
@@ -4996,7 +4999,10 @@ fn render_prompt_template(
         ("review_fail_marker", REVIEW_FAIL_MARKER),
         ("check_command", check_command.unwrap_or("")),
         ("check_command_clause", check_command_clause.as_str()),
-        ("check_command_rerun_note", check_command_rerun_note.as_str()),
+        (
+            "check_command_rerun_note",
+            check_command_rerun_note.as_str(),
+        ),
         ("verification_example", verification_example.as_str()),
     ];
 
@@ -6125,7 +6131,12 @@ fn pr_open_spans(
                 span(StepKind::PrCreate, "pr_create".to_string(), pushed, end),
             ]
         }
-        None => vec![span(StepKind::PrCreate, "pr_create".to_string(), start, end)],
+        None => vec![span(
+            StepKind::PrCreate,
+            "pr_create".to_string(),
+            start,
+            end,
+        )],
     }
 }
 
@@ -6744,8 +6755,9 @@ fn finalize_with_steps(
                     // SPEC-3.3.22: only a command that actually ran and
                     // failed has anything to compare; a `GateFailure::Cause`
                     // means the gate never ran at all.
-                    let base_check = matches!(output, GateFailure::Output { .. })
-                        .then(|| run_gate_on_base_branch(workdir, gate.words.as_deref().unwrap_or(&[])));
+                    let base_check = matches!(output, GateFailure::Output { .. }).then(|| {
+                        run_gate_on_base_branch(workdir, gate.words.as_deref().unwrap_or(&[]))
+                    });
                     let output_note = store_gate_output_and_note(
                         output,
                         gate_output_path,
@@ -16003,7 +16015,10 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         git_in(dir.path(), &["init"]);
         // SPEC-3.3.34: nothing ran, so there is no `hook_install` step.
-        assert_eq!(install_hooks(dir.path(), &action::ResolvedCommand::Disabled), None);
+        assert_eq!(
+            install_hooks(dir.path(), &action::ResolvedCommand::Disabled),
+            None
+        );
         assert!(
             !dir.path().join(".git/hooks/pre-commit").exists(),
             "disabled means no hook"
