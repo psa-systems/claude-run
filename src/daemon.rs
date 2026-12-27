@@ -1399,6 +1399,17 @@ pub async fn scan_actions(pool: &DbPool, actions_dir: &Path) -> Result<()> {
                 }
             }
             Err(e) => {
+                // SPEC-3.3.34: a `check_command_env` / `install_hooks_command_env`
+                // variable that is set but empty or unparsable stops the daemon
+                // at start, naming the variable and the action, rather than
+                // being indexed as just another broken file that pickup skips.
+                if let crate::error::Error::ActionInvalidField { field, .. } = &e {
+                    if field == "native.youtrack.check_command_env"
+                        || field == "native.youtrack.install_hooks_command_env"
+                    {
+                        return Err(e);
+                    }
+                }
                 // Index the broken file too so the operator can see it.
                 let stem = path
                     .file_stem()
@@ -3949,6 +3960,47 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(runs, 1, "run history is retained across a prune");
+    }
+
+    // SPEC-3.3.34: a `check_command_env` variable that is set but empty stops
+    // the daemon at start. `scan_actions` is the exact call `Daemon::run` makes
+    // at startup (via `?`), so an `Err` here is what propagates out of `run`
+    // and keeps the daemon from coming up, naming the variable and the action.
+    #[tokio::test]
+    async fn scan_actions_stops_on_an_invalid_check_command_env_variable() {
+        let _guard = crate::testutil::path_env_lock();
+        let prev = std::env::var("CLAUDE_TEST_DAEMON_CHECK_CMD").ok();
+        std::env::set_var("CLAUDE_TEST_DAEMON_CHECK_CMD", "");
+
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = paths_with_runtime(tmp.path());
+        let pool = crate::db::open_sqlite(&paths.state_db()).await.unwrap();
+        let actions_dir = tmp.path().join("actions");
+        std::fs::create_dir_all(&actions_dir).unwrap();
+        std::fs::write(
+            actions_dir.join("yt.yml"),
+            "name: yt\nkind: youtrack\nnative:\n  youtrack:\n    check_command_env: CLAUDE_TEST_DAEMON_CHECK_CMD\n",
+        )
+        .unwrap();
+
+        let err = scan_actions(&pool, &actions_dir).await.unwrap_err();
+
+        match prev {
+            Some(v) => std::env::set_var("CLAUDE_TEST_DAEMON_CHECK_CMD", v),
+            None => std::env::remove_var("CLAUDE_TEST_DAEMON_CHECK_CMD"),
+        }
+
+        assert!(
+            matches!(&err, crate::error::Error::ActionInvalidField { name, field, reason, .. }
+                if name == "yt"
+                    && field == "native.youtrack.check_command_env"
+                    && reason.contains("CLAUDE_TEST_DAEMON_CHECK_CMD")),
+            "got {err:?}"
+        );
+        assert!(
+            state::action_index_list(&pool).await.unwrap().is_empty(),
+            "the action is never indexed; the scan bails out before indexing it"
+        );
     }
 
     // An on-disk YAML claiming EITHER reserved synthetic
