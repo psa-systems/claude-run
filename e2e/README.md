@@ -20,7 +20,11 @@ suite passed or not.
 
 To run the suite by hand against an instance you are already booting
 yourself (`cargo run -- serve --no-socket` with the `CLAUDE_RUN_*_DIR`
-variables pointed at empty directories):
+variables pointed at empty directories), set `require_auth_on_loopback = true`
+under `[web]` in that instance's `config.toml` first: a loopback bind skips
+the auth gate by default (src/auth.rs `auth_required`), so `/setup` and
+`/login` are never even mounted without it, and the suite's bootstrap has
+nothing to post to.
 
 ```nu
 cd e2e
@@ -50,6 +54,7 @@ e2e/
     env.ts                baseURL, the fixed E2E admin identity, storageState/secret file paths
     totp.ts                parse the otpauth URL, compute a current 6-digit code
     bootstrap.ts           first-run /setup + the mandatory TOTP enrollment (no bypass exists)
+    signIn.ts               drives a fresh username/password + TOTP login from a signed-out page
   tests/
     global.setup.ts        project `setup`: bootstrap the one admin account, save storageState + TOTP secret
     shell.spec.ts           claude-run#344: nav to /runs, /actions, /admin; six palettes x light/dark; the redirect-back-to-requested-page login; the HTML error pages (authenticated and anonymous)

@@ -1,7 +1,5 @@
-import { readFile } from 'node:fs/promises';
 import { expect, test } from '@playwright/test';
-import { TOTP_SECRET_FILE } from '../lib/env';
-import { currentTotpCode } from '../lib/totp';
+import { signIn } from '../lib/signIn';
 
 // claude-run#344: the shell nav (/admin, /runs, /actions), six palettes in
 // light and dark, and the HTML error pages.
@@ -36,7 +34,9 @@ test.describe('shell navigation', () => {
     const resp = await page.goto('/this-page-does-not-exist');
     expect(resp?.status()).toBe(404);
     await expect(page.locator('h1')).toHaveText('Page not found');
-    await expect(page.locator('.banner.bad')).toContainText('Error 404');
+    // base.html also carries a hidden `#op-error` toast with the same
+    // `.banner.bad` classes, so scope to the one actually shown.
+    await expect(page.locator('.banner.bad:visible')).toContainText('Error 404');
     await expect(page.getByRole('link', { name: 'Go to the Overview' })).toBeVisible();
   });
 });
@@ -76,23 +76,22 @@ test.describe('signed out', () => {
     await page.goto('/actions');
     await expect(page).toHaveURL(/\/login\?next=%2Factions/);
 
-    await page.locator('#username').fill('admin');
-    await page.locator('#password').fill('correct-horse-battery-staple-9');
-    await page.locator('form.auth button[type="submit"]').click();
-
     // The account is already TOTP-enrolled (lib/bootstrap.ts), so the
     // password step hands off to the second factor; the original `next`
     // carries through as a hidden field (src/auth.rs login_submit).
-    await expect(page).toHaveURL(/\/login\/2fa/);
-    const secret = await readFile(TOTP_SECRET_FILE, 'utf8');
-    await page.locator('#code').fill(currentTotpCode(secret));
-    await page.locator('form button[type="submit"]').click();
+    await signIn(page, '/actions');
 
     await expect(page).toHaveURL(/\/actions$/);
   });
 
   test('an anonymous unknown page renders the bare error page', async ({ page }) => {
-    const resp = await page.goto('/this-page-does-not-exist');
+    // A signed-out GET to an unknown path under the site proper is sent to
+    // `/login` instead of 404ing (src/auth.rs require_token, SPEC-4.3.71: the
+    // target carries through the sign-in), so the only way to reach the
+    // fallback 404 handler while signed out is a path under a prefix that
+    // bypasses the auth gate entirely; `/webhooks/` is one (src/auth.rs
+    // require_token's exemption list).
+    const resp = await page.goto('/webhooks/this-page-does-not-exist');
     expect(resp?.status()).toBe(404);
     await expect(page.locator('h1')).toHaveText('Page not found');
     await expect(page.getByRole('link', { name: 'Go to sign in' })).toBeVisible();

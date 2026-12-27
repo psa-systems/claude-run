@@ -1,7 +1,5 @@
-import { readFile } from 'node:fs/promises';
-import { expect, test, type Page } from '@playwright/test';
-import { env, TOTP_SECRET_FILE } from '../lib/env';
-import { currentTotpCode } from '../lib/totp';
+import { expect, test } from '@playwright/test';
+import { signIn } from '../lib/signIn';
 
 // claude-run#351: dismissing the "what is new" tour with "Do not show this
 // again" ticked hides the side-nav link immediately, with no page reload, and
@@ -14,17 +12,6 @@ import { currentTotpCode } from '../lib/totp';
 // runs, which a borrowed, already-navigated session cannot guarantee as
 // cleanly as a fresh login does.
 test.use({ storageState: { cookies: [], origins: [] } });
-
-async function signIn(page: Page) {
-  await page.goto('/login');
-  await page.locator('#username').fill(env.adminUsername);
-  await page.locator('#password').fill(env.adminPassword);
-  await page.locator('form.auth button[type="submit"]').click();
-  await expect(page).toHaveURL(/\/login\/2fa/);
-  const secret = await readFile(TOTP_SECRET_FILE, 'utf8');
-  await page.locator('#code').fill(currentTotpCode(secret));
-  await page.locator('form button[type="submit"]').click();
-}
 
 test('dismissing the tour hides the side-nav link with no reload, and /settings reopens it', async ({
   page,
@@ -44,7 +31,9 @@ test('dismissing the tour hides the side-nav link with no reload, and /settings 
   });
 
   await expect(page.locator('#tour-dismiss')).toBeChecked();
-  for (let i = 0; i < 4; i++) {
+  // The tour has a fixed, small number of steps (tour.html's `S` array); loop
+  // generously past that so a step added later doesn't strand this test.
+  for (let i = 0; i < 10; i++) {
     const done = page.locator('[data-tour="done"]');
     if (await done.isVisible()) {
       await done.click();

@@ -332,6 +332,14 @@ fn is_signed_out_path(path: &str) -> bool {
         path,
         "/login" | "/login/2fa" | "/logout" | "/setup" | "/account/2fa/setup"
     ) || path.starts_with("/invite/")
+        // `require_token` (src/auth.rs) never attaches an `Account` extension
+        // for these: they are exempt from the gate entirely, so a request
+        // that falls through to this layer's 404 fallback here (an unmatched
+        // path under one of these prefixes) is never actually authenticated,
+        // unlike every other path this layer sees, which the gate has
+        // already authenticated one way or another by the time it gets here.
+        || path.starts_with("/webhooks/")
+        || path.starts_with("/api/peer/")
 }
 
 fn wants_html(headers: &HeaderMap) -> bool {
