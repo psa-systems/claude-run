@@ -334,10 +334,10 @@ PR comment "/claude ..." -> webhook -> authorize -> claude session -> push withi
 
 - **SPEC-3.3.4**: Pre: set the field to working and `State` to the in-progress value, optionally set `Assignee`, then
   `git clone --depth 50` and, unless `native.youtrack.install_hooks` is `false` (default `true`), install the
-  repo's own git hooks (`just install-hooks`, when the clone has that recipe) so a commit or push that fails
+  repo's own git hooks by running the action's install-hooks command (`SPEC-3.3.33`) so a commit or push that fails
   the repo's local checks is blocked locally, not only caught later by CI. Hook install is
-  best-effort: a repo with no `install-hooks` recipe, or a host without `just`, is left unchanged and pickup
-  continues. `install_hooks: false` skips the install entirely and logs the skip at `info`, naming
+  best-effort: a run with no install-hooks command configured (`SPEC-3.3.34`) is left unchanged, and a command that
+  cannot start is an incomplete configuration (`SPEC-3.3.35`) and does not stop pickup. `install_hooks: false` skips the install entirely and logs the skip at `info`, naming
   the action and the issue key; this does not affect the `SPEC-3.3.20` through `SPEC-3.3.25` verification gate, which still runs the
   repo's checks independently of any installed hook.
 
@@ -453,9 +453,9 @@ PR comment "/claude ..." -> webhook -> authorize -> claude session -> push withi
 
 #### Verification gate
 
-- **SPEC-3.3.20**: Before the runner records an attempt as successful, it re-runs the repository's own pre-push entrypoint in the
-  clone itself, rather than trusting the agent's own report that checks passed: `just pre-push` when the clone has
-  that recipe, else `just check`, else no command at all. This runs after the final push (`SPEC-3.3.8` through `SPEC-3.3.19`), so the
+- **SPEC-3.3.20**: Before the runner records an attempt as successful, it re-runs the repository's own check entrypoint in the
+  clone itself, rather than trusting the agent's own report that checks passed: the action's check command
+  (`SPEC-3.3.33`), or no command at all when none is configured (`SPEC-3.3.34`). This runs after the final push (`SPEC-3.3.8` through `SPEC-3.3.19`), so the
   commits this run produced are already on the branch before the gate's own verdict is known. It runs before the
   post-success review session (`SPEC-3.12.4`), which starts only after the gate passed or no gate command
   existed.
@@ -481,15 +481,15 @@ PR comment "/claude ..." -> webhook -> authorize -> claude session -> push withi
   "the base branch passes". A gate that could not start runs no base check, and neither does a clone with no gate
   command.
 
-- **SPEC-3.3.23**: A report that the checks passed must name the command that actually ran (`just pre-push`, `just check`, or that
-  neither recipe exists and no command ran); a report naming no command is not evidence the checks passed.
+- **SPEC-3.3.23**: A report that the checks passed must name the command that actually ran (the configured check command, or that
+  no check command is configured and no command ran); a report naming no command is not evidence the checks passed.
 
 - **SPEC-3.3.24**: A file change a failing check requires is allowed in the diff and is justified in the PR body; the gate checks the
   state of the clone after the agent's own commits, not whether the agent's diff was minimal.
 
-- **SPEC-3.3.25**: The clone's own commit hooks (`SPEC-3.3.1` through `SPEC-3.3.26`'s `just install-hooks` step) already run locally on every commit; the
+- **SPEC-3.3.25**: The clone's own commit hooks (`SPEC-3.3.1` through `SPEC-3.3.26`'s install-hooks step) already run locally on every commit; the
   `pre-push` hook never runs on a runner push (`SPEC-3.3.8` through `SPEC-3.3.19`). This gate is independent of both and runs even when the
-  clone has no hooks installed, or the host has no `just install-hooks` recipe to run.
+  clone has no hooks installed, or no install-hooks command is configured.
 
 - **SPEC-3.3.26**: Superseded by `SPEC-3.17.16`.
 
@@ -532,6 +532,43 @@ PR comment "/claude ..." -> webhook -> authorize -> claude session -> push withi
 
 - **SPEC-3.3.31**: An action with no tracker source writes no key block and no tracker reference, and the options of
   SPEC-3.3.28 and SPEC-3.3.29 that concern tracker references have no effect on it.
+
+- **SPEC-3.3.32**: The runner's code, its built-in prompts and its messages invoke or name only programs outside the audited
+  repository: the required binaries `git`, `fj`, `gh`, `yt`, `claude` and `nu` (the path of `nu` and `claude` is
+  overridable as today), and system programs such as `docker`, `make`, `bash`, `sh`, `python`, `gcc`, `ldd` and `chmod`. It never
+  names a program, recipe, script or tool that belongs to one repository: a task runner or its recipes, or that
+  repository's check, lint, format, spell-check or test commands. Those come from configuration (`SPEC-3.3.33`).
+
+- **SPEC-3.3.33**: A youtrack action (including `audit-run`) takes two repository commands: the check command, used by the
+  verification gate (`SPEC-3.3.20` through `SPEC-3.3.25`), the base-branch comparison (`SPEC-3.3.22`) and the prompt, and the install-hooks
+  command (`SPEC-3.3.4`). The action keys `native.youtrack.check_command_env` and
+  `native.youtrack.install_hooks_command_env` each name the environment variable that holds the command; the action
+  never holds the command itself, and no GUI field or `config.toml` key does either. When a key is absent the runner
+  reads `CLAUDE_RUN_CHECK_COMMAND` or `CLAUDE_RUN_INSTALL_HOOKS_COMMAND`. Neither command has a default value. The
+  value is one command line: the runner splits it with POSIX shell-word rules and runs it directly with the clone as
+  the working directory and no shell. A non-zero exit is a failure.
+
+- **SPEC-3.3.34**: A command with no `*_env` key whose default variable is unset is disabled, and the run says so:
+  the log, a run event and the tracker comment state that no check command is configured, and the runner never reports
+  that checks passed when no command ran. A disabled install-hooks command is skipped and logged at `info`, naming the
+  action and the issue key. A variable that is set but empty or unparsable stops the daemon at start, naming the
+  variable and the action.
+
+- **SPEC-3.3.35**: The runner does not probe for recipes or binaries first; it runs the command. When the program cannot
+  start (the operating system reports it as not found, not executable or in an invalid format), or when a `*_env` key
+  names an unset variable, the result is an incomplete configuration, not a check failure. The cause names the action,
+  the key or variable, the command and the operating-system cause, for example "Incomplete configuration:
+  `CLAUDE_RUN_CHECK_COMMAND` runs `make`, which was not found." It is logged at `error` naming the issue key, recorded as
+  a run event and posted in the tracker comment, and it is never recorded as a pass. For the verification gate the
+  attempt ends `Failed` and the PR stays a draft, as in `SPEC-3.3.21`. For install-hooks it is logged at `warn`, posted in
+  the tracker comment, and pickup continues. A command that starts and exits with any non-zero code, including 127, is
+  an ordinary failure with its output.
+
+- **SPEC-3.3.36**: The built-in prompt tells the agent to run `{{check_command}}`, rendered from the action's check
+  command, and omits that step when the check command is disabled. Step classification follows `SPEC-3.14.5`.
+
+- **SPEC-3.3.37**: Tests that exercise the gate, the hook install or the step classification set the command variables to
+  stub scripts in a temporary directory and need no task runner. Tests may use system programs such as `sh` and `chmod`.
 
 ### 3.4 Closed-issue summary action (`kind: closed-issue-summary`)
 
@@ -856,7 +893,7 @@ PR comment "/claude ..." -> webhook -> authorize -> claude session -> push withi
 7. **SPEC-3.10.8**: **Concurrency.** Cargo serializes builds on one target directory, so simultaneous runs of one repo take turns
    compiling; waiting is not a failure. Runs of different repos do not wait on each other.
 
-8. **SPEC-3.10.9**: **Scope.** Docker builds the agent starts through `just check-docker` run in the Docker-in-Docker sidecar with their
+8. **SPEC-3.10.9**: **Scope.** Docker builds the agent starts through the repository's own docker check run in the Docker-in-Docker sidecar with their
    own build cache (9). This requirement does not change them.
 
 9. **SPEC-3.10.10**: **Visibility.** A run's start log line names the `CARGO_TARGET_DIR` it was given. The Status page (4.3) lists each
@@ -1053,19 +1090,19 @@ PR comment "/claude ..." -> webhook -> authorize -> claude session -> push withi
    The `test-postgres` process (`SPEC-6.6.1`) times these two itself and appends them to the file named by
    `CLAUDE_RUN_STEP_SPANS_FILE`, which the runner sets on every `claude` invocation; the runner reads that file after
    the invocation and stores the rows, carved out of the derived steps. `hook_install` is recorded only when
-   `just install-hooks` ran. `conflict_resolution` is the `claude` pass of the bounded final-push conflict resolution
+   the install-hooks command ran. `conflict_resolution` is the `claude` pass of the bounded final-push conflict resolution
    (`SPEC-3.12.5`), and `ci_wait` is the one bounded CI status read `finalize` makes (`SPEC-3.3.8` through `SPEC-3.3.19`); a
    `ci_wait` lists as `CI remediation N` (`SPEC-3.15.1` through `SPEC-3.15.8`) only in the `ci-remediation` stage.
 
-4. **SPEC-3.14.5**: **Agent-run steps** (`coding`, `check`, `build`) are derived from the stream log (`SPEC-3.2.1` through `SPEC-3.2.13`): a Bash tool call
-   whose command is the repo's pre-commit, pre-push, check or verification recipe is a `check`, with `label`
-   `pre-commit`, `pre-push`, `check`, `verify` or `ad-hoc` (any other test or lint command the agent chose to run); a
-   build command is a `build`; the time between steps is `coding`. Classification uses the command text only and is
-   unit tested against recorded logs. A command that matches no rule is `other`, never silently `coding`.
+4. **SPEC-3.14.5**: **Agent-run steps** (`coding`, `check`) are derived from the stream log (`SPEC-3.2.1` through `SPEC-3.2.13`): a Bash tool call
+   whose command begins with the action's check command (`SPEC-3.3.33`) is a `check`, with `label` `check`; the time
+   between steps is `coding`. Classification uses the command text only and is unit tested against recorded logs.
+   A command that matches no rule is `other`, never silently `coding`, and no command is classified by recipe name
+   or tool name, so none is a `build`. With no check command configured, no step is a `check`.
 
-5. **SPEC-3.14.6**: **Check breakdown.** A `check` step carries sub-steps for each recipe stage the repo's recipe prints as a timed
+5. **SPEC-3.14.6**: **Check breakdown.** A `check` step carries sub-steps for each stage the check command prints as a timed
    boundary (for example `fmt`, `clippy`, `build`, `test`), each a row with `kind = check` and `label` set to the
-   stage. When the recipe prints no boundary, the check is one row and the report says its sub-steps are unknown.
+   stage. When the check command prints no boundary, the check is one row and the report says its sub-steps are unknown.
 
 6. **SPEC-3.14.7**: **No gaps.** The sum of an attempt's steps plus the explicit `unaccounted` remainder equals its wall time, and the
    remainder is stored, not dropped. A step that ends by kill or timeout is closed with `ok = false` at the kill time.
@@ -1100,11 +1137,11 @@ PR comment "/claude ..." -> webhook -> authorize -> claude session -> push withi
    empty cells.
 
 2. **SPEC-3.15.3**: `Type` is empty for a non-check row. For a `Checks N` row it is the check type(s) of the folded rows: the `label`
-   of the parent `check` or `gate` row (`pre-commit`, `pre-push`, `check`, `verify`, `ad-hoc`, or the gate command).
-   A recipe's per-stage sub-step rows (`fmt`, `clippy`, ...) do not add their own type. When one `Checks N` folds
+   of the parent `check` or `gate` row (`check`, or the gate command).
+   A check command's per-stage sub-step rows (`fmt`, `clippy`, ...) do not add their own type. When one `Checks N` folds
    rows of more than one type, the distinct types are joined with `, ` in order. A one-line legend under the table
-   states what the types mean: `pre-commit`, `pre-push`, `check` and `verify` are the repo's own recipes run by the
-   agent, `ad-hoc` is any other test or lint command the agent chose to run, and a gate command is run by the runner.
+   states what the types mean: `check` is the configured check command run by the agent, and a gate command is run by
+   the runner.
 
 3. **SPEC-3.15.4**: The row the current comment reports is marked `<-- This comment` in every time cell. Earlier rows show their
    times, later rows are listed with empty cells, so the table shows the whole expected path. The comment never edits
@@ -1121,7 +1158,7 @@ PR comment "/claude ..." -> webhook -> authorize -> claude session -> push withi
    | 4 | Checkpoint 2 |  | <-- This comment | <-- This comment | <-- This comment |
    | 5 | Checks 2 |  |  |  |  |
    | 6 | Final commit |  |  |  |  |
-   | 7 | Checks 3 | pre-push |  |  |  |
+   | 7 | Checks 3 | ./ci.sh |  |  |  |
    | 8 | Verdict |  |  |  |  |
    | 9 | PR ready |  |  |  |  |
    ```
@@ -1180,7 +1217,7 @@ PR comment "/claude ..." -> webhook -> authorize -> claude session -> push withi
    wrapped in a Markdown fenced code block (triple backticks, or more backticks when the text itself contains a run
    of three or more, so the text can never close the fence early), and it has every terminal escape sequence (ANSI
    colour/cursor codes) and control character other than newline and tab stripped first, since neither renders as
-   Markdown text. The SPEC-3.3.20 through SPEC-3.3.25 verification gate's own `just check` / `just pre-push` output never reaches a
+   Markdown text. The SPEC-3.3.20 through SPEC-3.3.25 verification gate's own output never reaches a
    comment at all; the comment names the failed command and links the stored output file (`SPEC-4.3.32` through `SPEC-4.3.37`), or, if
    storing it failed, names that failure instead of a broken link.
 
@@ -1753,8 +1790,7 @@ PR comment "/claude ..." -> webhook -> authorize -> claude session -> push withi
 - **SPEC-4.3.49**: **Time by kind.** Total, mean, median and 95th-percentile duration, and share of attempt wall time, per step kind,
   as a stacked bar per day. The `unaccounted` remainder is its own segment.
 
-- **SPEC-4.3.50**: **Checks.** Number of checks per attempt (mean and distribution); for each check label (`pre-commit`, `pre-push`,
-  `check`, `verify`, `ad-hoc`) the count, median and 95th-percentile duration, and total time; for each check
+- **SPEC-4.3.50**: **Checks.** Number of checks per attempt (mean and distribution); for each check label (`check` and each gate command) the count, median and 95th-percentile duration, and total time; for each check
   sub-step (`fmt`, `clippy`, `build`, `test`) the same. A check with unknown sub-steps is listed as such.
 
 - **SPEC-4.3.51**: **Coding versus building versus checking.** Per action, the split of wall time into `coding`, `build`, `check`,
@@ -3126,8 +3162,7 @@ implementation.
   mount is used. No port is published by default.
 
 - **SPEC-9.3.8**: `compose.yml` passes the same `RUNS_ON_*` image references the CI workflows resolve through `${{ vars.RUNS_ON_* }}`
-  into the app service as environment variables, so a `claude` session the daemon spawns (running `just check-docker` or
-  `just pre-commit` against the Docker-in-Docker sidecar) builds against the identical images CI uses instead of a
+  into the app service as environment variables, so a `claude` session the daemon spawns (running the repository's own docker checks against the Docker-in-Docker sidecar) builds against the identical images CI uses instead of a
   guessed tag.
 
 - **SPEC-9.3.9**: The app service defines no container healthcheck. Liveness is available from `GET /api/status` and the `status`
