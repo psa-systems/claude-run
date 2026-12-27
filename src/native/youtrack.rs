@@ -9611,6 +9611,28 @@ mod tests {
         }
     }
 
+    /// SPEC-3.3.35: exit 127 from a command that DID start (as opposed to a
+    /// spawn error, which never produces an exit code) is an ordinary gate
+    /// failure (`Output`), never the incomplete-configuration `Cause`.
+    #[test]
+    fn run_verification_gate_exit_127_from_a_started_command_is_an_ordinary_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("check.sh");
+        crate::testutil::write_stub(&script, "#!/usr/bin/env sh\nexit 127\n");
+        let gate = run_verification_gate(
+            dir.path(),
+            &action::ResolvedCommand::Command {
+                var: "MY_CHECK".to_string(),
+                words: vec![script.to_str().unwrap().to_string()],
+            },
+        );
+        assert_eq!(gate.command.as_deref(), Some(script.to_str().unwrap()));
+        match gate.failure {
+            Some(GateFailure::Output { code, .. }) => assert_eq!(code, Some(127)),
+            _ => panic!("expected an Output failure, not an incomplete-configuration Cause"),
+        }
+    }
+
     /// Acceptance criterion: the gate's full output is stored
     /// beside the attempt's stream log, creating the `streams/` directory
     /// first since nothing earlier in a claude-never-ran attempt necessarily
