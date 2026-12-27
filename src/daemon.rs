@@ -1399,6 +1399,17 @@ pub async fn scan_actions(pool: &DbPool, actions_dir: &Path) -> Result<()> {
                 }
             }
             Err(e) => {
+                // SPEC-3.3.34: a `check_command_env` / `install_hooks_command_env`
+                // variable that is set but empty or unparsable stops the daemon
+                // at start, naming the variable and the action, rather than
+                // being indexed as just another broken file that pickup skips.
+                if let crate::error::Error::ActionInvalidField { field, .. } = &e {
+                    if field == "native.youtrack.check_command_env"
+                        || field == "native.youtrack.install_hooks_command_env"
+                    {
+                        return Err(e);
+                    }
+                }
                 // Index the broken file too so the operator can see it.
                 let stem = path
                     .file_stem()
@@ -3752,7 +3763,7 @@ mod tests {
         // proves post was skipped (the transient path, not merely a passing
         // assertion on the return value).
         let post_marker = tmp.path().join("post-ran");
-        // `sh`, not `nu`: the `just pre-commit` image has no `nu` (see snippet.rs tests).
+        // `sh`, not `nu`: the runtime image has no `nu` (see snippet.rs tests).
         let raw = format!(
             "name: t\ninput:\n  command:\n    run: printf '[{{}}]'\n    shell: sh\nprompt:\n  run: echo hi\n  shell: sh\npost:\n  - run: touch '{}'\n    shell: sh\n",
             post_marker.display()
@@ -3793,9 +3804,10 @@ mod tests {
     /// `ActionKind`, alongside `youtrack`) must get step data too, not only
     /// the native `youtrack` handler's attempts. Runs a real scripted job
     /// through `run_action_inner` -> `job::process_job` with a stub claude
-    /// whose stream log contains one recognizable `just pre-push` Bash call,
-    /// then asserts the resulting `attempt_steps` rows cover the full
-    /// attempt wall time with a `check`/`pre-push` row among them.
+    /// whose stream log contains one Bash call, then asserts the resulting
+    /// `attempt_steps` rows cover the full attempt wall time with an
+    /// `other`/`other` row among them (a scripted action has no configured
+    /// check command, so no Bash call can ever classify as `check`).
     #[tokio::test]
     async fn a_scripted_job_records_attempt_steps_from_its_stream_log() {
         let tmp = tempfile::tempdir().unwrap();
@@ -3807,7 +3819,7 @@ mod tests {
         crate::testutil::write_stub(
             &stub,
             "#!/bin/sh\n\
-             printf '%s\\n' '{\"type\":\"assistant\",\"message\":{\"content\":[{\"type\":\"tool_use\",\"name\":\"Bash\",\"input\":{\"command\":\"just pre-push\"}}]}}'\n\
+             printf '%s\\n' '{\"type\":\"assistant\",\"message\":{\"content\":[{\"type\":\"tool_use\",\"name\":\"Bash\",\"input\":{\"command\":\"echo building\"}}]}}'\n\
              sleep 0.05\n\
              printf '%s\\n' '{\"type\":\"user\",\"message\":{\"content\":[]}}'\n\
              sleep 0.05\n\
@@ -3854,8 +3866,8 @@ mod tests {
 
         assert!(
             rows.iter()
-                .any(|(kind, label, _, _)| kind == "check" && label == "pre-push"),
-            "expected a check/pre-push row derived from the stream log: {rows:?}"
+                .any(|(kind, label, _, _)| kind == "other" && label == "other"),
+            "expected an other/other row derived from the stream log: {rows:?}"
         );
 
         let total: chrono::Duration = rows
@@ -3948,6 +3960,47 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(runs, 1, "run history is retained across a prune");
+    }
+
+    // SPEC-3.3.34: a `check_command_env` variable that is set but empty stops
+    // the daemon at start. `scan_actions` is the exact call `Daemon::run` makes
+    // at startup (via `?`), so an `Err` here is what propagates out of `run`
+    // and keeps the daemon from coming up, naming the variable and the action.
+    #[tokio::test]
+    async fn scan_actions_stops_on_an_invalid_check_command_env_variable() {
+        let _guard = crate::testutil::path_env_lock();
+        let prev = std::env::var("CLAUDE_TEST_DAEMON_CHECK_CMD").ok();
+        std::env::set_var("CLAUDE_TEST_DAEMON_CHECK_CMD", "");
+
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = paths_with_runtime(tmp.path());
+        let pool = crate::db::open_sqlite(&paths.state_db()).await.unwrap();
+        let actions_dir = tmp.path().join("actions");
+        std::fs::create_dir_all(&actions_dir).unwrap();
+        std::fs::write(
+            actions_dir.join("yt.yml"),
+            "name: yt\nkind: youtrack\nnative:\n  youtrack:\n    check_command_env: CLAUDE_TEST_DAEMON_CHECK_CMD\n",
+        )
+        .unwrap();
+
+        let err = scan_actions(&pool, &actions_dir).await.unwrap_err();
+
+        match prev {
+            Some(v) => std::env::set_var("CLAUDE_TEST_DAEMON_CHECK_CMD", v),
+            None => std::env::remove_var("CLAUDE_TEST_DAEMON_CHECK_CMD"),
+        }
+
+        assert!(
+            matches!(&err, crate::error::Error::ActionInvalidField { name, field, reason, .. }
+                if name == "yt"
+                    && field == "native.youtrack.check_command_env"
+                    && reason.contains("CLAUDE_TEST_DAEMON_CHECK_CMD")),
+            "got {err:?}"
+        );
+        assert!(
+            state::action_index_list(&pool).await.unwrap().is_empty(),
+            "the action is never indexed; the scan bails out before indexing it"
+        );
     }
 
     // An on-disk YAML claiming EITHER reserved synthetic

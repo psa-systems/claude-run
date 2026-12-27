@@ -4269,6 +4269,14 @@ struct YoutrackEditForm {
     /// (`native.youtrack.install_hooks`). Present ("on") when checked;
     /// absent means the box was unchecked (`false`).
     yt_install_hooks: Option<String>,
+    /// SPEC-4.3.81: name of the environment variable holding the repo's
+    /// check command (`native.youtrack.check_command_env`). Blank unsets the
+    /// key, falling back to `CLAUDE_RUN_CHECK_COMMAND`.
+    yt_check_command_env: String,
+    /// SPEC-4.3.81: name of the environment variable holding the repo's
+    /// install-hooks command (`native.youtrack.install_hooks_command_env`).
+    /// Blank unsets the key, falling back to `CLAUDE_RUN_INSTALL_HOOKS_COMMAND`.
+    yt_install_hooks_command_env: String,
 }
 
 impl YoutrackEditForm {
@@ -4516,6 +4524,8 @@ fn action_to_youtrack_form(a: &Action) -> Option<YoutrackEditForm> {
         state_delivery_blocked: s(&yt.youtrack.states.delivery_blocked),
         tags_needs_info: yt.youtrack.tags.needs_info.clone(),
         yt_install_hooks: yt.youtrack.install_hooks.then(|| "on".to_string()),
+        yt_check_command_env: s(&yt.youtrack.check_command_env),
+        yt_install_hooks_command_env: s(&yt.youtrack.install_hooks_command_env),
     })
 }
 
@@ -4734,6 +4744,10 @@ fn youtrack_form_to_yaml(
     // Install the repo's git hooks on the clone. The form always sets this
     // explicitly from the checkbox state, matching automerge/dependencies.
     youtrack.install_hooks = form.is_install_hooks();
+    // SPEC-3.3.33: the two repository-command variable names. Blank unsets
+    // the key, falling back to the action's default env var (SPEC-3.3.34).
+    youtrack.check_command_env = opt(&form.yt_check_command_env);
+    youtrack.install_hooks_command_env = opt(&form.yt_install_hooks_command_env);
     // Privacy options (SPEC-3.3.6): a blank select leaves that option at its block default.
     let tri = |label: &str, raw: &str| parse_optional_bool(label, raw);
     youtrack.privacy = crate::action::Privacy {
@@ -13032,6 +13046,49 @@ mod tests {
                 panic!("expected youtrack native config");
             };
             assert!(yt.youtrack.install_hooks);
+        }
+
+        #[test]
+        fn check_command_env_keys_round_trip_as_variable_names() {
+            // Setting both variable-name fields saves them verbatim, and a
+            // reload of the saved action shows the same values back in the
+            // form (SPEC-3.3.32 through SPEC-3.3.34).
+            let mut f = super::super::youtrack_form_defaults();
+            f.name = "yt".to_string();
+            f.yt_check_command_env = "REPO_CHECK".to_string();
+            f.yt_install_hooks_command_env = "REPO_HOOKS".to_string();
+            let yaml = youtrack_form_to_yaml(empty_base(), &f).unwrap();
+            let loaded = crate::action::validate_str(&yaml, "<test>").unwrap();
+            let reloaded = action_to_youtrack_form(&loaded.action).unwrap();
+            assert_eq!(reloaded.yt_check_command_env, "REPO_CHECK");
+            assert_eq!(reloaded.yt_install_hooks_command_env, "REPO_HOOKS");
+            let crate::action::NativeConfig::Youtrack(yt) = loaded.action.native.unwrap() else {
+                panic!("expected youtrack native config");
+            };
+            assert_eq!(yt.youtrack.check_command_env.as_deref(), Some("REPO_CHECK"));
+            assert_eq!(
+                yt.youtrack.install_hooks_command_env.as_deref(),
+                Some("REPO_HOOKS")
+            );
+        }
+
+        #[test]
+        fn blank_check_command_env_keys_omit_both_from_the_saved_yaml() {
+            // Blank fields save with neither key present, matching the
+            // default (unset, falling back to the default env var names).
+            let mut f = super::super::youtrack_form_defaults();
+            f.name = "yt".to_string();
+            assert_eq!(f.yt_check_command_env, "");
+            assert_eq!(f.yt_install_hooks_command_env, "");
+            let yaml = youtrack_form_to_yaml(empty_base(), &f).unwrap();
+            assert!(!yaml.contains("check_command_env"));
+            assert!(!yaml.contains("install_hooks_command_env"));
+            let loaded = crate::action::validate_str(&yaml, "<test>").unwrap();
+            let crate::action::NativeConfig::Youtrack(yt) = loaded.action.native.unwrap() else {
+                panic!("expected youtrack native config");
+            };
+            assert!(yt.youtrack.check_command_env.is_none());
+            assert!(yt.youtrack.install_hooks_command_env.is_none());
         }
 
         #[test]

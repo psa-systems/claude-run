@@ -453,6 +453,7 @@ async fn run_youtrack(ctx: NativeContext<'_>) -> Result<()> {
                     pool: pool.clone(),
                     run_id,
                     action_name: action.name.clone(),
+                    src: src.clone(),
                 }));
             if let Err(e) = state::run_inflight_add(&pool, run_id, &job.key, &inflight_ckey).await {
                 warn!(error = %e, "run_inflight_add failed (non-fatal)");
@@ -2519,12 +2520,19 @@ async fn process_job(
         // The clone, checkpoint and review rows are already stored
         // and loaded above; only the derived steps are still to add.
         if let Some((log_path, invoke_start, invoke_end)) = claude_span.as_ref() {
-            match crate::attempt_steps::derive_claude_steps(log_path, *invoke_start, *invoke_end) {
+            let resolved_check = src.resolve_check_command(|k| std::env::var(k).ok());
+            let check_command = resolved_check.display();
+            match crate::attempt_steps::derive_claude_steps(
+                log_path,
+                *invoke_start,
+                *invoke_end,
+                check_command.as_deref(),
+            ) {
                 Ok(steps) => {
                     let (pg_steps, holes) =
                         child_postgres_steps(log_path, &checkpoint_spans, &action.name, key);
                     for step in crate::attempt_steps::carve_steps(steps, &holes) {
-                        push_row(step.kind.as_str(), step.label, step.start, step.end, true);
+                        push_row(step.kind.as_str(), &step.label, step.start, step.end, true);
                     }
                     for pg in &pg_steps {
                         push_row(pg.kind.as_str(), pg.kind.as_str(), pg.start, pg.end, pg.ok);
@@ -2579,9 +2587,9 @@ async fn process_job(
     // it fails.
     let gate_output_path =
         ClaudeInvoker::gate_output_path(&paths.logs_dir(), &action.name, key, attempts + 1);
-    let gate_event_sink = |message: &str| {
+    let gate_event_sink = |level: &str, message: &str| {
         let event = state::InputEvent {
-            level: "error".to_string(),
+            level: level.to_string(),
             context: Some(key.to_string()),
             message: message.to_string(),
         };
@@ -2886,7 +2894,14 @@ async fn process_job(
     } else {
         let mut recorder = recorder.lock().await;
         if let Some((log_path, invoke_start, invoke_end)) = claude_span.as_ref() {
-            match crate::attempt_steps::derive_claude_steps(log_path, *invoke_start, *invoke_end) {
+            let resolved_check = src.resolve_check_command(|k| std::env::var(k).ok());
+            let check_command = resolved_check.display();
+            match crate::attempt_steps::derive_claude_steps(
+                log_path,
+                *invoke_start,
+                *invoke_end,
+                check_command.as_deref(),
+            ) {
                 Ok(steps) => {
                     // SPEC-3.14.4: the Postgres steps `test-postgres` timed
                     // itself, carved out of the derived steps.
@@ -2897,7 +2912,7 @@ async fn process_job(
                             .record(
                                 stage,
                                 step.kind,
-                                step.label,
+                                &step.label,
                                 step.start,
                                 step.end,
                                 true,
@@ -3992,8 +4007,9 @@ fn run_pre(
         chrono::DateTime<chrono::Utc>,
         bool,
     )>,
-    // SPEC-3.14.1 through SPEC-3.14.9: the `hook_install` step, set only when `just install-hooks`
-    // actually ran (no recipe, no `just`, or `install_hooks: false` is no step).
+    // SPEC-3.14.1 through SPEC-3.14.9: the `hook_install` step, set only when the
+    // configured install-hooks command actually ran (disabled or
+    // `install_hooks: false` is no step).
     hook_timing: &mut Option<(
         chrono::DateTime<chrono::Utc>,
         chrono::DateTime<chrono::Utc>,
@@ -4020,9 +4036,30 @@ fn run_pre(
     *clone_timing = Some((clone_start, clone_end, clone_result.is_ok()));
     clone_result.map_err(|e| format!("git clone: {e}"))?;
     if src.install_hooks {
+        let resolved = src.resolve_install_hooks_command(|k| std::env::var(k).ok());
         let hook_start = chrono::Utc::now();
-        if let Some(ok) = install_hooks(workdir) {
-            *hook_timing = Some((hook_start, chrono::Utc::now(), ok));
+        match install_hooks(workdir, &resolved) {
+            None => {
+                info!(
+                    action = action_name,
+                    key = %job.key,
+                    "no install-hooks command is configured; skipping repo git hook install"
+                );
+            }
+            Some(InstallHooksOutcome::Ran(ok)) => {
+                *hook_timing = Some((hook_start, chrono::Utc::now(), ok));
+            }
+            Some(InstallHooksOutcome::IncompleteConfig(cause)) => {
+                warn!(
+                    action = action_name,
+                    key = %job.key,
+                    cause = %cause,
+                    "install-hooks command has an incomplete configuration; continuing without local pre-commit hook"
+                );
+                if let Err(e) = backend.comment(&job.key, &cause) {
+                    error!(action = action_name, key = %job.key, error = %e, "posting the install-hooks incomplete-configuration comment failed (continuing)");
+                }
+            }
         }
     } else {
         info!(
@@ -4034,68 +4071,74 @@ fn run_pre(
     Ok(())
 }
 
-/// SPEC-3.3.1 through SPEC-3.3.25: "install the repo's own git hooks (`just install-hooks`, when
-/// the clone has that recipe) ... best-effort: a repo with no
-/// `install-hooks` recipe, or a host without `just`, is left unchanged and
+/// SPEC-3.3.4, SPEC-3.3.33 through SPEC-3.3.35: the outcome of a real attempt
+/// to run the resolved install-hooks command, for the caller to time and log.
+/// `None` from [`install_hooks`] itself (not this enum) means the command is
+/// disabled and nothing was attempted.
+#[derive(Debug, PartialEq, Eq)]
+enum InstallHooksOutcome {
+    /// The command started and ran to completion; `bool` is its success.
+    Ran(bool),
+    /// SPEC-3.3.35: the command could not even start (an unset `*_env`
+    /// variable, or the resolved program itself could not be spawned).
+    IncompleteConfig(String),
+}
+
+/// SPEC-3.3.4, SPEC-3.3.33 through SPEC-3.3.35: "install the repo's own git hooks (the
+/// configured install-hooks command, when one is configured) ... best-effort:
+/// a disabled command, or one that cannot start, is left unchanged and
 /// pickup continues."
 ///
 /// Install the repo's git hooks on a fresh clone so a
 /// commit or push that fails the repo's local checks is blocked locally instead of only
-/// being caught by CI. Detects a `just
-/// install-hooks` recipe and, when present, runs it; the recipe is idempotent
-/// (it rewrites `.git/hooks/pre-commit`, `.git/hooks/commit-msg` and
-/// `.git/hooks/pre-push`), so running it on every clone is safe.
+/// being caught by CI. Runs the resolved install-hooks command with no probe
+/// (SPEC-3.3.35): the command is expected to be idempotent (rewriting
+/// `.git/hooks/pre-commit`, `.git/hooks/commit-msg` and `.git/hooks/pre-push`
+/// is the usual shape), so running it on every clone is safe.
 ///
 /// Non-fatal by contract: this is an additional local backstop, not a hard
-/// gate. A repo with no `install-hooks` recipe, or a host without `just`, is
-/// left unchanged and the bootstrap continues - failing the job here would be
-/// strictly worse than the CI-only status quo.
+/// gate. A disabled command, or one that cannot start, is left unchanged and
+/// the bootstrap continues - failing the job here would be strictly worse
+/// than the CI-only status quo.
 ///
-/// Returns `Some(ok)` when `just install-hooks` was run (`ok` is its success)
-/// and `None` when there was nothing to run, so the caller times only a real
-/// install (SPEC-3.14.4).
-fn install_hooks(workdir: &Path) -> Option<bool> {
-    // `just --show <recipe>` exits non-zero when the recipe (or the justfile
-    // itself) is absent, so it doubles as the presence probe with no output
-    // parsing. A spawn error means `just` is not installed: nothing to do.
-    match Command::new("just")
-        .current_dir(workdir)
-        .arg("--show")
-        .arg("install-hooks")
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-    {
-        Ok(s) if s.success() => {}
-        Ok(_) => return None, // no install-hooks recipe; leave the clone unchanged
-        Err(e) => {
-            info!(error = %e, "just not available; skipping pre-commit hook install");
-            return None;
+/// Returns `Some(outcome)` when the command was disabled is `None`, so the
+/// caller times only a real attempt (SPEC-3.14.4).
+fn install_hooks(
+    workdir: &Path,
+    resolved: &action::ResolvedCommand,
+) -> Option<InstallHooksOutcome> {
+    let words = match resolved {
+        action::ResolvedCommand::Disabled => return None,
+        action::ResolvedCommand::UnsetVar { .. } | action::ResolvedCommand::Invalid { .. } => {
+            return Some(InstallHooksOutcome::IncompleteConfig(
+                resolved
+                    .incomplete_configuration_cause("install_hooks_command_env", None)
+                    .unwrap_or_default(),
+            ));
         }
-    }
-    match Command::new("just")
+        action::ResolvedCommand::Command { words, .. } => words,
+    };
+    match Command::new(&words[0])
+        .args(&words[1..])
         .current_dir(workdir)
-        .arg("install-hooks")
         .status()
     {
         Ok(s) if s.success() => {
             info!("installed repo pre-commit hook on fresh clone");
-            Some(true)
+            Some(InstallHooksOutcome::Ran(true))
         }
         Ok(s) => {
             warn!(
                 code = s.code(),
-                "just install-hooks failed; continuing without local pre-commit hook"
+                "install-hooks command failed; continuing without local pre-commit hook"
             );
-            Some(false)
+            Some(InstallHooksOutcome::Ran(false))
         }
-        Err(e) => {
-            warn!(
-                error = %e,
-                "running just install-hooks failed; continuing without local pre-commit hook"
-            );
-            Some(false)
-        }
+        Err(e) => Some(InstallHooksOutcome::IncompleteConfig(
+            resolved
+                .incomplete_configuration_cause("install_hooks_command_env", Some(&e))
+                .unwrap_or_default(),
+        )),
     }
 }
 
@@ -4103,7 +4146,7 @@ fn install_hooks(workdir: &Path) -> Option<bool> {
 /// captured output, or a cause naming why the command could not even start.
 /// The two are rendered differently in a comment: `Output` is never posted
 /// (it is stored with the run instead; a reader does not need
-/// `just check`'s full report pasted into the issue), while `Cause` (an io
+/// the check command's full report pasted into the issue), while `Cause` (an io
 /// error from trying to spawn the command at all) is a short, non-output
 /// reason that stays visible, fenced.
 ///
@@ -4121,29 +4164,33 @@ enum GateFailure {
     Cause(String),
 }
 
-/// SPEC-3.3.20 through SPEC-3.3.25: what the runner's own re-run of the repository's pre-push
-/// checks found, before any success outcome is recorded. `command` is the
-/// recipe the runner actually invoked (`"pre-push"` or `"check"`), or
-/// `None` when the clone has neither and the gate ran nothing. `failure`
+/// SPEC-3.3.20 through SPEC-3.3.25: what the runner's own re-run of the repository's check
+/// command found, before any success outcome is recorded. `command` is the
+/// resolved command line the runner actually invoked, or
+/// `None` when the check command is disabled and the gate ran nothing. `failure`
 /// carries the redacted, bounded combined stdout/stderr of a non-zero exit
 /// as [`GateFailure::Output`], or the reason the command never ran as
-/// [`GateFailure::Cause`]; `None` means the chosen recipe passed, or there
-/// was no recipe to run.
+/// [`GateFailure::Cause`]; `None` means the command passed, or there
+/// was no command to run.
 struct GateResult {
-    command: Option<&'static str>,
+    command: Option<String>,
+    /// The same command's POSIX shell words, for [`run_gate_on_base_branch`]
+    /// to re-run with no shell; `None` exactly when `command` is `None`.
+    words: Option<Vec<String>>,
     failure: Option<GateFailure>,
-    /// SPEC-3.14.1 through SPEC-3.14.9: when the recipe ran, its timing and timed stage spans, for
+    /// SPEC-3.14.1 through SPEC-3.14.9: when the command ran, its timing and timed stage spans, for
     /// the caller to hand to the step sink.
     timing: Option<crate::attempt_steps::GateTiming>,
 }
 
-/// Run `just <recipe>` in `workdir`, stamping each stdout line with its
-/// arrival time so the recipe's stage banners can be timed (SPEC-3.14.6).
-/// Returns the exit status, the full stdout and stderr, and the timed stdout
-/// lines. A reader thread that fails is an error, never a silently short log.
+/// Run `words` (already POSIX shell-word split, no shell) in `workdir`,
+/// stamping each stdout line with its arrival time so the command's stage
+/// banners can be timed (SPEC-3.14.6). Returns the exit status, the full
+/// stdout and stderr, and the timed stdout lines. A reader thread that fails
+/// is an error, never a silently short log.
 fn run_recipe_timed(
     workdir: &Path,
-    recipe: &str,
+    words: &[String],
 ) -> std::io::Result<(
     std::process::ExitStatus,
     String,
@@ -4151,9 +4198,9 @@ fn run_recipe_timed(
     Vec<crate::attempt_steps::TimedLine>,
 )> {
     use std::io::Read;
-    let mut child = Command::new("just")
+    let mut child = Command::new(&words[0])
+        .args(&words[1..])
         .current_dir(workdir)
-        .arg(recipe)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -4193,61 +4240,71 @@ fn run_recipe_timed(
     Ok((status, out_text, err_text, timed))
 }
 
-/// SPEC-3.3.20 through SPEC-3.3.25 "Verification gate": re-run the repository's own pre-push
-/// entrypoint in the clone before the runner records an attempt as
-/// successful, rather than trusting the agent's own report that checks
-/// passed (the gap that let two runs report passing checks while the
-/// repo's `pre-push` hook actually failed `cargo test --lib`). Tries `just
-/// pre-push`, then `just check`; mirrors `install_hooks`'s `just --show`
-/// presence probe, so a clone with neither recipe (or a host with no `just`)
-/// runs no command and is reported as such, never as a passed check.
-fn run_verification_gate(workdir: &Path) -> GateResult {
-    for recipe in ["pre-push", "check"] {
-        let probe = Command::new("just")
-            .current_dir(workdir)
-            .arg("--show")
-            .arg(recipe)
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
-        if !matches!(probe, Ok(s) if s.success()) {
-            continue;
-        }
-        let start = chrono::Utc::now();
-        let ran = run_recipe_timed(workdir, recipe);
-        let end = chrono::Utc::now();
-        return match ran {
-            Ok((status, stdout, stderr, timed)) => {
-                let timing = crate::attempt_steps::GateTiming {
-                    command: recipe,
-                    start,
-                    end,
-                    ok: status.success(),
-                    stages: crate::attempt_steps::stage_spans(&timed, end),
-                };
-                GateResult {
-                    command: Some(recipe),
-                    failure: (!status.success()).then(|| GateFailure::Output {
-                        stdout,
-                        stderr,
-                        code: status.code(),
-                    }),
-                    timing: Some(timing),
-                }
-            }
-            Err(e) => GateResult {
-                command: Some(recipe),
-                failure: Some(GateFailure::Cause(format!(
-                    "running `just {recipe}` failed: {e}"
-                ))),
+/// SPEC-3.3.20 through SPEC-3.3.25, SPEC-3.3.33 through SPEC-3.3.35 "Verification gate":
+/// re-run the repository's own resolved check command in the clone before the
+/// runner records an attempt as successful, rather than trusting the agent's
+/// own report that checks passed (the gap that let two runs report passing
+/// checks while the repo's own pre-push check actually failed `cargo test
+/// --lib`). Runs the resolved command with no probe (SPEC-3.3.35): a disabled
+/// command runs nothing and is reported as such, never as a passed check.
+fn run_verification_gate(workdir: &Path, resolved: &action::ResolvedCommand) -> GateResult {
+    let words = match resolved {
+        action::ResolvedCommand::Disabled => {
+            return GateResult {
+                command: None,
+                words: None,
+                failure: None,
                 timing: None,
-            },
-        };
-    }
-    GateResult {
-        command: None,
-        failure: None,
-        timing: None,
+            };
+        }
+        action::ResolvedCommand::UnsetVar { .. } | action::ResolvedCommand::Invalid { .. } => {
+            return GateResult {
+                command: None,
+                words: None,
+                failure: Some(GateFailure::Cause(
+                    resolved
+                        .incomplete_configuration_cause("check_command_env", None)
+                        .unwrap_or_default(),
+                )),
+                timing: None,
+            };
+        }
+        action::ResolvedCommand::Command { words, .. } => words,
+    };
+    let display = resolved.display().unwrap_or_default();
+    let start = chrono::Utc::now();
+    let ran = run_recipe_timed(workdir, words);
+    let end = chrono::Utc::now();
+    match ran {
+        Ok((status, stdout, stderr, timed)) => {
+            let timing = crate::attempt_steps::GateTiming {
+                command: display.clone(),
+                start,
+                end,
+                ok: status.success(),
+                stages: crate::attempt_steps::stage_spans(&timed, end),
+            };
+            GateResult {
+                command: Some(display),
+                words: Some(words.clone()),
+                failure: (!status.success()).then(|| GateFailure::Output {
+                    stdout,
+                    stderr,
+                    code: status.code(),
+                }),
+                timing: Some(timing),
+            }
+        }
+        Err(e) => GateResult {
+            command: Some(display),
+            words: Some(words.clone()),
+            failure: Some(GateFailure::Cause(
+                resolved
+                    .incomplete_configuration_cause("check_command_env", Some(&e))
+                    .unwrap_or_default(),
+            )),
+            timing: None,
+        },
     }
 }
 
@@ -4269,13 +4326,14 @@ struct BaseGateCheck {
     output: Option<(String, String)>,
 }
 
-/// SPEC-3.3.22: re-run `command` once more against the base branch
-/// tip, in a separate `git worktree` off this same clone (so the base
-/// branch's own history is used, never this attempt's branch), to tell a
-/// failure this attempt introduced apart from one the base branch already
-/// has. Only called for a [`GateFailure::Output`]; a gate that never ran
-/// (`GateFailure::Cause`) has nothing to compare.
-fn run_gate_on_base_branch(workdir: &Path, command: &str) -> BaseGateCheck {
+/// SPEC-3.3.22, SPEC-3.3.35: re-run the resolved check command (`words`) once
+/// more against the base branch tip, in a separate `git worktree` off this
+/// same clone (so the base branch's own history is used, never this
+/// attempt's branch), to tell a failure this attempt introduced apart from
+/// one the base branch already has. No probe: the command is run directly,
+/// as the gate itself does. Only called for a [`GateFailure::Output`]; a
+/// gate that never ran (`GateFailure::Cause`) has nothing to compare.
+fn run_gate_on_base_branch(workdir: &Path, words: &[String]) -> BaseGateCheck {
     let base_ref = match Command::new("git")
         .current_dir(workdir)
         .args(["rev-parse", "--abbrev-ref", "origin/HEAD"])
@@ -4348,28 +4406,7 @@ fn run_gate_on_base_branch(workdir: &Path, command: &str) -> BaseGateCheck {
             }
         }
     }
-    let probe = Command::new("just")
-        .current_dir(tmp.path())
-        .arg("--show")
-        .arg(command)
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status();
-    if !matches!(probe, Ok(s) if s.success()) {
-        let _ = Command::new("git")
-            .current_dir(workdir)
-            .args(["worktree", "remove", "--force"])
-            .arg(tmp.path())
-            .status();
-        return BaseGateCheck {
-            base_branch,
-            result: BaseGateResult::CouldNotRun(format!(
-                "the base branch has no `{command}` recipe"
-            )),
-            output: None,
-        };
-    }
-    let ran = run_recipe_timed(tmp.path(), command);
+    let ran = run_recipe_timed(tmp.path(), words);
     let _ = Command::new("git")
         .current_dir(workdir)
         .args(["worktree", "remove", "--force"])
@@ -4388,7 +4425,7 @@ fn run_gate_on_base_branch(workdir: &Path, command: &str) -> BaseGateCheck {
         Err(e) => BaseGateCheck {
             base_branch,
             result: BaseGateResult::CouldNotRun(format!(
-                "running `just {command}` on the base branch failed: {e}"
+                "running the check command on the base branch failed: {e}"
             )),
             output: None,
         },
@@ -4524,7 +4561,7 @@ fn store_gate_output_and_note(
     key: &str,
     attempt: u32,
     command: &str,
-    record_gate_event: &dyn Fn(&str),
+    record_gate_event: &dyn Fn(&str, &str),
     base_check: Option<&BaseGateCheck>,
 ) -> Option<String> {
     let GateFailure::Output { stdout, stderr, .. } = output else {
@@ -4540,16 +4577,22 @@ fn store_gate_output_and_note(
             Ok(()) => {
                 let link = gate_output_link_text(public_url, run_id, key, attempt);
                 info!(key = %key, command, gate_output = %gate_output_path.display(), "SPEC-3.3.20 through SPEC-3.3.25 verification gate failed; full output stored");
-                record_gate_event(&format!(
-                    "SPEC-3.3.20 through SPEC-3.3.25 verification gate failed (`just {command}`); full output: {link}"
-                ));
+                record_gate_event(
+                    "error",
+                    &format!(
+                        "SPEC-3.3.20 through SPEC-3.3.25 verification gate failed (`{command}`); full output: {link}"
+                    ),
+                );
                 format!("the full output is at {link}")
             }
             Err(e) => {
                 error!(key = %key, command, gate_output = %gate_output_path.display(), error = %e, "storing the SPEC-3.3.20 through SPEC-3.3.25 gate output failed");
-                record_gate_event(&format!(
-                "SPEC-3.3.20 through SPEC-3.3.25 verification gate failed (`just {command}`); storing its output failed: {e}"
-            ));
+                record_gate_event(
+                    "error",
+                    &format!(
+                        "SPEC-3.3.20 through SPEC-3.3.25 verification gate failed (`{command}`); storing its output failed: {e}"
+                    ),
+                );
                 format!("storing it failed: {e}")
             }
         },
@@ -4717,12 +4760,12 @@ pub(crate) fn default_youtrack_prompt() -> String {
         "2. If any acceptance criterion depends on another issue, repo, endpoint, or symbol, verify that dependency exists in the source of truth NOW, before writing code: read the actual file, query the endpoint, or grep for the symbol on the current default branch. Do NOT trust another issue's Done or Resolved state - an issue marked Done may not have shipped its code. If the depended-on artifact is missing or contradicts this issue, take the blocker path below instead of building against it.",
         "3. If {{existing_branch}} is empty, create a feature branch off the default branch (name it for the change, e.g. 'fix/...', 'feat/...', 'chore/...'). If {{existing_branch}} is NOT empty, that branch is already checked out here with its open PR at {{existing_pr_url}}: this issue was re-queued onto its own existing PR, so run 'yt issue inspect {{key}}' and read the newest comments for what needs fixing, ALSO read that PR's own comments (a prior timed-out run may have left one explaining what it salvaged and why, e.g. a draft PR opened from uncommitted work at kill time, or a separate fresh-context review session may have left one listing findings that kept the PR a draft), then fix it on this SAME branch - do not create another branch or PR. Either way, do ALL work on that branch and leave it checked out as HEAD when you stop. Never run 'git checkout main' / 'git switch main' or otherwise move HEAD off the feature branch: the runner opens the PR from whatever branch is checked out, so switching back to 'main' strands your work on the unpushed branch and produces an empty PR.",
         "4. Make the minimum change required to satisfy the acceptance criteria, in coherent layers (for example schema, model, API, UI, docs). After each layer, make a local commit with a plain commit message describing only the change itself, so a kill leaves committed progress instead of none; the final commit still carries the full PR-description format from step 7 and stays the branch tip. The runner pushes your commits as WIP checkpoints automatically every 60 seconds while you work, from whatever feature branch is checked out, and opens a draft PR from the first one - this is not something you do, and a checkpoint landing is not a stopping point or a reason to wrap up early; keep working exactly as step 1 describes until you are done, blocked, or killed. Because of those checkpoint pushes, a commit on this branch may already be on the remote before you notice a mistake in it: never run 'git reset', 'git commit --amend', 'git rebase', 'git filter-branch', or any force push on this branch to fix it - any of those rewrites history the runner has already published and orphans the checkpoint. Fix a mistake, including a wrong commit message, with a new commit on top instead.",
-        "5. Test discipline: while iterating, run only the targeted tests for the code you just changed (the repo's single-test or single-binary form), not the full suite. When the repo has a 'pre-push' recipe (for example 'just pre-push'), run it exactly once, after formatting and lint are clean and the work is complete, and do NOT also run 'just check', 'cargo test', 'cargo clippy', or any other suite, linter, or type check that the 'pre-push' recipe, the repo's git hooks, or CI already run: the full build, clippy, and test run belongs to CI. When there is no 'pre-push' recipe, fall back to running the repo's full check suite ('just check', else the repo's documented checks) exactly once, after formatting and lint are clean and the work is complete. Never re-run a long command only to read its output again: capture it to a file outside {{workdir}} the first time and read the file. If a long command fails in a way that needs a fix, re-run only what failed until it is green, then run the full check suite once more. HARD RULE: run every long command in the FOREGROUND and wait for it inline. Do NOT background a build, check, or watch and poll/wait on it across turns. Leave NO background task running when you end your turn: any lingering background process keeps the run's process group alive and will get the whole run timeout-killed (exit 124) even after the functional work is complete - that is what blew the run timeout previously. Kill or wait out every spawned background job before you stop. This is enforced, not just requested: the runner starts every session with background tasks disabled and the 'Monitor' / 'ScheduleWakeup' tools disallowed, so a turn that ends still waiting on either is never finalized as a success. The `Bash` tool itself kills a foreground command at its own timeout, so pass an explicit `timeout` for a command you know will run long. A timeout kill (exit 143, \"Command timed out\") means the command was interrupted, not that it failed or passed: never re-run it identical, raise the `timeout` or run only the part that was cut off. The runner itself re-runs the repository's own pre-push entrypoint (`just pre-push`, else `just check`) in the clone after this attempt finishes and before recording it as successful (SPEC-3.3.20 through SPEC-3.3.25): it does not trust this report, so the '## Verification' section in your final commit must name the exact command you ran and, when a 'pre-push' recipe exists, say the full build, clippy, and test run is left to CI; a failing check still needs fixing here rather than left for the gate to catch.",
+        "5. Test discipline: while iterating, run only the targeted tests for the code you just changed (the repo's single-test or single-binary form), not the full suite. {{check_command_clause}} Never re-run a long command only to read its output again: capture it to a file outside {{workdir}} the first time and read the file. If a long command fails in a way that needs a fix, re-run only what failed until it is green, then run it once more. HARD RULE: run every long command in the FOREGROUND and wait for it inline. Do NOT background a build, check, or watch and poll/wait on it across turns. Leave NO background task running when you end your turn: any lingering background process keeps the run's process group alive and will get the whole run timeout-killed (exit 124) even after the functional work is complete - that is what blew the run timeout previously. Kill or wait out every spawned background job before you stop. This is enforced, not just requested: the runner starts every session with background tasks disabled and the 'Monitor' / 'ScheduleWakeup' tools disallowed, so a turn that ends still waiting on either is never finalized as a success. The `Bash` tool itself kills a foreground command at its own timeout, so pass an explicit `timeout` for a command you know will run long. A timeout kill (exit 143, \"Command timed out\") means the command was interrupted, not that it failed or passed: never re-run it identical, raise the `timeout` or run only the part that was cut off. {{check_command_rerun_note}}",
         "6. Immediately before your final commit, re-run 'yt issue inspect {{key}}' and compare its description, acceptance criteria, and every comment against what step 1 (or step 3's resume read) showed. If nothing changed, continue to the commit. If anything changed, treat the latest text as authoritative: make the additional changes it requires, re-run the step 5 command to green, and only then commit. If you already made a commit before reaching this step, this re-read still happens before the LAST commit: any further commits made after it are the final ones. If the new text makes the work unsafe, contradictory, or ambiguous, take the blocker path below instead of committing.",
         "7. The runner uses this commit's SUBJECT as the PR title and its body as the PR description (if you make more than one commit, the LAST commit carries both, since the runner reads only the branch tip). The subject is a SEPARATE line from the body, not the body's first heading: write one short imperative line (about 72 characters or fewer, no leading '#', not a Markdown heading like '## Summary') that names the change itself, e.g. 'Fix the off-by-one in the retry budget'; confirm it with 'git log -1 --format=%s' before you stop - if that prints a Markdown heading, a bare issue reference, or anything else that is not a one-line summary of the change, the commit is wrong and the runner will refuse to open the PR from it. The body (what 'git log -1 --format=%b' prints) is the PR description; it joins any hard-wrapped prose lines back together before posting it, but do not rely on that, write it in exactly this format, in order: (a) '## Before this PR is merged' as the FIRST section, but ONLY when the change has a human prerequisite for merging (a secret, a grant, a deploy step, a dependency PR) - name the exact action, identifier and owner; omit the section entirely when there is none, no empty heading and no 'None'. (b) The description of the change under Markdown ATX headings, in order '## Summary', then '## Changes', then '## Verification'; omit a section with nothing to say rather than leaving it empty. The '## Verification' section names the exact command you actually ran in step 5, never a different or heavier one, and says the full build, clippy, and test run is left to CI (`SPEC-3.3.23`). (c) Every paragraph and every list item on ONE line, however long - newlines only between paragraphs, between list items, and inside fenced code blocks; never hard-wrap prose. (d) Nothing after the last section: the body ends with the '## Verification' (or last non-empty) section and carries no issue reference, because the runner adds the issue reference itself. A 'Co-Authored-By:' trailer, when you add one, is the only thing allowed after the last section, as its own block separated by one blank line. Example of the tail:",
         "     ## Verification",
         "",
-        "     `just pre-push` passed; the full build and test suite is left to CI.",
+        "{{verification_example}}",
         "   Write the message to a file OUTSIDE {{workdir}} and commit with 'git commit --cleanup=verbatim --file <message-file>', so the '##' headings survive verbatim. Do NOT write 'State Done' - the issue must stay In Progress until a human merges the PR.",
         "8. Verify completion against the acceptance criteria before stopping. Re-read each criterion and state the concrete evidence that it is met: the file:line you changed, the command and its output, or the test that now passes. For any criterion that REMOVES or DELETES something, prove absence with a search (grep for the symbol or file) and confirm zero hits - never assert a removal you have not grep-verified - and add or extend a test or CI guard that fails if it reappears, so the removal is enforced mechanically. A green check suite is necessary but NOT sufficient: green checks do not prove the acceptance criteria are met. If you cannot produce objective evidence for EVERY criterion, you have NOT completed the issue - take the blocker path below instead of stopping as done. Ending the run as done while any acceptance criterion lacks objective evidence is forbidden.",
         "9. Stop. Do not push and do not open a PR; beyond the YouTrack writes permitted above, do not touch the tracker. The runner opens the PR from your commits and transitions the issue.",
@@ -4794,12 +4837,12 @@ pub(crate) fn default_youtrack_prompt_tracker_free() -> String {
         "2. If any acceptance criterion depends on another issue, repo, endpoint, or symbol, verify that dependency exists in the source of truth NOW, before writing code: read the actual file, query the endpoint, or grep for the symbol on the current default branch. Do NOT trust another issue's Done or Resolved state - an issue marked Done may not have shipped its code. If the depended-on artifact is missing or contradicts this issue, take the blocker path below instead of building against it.",
         "3. If {{existing_branch}} is empty, create a feature branch off the default branch, named only for the change itself (e.g. 'fix/redact-log-output', 'feat/add-export-button', 'chore/bump-deps') - never include {{key}} or any other tracker key in the branch name, per the ban above. If {{existing_branch}} is NOT empty, that branch is already checked out here with its open PR at {{existing_pr_url}}: this issue was re-queued onto its own existing PR, so run 'yt issue inspect {{key}}' and read the newest comments for what needs fixing, ALSO read that PR's own comments (a prior timed-out run may have left one explaining what it salvaged and why, e.g. a draft PR opened from uncommitted work at kill time, or a separate fresh-context review session may have left one listing findings that kept the PR a draft), then fix it on this SAME branch - do not create another branch or PR. Either way, do ALL work on that branch and leave it checked out as HEAD when you stop. Never run 'git checkout main' / 'git switch main' or otherwise move HEAD off the feature branch: the runner opens the PR from whatever branch is checked out, so switching back to 'main' strands your work on the unpushed branch and produces an empty PR.",
         "4. Make the minimum change required to satisfy the acceptance criteria, in coherent layers (for example schema, model, API, UI, docs). After each layer, make a local commit with a plain commit message describing only the change itself - no bare issue reference, no tracker key, no internal hostname, local path, person's name, or realistic-looking secret anywhere in the subject or body, per the ban above. The final commit still carries the full PR-description format from step 7 and stays the branch tip. The runner pushes your commits as WIP checkpoints automatically every 60 seconds while you work, from whatever feature branch is checked out, and opens a draft PR from the first one that passes its tracker-key scan - this is not something you do, and a checkpoint landing is not a stopping point or a reason to wrap up early; keep working exactly as step 1 describes until you are done, blocked, or killed. Because of those checkpoint pushes, a commit on this branch may already be on the remote before you notice a mistake in it: never run 'git reset', 'git commit --amend', 'git rebase', 'git filter-branch', or any force push on this branch to fix it - any of those rewrites history the runner has already published and orphans the checkpoint. Fix a mistake, including a wrong commit message, with a new commit on top instead.",
-        "5. Test discipline: while iterating, run only the targeted tests for the code you just changed (the repo's single-test or single-binary form), not the full suite. When the repo has a 'pre-push' recipe (for example 'just pre-push'), run it exactly once, after formatting and lint are clean and the work is complete, and do NOT also run 'just check', 'cargo test', 'cargo clippy', or any other suite, linter, or type check that the 'pre-push' recipe, the repo's git hooks, or CI already run: the full build, clippy, and test run belongs to CI. When there is no 'pre-push' recipe, fall back to running the repo's full check suite ('just check', else the repo's documented checks) exactly once, after formatting and lint are clean and the work is complete. Never re-run a long command only to read its output again: capture it to a file outside {{workdir}} the first time and read the file. If a long command fails in a way that needs a fix, re-run only what failed until it is green, then run the full check suite once more. HARD RULE: run every long command in the FOREGROUND and wait for it inline. Do NOT background a build, check, or watch and poll/wait on it across turns. Leave NO background task running when you end your turn: any lingering background process keeps the run's process group alive and will get the whole run timeout-killed (exit 124) even after the functional work is complete - that is what blew the run timeout previously. Kill or wait out every spawned background job before you stop. This is enforced, not just requested: the runner starts every session with background tasks disabled and the 'Monitor' / 'ScheduleWakeup' tools disallowed, so a turn that ends still waiting on either is never finalized as a success. The `Bash` tool itself kills a foreground command at its own timeout, so pass an explicit `timeout` for a command you know will run long. A timeout kill (exit 143, \"Command timed out\") means the command was interrupted, not that it failed or passed: never re-run it identical, raise the `timeout` or run only the part that was cut off. The runner itself re-runs the repository's own pre-push entrypoint (`just pre-push`, else `just check`) in the clone after this attempt finishes and before recording it as successful (SPEC-3.3.20 through SPEC-3.3.25): it does not trust this report, so the '## Verification' section in your final commit must name the exact command you ran and, when a 'pre-push' recipe exists, say the full build, clippy, and test run is left to CI; a failing check still needs fixing here rather than left for the gate to catch.",
+        "5. Test discipline: while iterating, run only the targeted tests for the code you just changed (the repo's single-test or single-binary form), not the full suite. {{check_command_clause}} Never re-run a long command only to read its output again: capture it to a file outside {{workdir}} the first time and read the file. If a long command fails in a way that needs a fix, re-run only what failed until it is green, then run it once more. HARD RULE: run every long command in the FOREGROUND and wait for it inline. Do NOT background a build, check, or watch and poll/wait on it across turns. Leave NO background task running when you end your turn: any lingering background process keeps the run's process group alive and will get the whole run timeout-killed (exit 124) even after the functional work is complete - that is what blew the run timeout previously. Kill or wait out every spawned background job before you stop. This is enforced, not just requested: the runner starts every session with background tasks disabled and the 'Monitor' / 'ScheduleWakeup' tools disallowed, so a turn that ends still waiting on either is never finalized as a success. The `Bash` tool itself kills a foreground command at its own timeout, so pass an explicit `timeout` for a command you know will run long. A timeout kill (exit 143, \"Command timed out\") means the command was interrupted, not that it failed or passed: never re-run it identical, raise the `timeout` or run only the part that was cut off. {{check_command_rerun_note}}",
         "6. Immediately before your final commit, re-run 'yt issue inspect {{key}}' and compare its description, acceptance criteria, and every comment against what step 1 (or step 3's resume read) showed. If nothing changed, continue to the commit. If anything changed, treat the latest text as authoritative: make the additional changes it requires, re-run the step 5 command to green, and only then commit. If you already made a commit before reaching this step, this re-read still happens before the LAST commit: any further commits made after it are the final ones. If the new text makes the work unsafe, contradictory, or ambiguous, take the blocker path below instead of committing.",
         "7. The runner uses this commit's SUBJECT as the PR title and its body as the PR description (if you make more than one commit, the LAST commit carries both, since the runner reads only the branch tip). The subject is a SEPARATE line from the body, not the body's first heading: write one short imperative line (about 72 characters or fewer, no leading '#', not a Markdown heading like '## Summary') that names the change itself, e.g. 'Fix the off-by-one in the retry budget'; confirm it with 'git log -1 --format=%s' before you stop - if that prints a Markdown heading, a bare issue reference, or anything else that is not a one-line summary of the change, the commit is wrong and the runner will refuse to open the PR from it. The body (what 'git log -1 --format=%b' prints) is the PR description; it joins any hard-wrapped prose lines back together before posting it, but do not rely on that, write it in exactly this format, in order: (a) '## Before this PR is merged' as the FIRST section, but ONLY when the change has a human prerequisite for merging (a secret, a grant, a deploy step, a dependency PR) - name the exact action, identifier and owner; omit the section entirely when there is none, no empty heading and no 'None'. (b) The description of the change under Markdown ATX headings, in order '## Summary', then '## Changes', then '## Verification'; omit a section with nothing to say rather than leaving it empty. The '## Verification' section names the exact command you actually ran in step 5, never a different or heavier one, and says the full build, clippy, and test run is left to CI (`SPEC-3.3.23`). (c) Every paragraph and every list item on ONE line, however long - newlines only between paragraphs, between list items, and inside fenced code blocks; never hard-wrap prose. (d) Nothing after the last section: unlike a repo where the key may appear, this body ends with the '## Verification' (or last non-empty) section and carries NO bare issue reference, no '#<KEY>-N' anywhere, and no linking word toward {{key}} or any other tracker key, anywhere in the subject or body - the runner links {{key}} to this PR itself, through its own YouTrack comment, not through repo text. A 'Co-Authored-By:' trailer, when you add one, is the only thing allowed after the last section, as its own block separated by one blank line. Example of the tail:",
         "     ## Verification",
         "",
-        "     `just pre-push` passed; the full build and test suite is left to CI.",
+        "{{verification_example}}",
         "   Write the message to a file OUTSIDE {{workdir}} and commit with 'git commit --cleanup=verbatim --file <message-file>', so the '##' headings survive verbatim. Do NOT write 'State Done' - the issue must stay In Progress until a human merges the PR.",
         "8. Verify completion against the acceptance criteria before stopping. Re-read each criterion and state the concrete evidence that it is met: the file:line you changed, the command and its output, or the test that now passes. For any criterion that REMOVES or DELETES something, prove absence with a search (grep for the symbol or file) and confirm zero hits - never assert a removal you have not grep-verified - and add or extend a test or CI guard that fails if it reappears, so the removal is enforced mechanically. A green check suite is necessary but NOT sufficient: green checks do not prove the acceptance criteria are met. If you cannot produce objective evidence for EVERY criterion, you have NOT completed the issue - take the blocker path below instead of stopping as done. Ending the run as done while any acceptance criterion lacks objective evidence is forbidden.",
         "9. Stop. Do not push and do not open a PR; beyond the YouTrack writes permitted above, do not touch the tracker. The runner opens the PR from your commits and transitions the issue.",
@@ -4858,6 +4901,8 @@ fn build_prompt(
     resume: Option<&PrResume>,
 ) -> String {
     let template = prompt_template(src);
+    let resolved_check = src.resolve_check_command(|k| std::env::var(k).ok());
+    let check_command = resolved_check.display();
     let mut prompt = render_prompt_template(
         &template,
         job,
@@ -4867,6 +4912,7 @@ fn build_prompt(
         &write_projects(src, job),
         &src.audit_target_type,
         resume,
+        check_command.as_deref(),
     );
     if src.privacy_block().include_ac {
         prompt.push_str(&ac_checklist_step(workdir));
@@ -4914,13 +4960,34 @@ fn render_prompt_template(
     write_projects: &str,
     audit_target_type: &str,
     resume: Option<&PrResume>,
+    check_command: Option<&str>,
 ) -> String {
     let workdir = workdir.display().to_string();
     let timeout_minutes = (claude_timeout.as_secs() / 60).to_string();
     let deadline_utc = deadline_utc(now, claude_timeout);
     let existing_pr_url = resume.map(|r| r.pr_url.as_str()).unwrap_or("");
     let existing_branch = resume.map(|r| r.branch.as_str()).unwrap_or("");
-    let vars: [(&str, &str); 15] = [
+    // SPEC-3.3.36: the step-5 test-discipline clause and the step-7
+    // verification example both name the resolved check command, and both
+    // say plainly that none ran when the action has no check command
+    // configured, rather than ever implying one did.
+    let check_command_clause = match check_command {
+        Some(cmd) => format!(
+            "Run the configured check command, `{cmd}`, exactly once, after formatting and lint are clean and the work is complete, and do NOT also separately run whatever build, lint, or test commands it already runs internally: the full build, clippy, and test run belongs to CI."
+        ),
+        None => "No check command is configured for this action; skip running one.".to_string(),
+    };
+    let check_command_rerun_note = match check_command {
+        Some(cmd) => format!(
+            "The runner itself re-runs the repository's own check command (`{cmd}`) in the clone after this attempt finishes and before recording it as successful (SPEC-3.3.20 through SPEC-3.3.25): it does not trust this report, so the '## Verification' section in your final commit must name the exact command you ran and say the full build, clippy, and test run is left to CI; a failing check still needs fixing here rather than left for the gate to catch."
+        ),
+        None => "No check command is configured for this action, so the '## Verification' section in your final commit must say that no check command is configured and that no command ran.".to_string(),
+    };
+    let verification_example = match check_command {
+        Some(cmd) => format!("     `{cmd}` passed; the full build and test suite is left to CI."),
+        None => "     No check command is configured; no command ran.".to_string(),
+    };
+    let vars: [(&str, &str); 19] = [
         ("key", job.key.as_str()),
         ("summary", job.summary.as_str()),
         ("clone_url", job.clone_url.as_str()),
@@ -4936,6 +5003,13 @@ fn render_prompt_template(
         ("existing_branch", existing_branch),
         ("review_pass_marker", REVIEW_PASS_MARKER),
         ("review_fail_marker", REVIEW_FAIL_MARKER),
+        ("check_command", check_command.unwrap_or("")),
+        ("check_command_clause", check_command_clause.as_str()),
+        (
+            "check_command_rerun_note",
+            check_command_rerun_note.as_str(),
+        ),
+        ("verification_example", verification_example.as_str()),
     ];
 
     let mut out = String::with_capacity(template.len());
@@ -5048,6 +5122,7 @@ fn build_review_prompt(
         SystemTime::now(),
         "",
         "",
+        None,
         None,
     )
 }
@@ -5326,6 +5401,7 @@ struct FinalPushConflictResolver {
     pool: crate::db::DbPool,
     run_id: i64,
     action_name: String,
+    src: action::YoutrackSource,
 }
 
 impl ConflictResolver for FinalPushConflictResolver {
@@ -5369,7 +5445,7 @@ impl ConflictResolver for FinalPushConflictResolver {
             &self.key,
             vec![crate::attempt_steps::StepSpan {
                 kind: crate::attempt_steps::StepKind::ConflictResolution,
-                label: "conflict_resolution",
+                label: "conflict_resolution".to_string(),
                 start: pass_start,
                 end: chrono::Utc::now(),
                 ok: matches!(&invoked, Ok(r) if r.ok && !r.timed_out),
@@ -5404,12 +5480,13 @@ impl ConflictResolver for FinalPushConflictResolver {
         // push, rather than trusting the agent's own report; here it runs
         // before the push because a merge resolution that breaks the build
         // must not land as a fast-forward.
-        let gate = run_verification_gate(workdir);
+        let resolved_check = self.src.resolve_check_command(|k| std::env::var(k).ok());
+        let gate = run_verification_gate(workdir, &resolved_check);
         if let Some(t) = gate.timing.as_ref() {
             crate::attempt_steps::stash_step_spans(&self.key, crate::attempt_steps::gate_spans(t));
         }
         if let Some(failure) = gate.failure {
-            let command = gate.command.unwrap_or("none");
+            let command = gate.command.unwrap_or_else(|| "none".to_string());
             // The command's own output is never surfaced in the
             // issue/PR comment this error eventually reaches (it is already
             // stored with the run); it is still logged here so an operator
@@ -5423,14 +5500,14 @@ impl ConflictResolver for FinalPushConflictResolver {
                     code,
                 } => {
                     let output = provider::append_stdout_tail(&stderr, &stdout, &[]);
-                    error!(key = %self.key, command, code = ?code, output = %output, "conflict-resolution merge commit failed the SPEC-3.3.20 through SPEC-3.3.25 gate");
+                    error!(key = %self.key, command = %command, code = ?code, output = %output, "conflict-resolution merge commit failed the SPEC-3.3.20 through SPEC-3.3.25 gate");
                     String::new()
                 }
                 GateFailure::Cause(cause) => format!(": {cause}"),
             };
             return Err(Error::Other(anyhow::anyhow!(
                 "the conflict-resolution pass's merge commit failed the SPEC-3.3.20 through SPEC-3.3.25 verification \
-                 gate (`just {command}`){detail}"
+                 gate (`{command}`){detail}"
             )));
         }
         Ok(())
@@ -6056,11 +6133,16 @@ fn pr_open_spans(
         Some(pushed) => {
             let pushed = pushed.clamp(start, end);
             vec![
-                span(StepKind::Push, "push", start, pushed),
-                span(StepKind::PrCreate, "pr_create", pushed, end),
+                span(StepKind::Push, "push".to_string(), start, pushed),
+                span(StepKind::PrCreate, "pr_create".to_string(), pushed, end),
             ]
         }
-        None => vec![span(StepKind::PrCreate, "pr_create", start, end)],
+        None => vec![span(
+            StepKind::PrCreate,
+            "pr_create".to_string(),
+            start,
+            end,
+        )],
     }
 }
 
@@ -6085,7 +6167,7 @@ fn final_push(
     if !matches!(pushed, Ok(None)) {
         steps(vec![crate::attempt_steps::StepSpan {
             kind: crate::attempt_steps::StepKind::Push,
-            label: "push",
+            label: "push".to_string(),
             start: push_start,
             end,
             ok: pushed.is_ok(),
@@ -6334,7 +6416,8 @@ fn open_draft_pr_and_gate(
     // recorded as a success or a failure. Runs before the
     // post-success review session: there is no point reviewing a
     // diff whose own checks do not pass (SPEC-3.3.20 through SPEC-3.3.25).
-    let gate = run_verification_gate(workdir);
+    let resolved_check = src.resolve_check_command(|k| std::env::var(k).ok());
+    let gate = run_verification_gate(workdir, &resolved_check);
     // SPEC-3.14.4: stored the moment the gate ends.
     if let Some(t) = &gate.timing {
         collected.extend(crate::attempt_steps::gate_spans(t));
@@ -6389,7 +6472,7 @@ fn finalize(
         attempts_after,
         max_attempts_per_key,
         &workdir.join("test-gate-output.log"),
-        &|_| {},
+        &|_, _| {},
         None,
         &|_| {},
         None,
@@ -6452,11 +6535,12 @@ fn finalize_with_steps(
     // caller (which knows the logs dir, action name, key and attempt number)
     // rather than here, mirroring how `stream_log` itself is passed in.
     gate_output_path: &Path,
-    // Records one `error`-level `run_events` row for a gate
-    // failure. A plain callback, not a DB handle, since this function is
-    // deliberately synchronous; the caller supplies a closure that blocks on
-    // its own async write, mirroring `step_sink`.
-    record_gate_event: &dyn Fn(&str),
+    // Records one `run_events` row for the gate: a gate failure
+    // (`error`) or, per SPEC-3.3.34, a disabled check command (`info`). Takes
+    // the level first, then the message. A plain callback, not a DB handle,
+    // since this function is deliberately synchronous; the caller supplies a
+    // closure that blocks on its own async write, mirroring `step_sink`.
+    record_gate_event: &dyn Fn(&str, &str),
     // SPEC-3.3.20 through SPEC-3.3.25: the success branch's
     // [`open_draft_pr_and_gate`] result, computed earlier in `process_job`
     // (before the post-success review session is billed) so a failing gate
@@ -6673,13 +6757,25 @@ fn finalize_with_steps(
                     }
                 };
                 let gate = outcome.gate;
+                if gate.command.is_none() && gate.failure.is_none() {
+                    // SPEC-3.3.34: no check command is configured for this
+                    // action; the gate ran nothing. The tracker comment says
+                    // so too, via `success_comment`'s `None` arm below, and
+                    // this is never recorded as a passed check.
+                    info!(key = %job.key, "SPEC-3.3.34: no check command is configured for this action; the verification gate ran nothing");
+                    record_gate_event(
+                        "info",
+                        "SPEC-3.3.34: no check command is configured for this action; the verification gate ran nothing (not recorded as a pass)",
+                    );
+                }
                 if let Some(output) = &gate.failure {
-                    let command = gate.command.unwrap_or("none");
+                    let command = gate.command.clone().unwrap_or_else(|| "none".to_string());
                     // SPEC-3.3.22: only a command that actually ran and
                     // failed has anything to compare; a `GateFailure::Cause`
                     // means the gate never ran at all.
-                    let base_check = matches!(output, GateFailure::Output { .. })
-                        .then(|| run_gate_on_base_branch(workdir, command));
+                    let base_check = matches!(output, GateFailure::Output { .. }).then(|| {
+                        run_gate_on_base_branch(workdir, gate.words.as_deref().unwrap_or(&[]))
+                    });
                     let output_note = store_gate_output_and_note(
                         output,
                         gate_output_path,
@@ -6687,7 +6783,7 @@ fn finalize_with_steps(
                         run.run_id,
                         &job.key,
                         run.attempt,
-                        command,
+                        &command,
                         record_gate_event,
                         base_check.as_ref(),
                     );
@@ -6698,7 +6794,7 @@ fn finalize_with_steps(
                             &job.repo_path,
                             pr_number,
                             &job.key,
-                            command,
+                            &command,
                             output,
                             output_note.as_deref(),
                         ) {
@@ -6708,7 +6804,7 @@ fn finalize_with_steps(
                     let body = gate_failure_comment(
                         claude_result,
                         &url,
-                        command,
+                        &command,
                         output,
                         output_note.as_deref(),
                         base_check.as_ref(),
@@ -6721,7 +6817,7 @@ fn finalize_with_steps(
                         lifecycle_footer(&body, public_url.as_deref(), run, &job.key, "Failed");
                     comment_then_field(backend, src, &job.key, &body, &src.states.failed)?;
                     return Ok(Finalized::Failed {
-                        cause: format!("SPEC-3.3.20 through SPEC-3.3.25 verification gate failed (`just {command}`)"),
+                        cause: format!("SPEC-3.3.20 through SPEC-3.3.25 verification gate failed (`{command}`)"),
                         pr_step: Some("verify"),
                         requeued: false,
                         pr_number: pr.number,
@@ -6793,7 +6889,7 @@ fn finalize_with_steps(
                                 Some("the PR number is unknown".to_string())
                             }
                         };
-                        let body = success_comment(claude_result, &url, gate.command);
+                        let body = success_comment(claude_result, &url, gate.command.as_deref());
                         let body = match &promote_error {
                             Some(e) => {
                                 format!("{body}\n\nPR could not be promoted from draft: {e}")
@@ -7059,7 +7155,7 @@ fn finalize_with_steps(
                     } else {
                         crate::attempt_steps::StepKind::PrCreate
                     },
-                    label: pr_step,
+                    label: pr_step.to_string(),
                     start: open_start,
                     end: open_end,
                     ok: false,
@@ -7486,7 +7582,7 @@ fn automerge_at_finalize(
     // attempt's `ci_wait` step; a failed or timed-out read closes it `ok = false`.
     steps(vec![crate::attempt_steps::StepSpan {
         kind: crate::attempt_steps::StepKind::CiWait,
-        label: "ci_wait",
+        label: "ci_wait".to_string(),
         start: read_start,
         end: chrono::Utc::now(),
         ok: read.is_ok(),
@@ -7896,6 +7992,7 @@ fn build_split_prompt(
         &write_projects(src, job),
         &src.audit_target_type,
         None,
+        None,
     )
 }
 
@@ -8135,15 +8232,14 @@ fn pr_url(job: &YoutrackJob, pr: &PullRequest) -> String {
     }
 }
 
-/// SPEC-3.3.20 through SPEC-3.3.25: "a report that the checks passed must name the command that
-/// actually ran"; `gate_command` is `None` only when the clone had neither a
-/// `pre-push` nor a `check` recipe, so the comment says so rather than
-/// naming a command that never ran.
+/// SPEC-3.3.20 through SPEC-3.3.25, SPEC-3.3.34: "a report that the checks passed must name the
+/// command that actually ran"; `gate_command` is `None` only when the check
+/// command is disabled, so the comment says so rather than naming a command
+/// that never ran, and never reports that checks passed.
 fn success_comment(r: &ClaudeResult, pr_url: &str, gate_command: Option<&str>) -> String {
     let verification = match gate_command {
-        Some(cmd) => format!("Verification: `just {cmd}` passed."),
-        None => "Verification: the clone has no `pre-push` or `check` recipe; no command ran."
-            .to_string(),
+        Some(cmd) => format!("Verification: `{cmd}` passed."),
+        None => "Verification: no check command is configured; no command ran.".to_string(),
     };
     [
         "Claude AI agent run summary:".to_string(),
@@ -8179,7 +8275,7 @@ fn gate_failure_comment(
     base_check: Option<&BaseGateCheck>,
 ) -> String {
     let mut first = format!(
-        "Claude AI agent run completed, but the runner's own re-run of `just {command}` \
+        "Claude AI agent run completed, but the runner's own re-run of `{command}` \
          failed. This is recorded as a failure regardless of what the agent itself \
          reported; the draft PR is left open with the agent's commits."
     );
@@ -8194,7 +8290,7 @@ fn gate_failure_comment(
     let mut lines = vec![first, String::new(), format!("Draft PR: {pr_url}")];
     if let GateFailure::Cause(cause) = failure {
         lines.push(String::new());
-        lines.push(format!("`just {command}` could not be run:"));
+        lines.push(format!("`{command}` could not be run:"));
         lines.push(String::new());
         lines.push(provider::fenced_block("", cause));
     }
@@ -8254,11 +8350,11 @@ fn post_gate_failure_on_pr(
         GateFailure::Output { .. } => {
             let note = output_note.unwrap_or("its output is not included here");
             format!(
-                "SPEC-3.3.20 through SPEC-3.3.25 verification gate: the runner's own `just {command}` failed; {note}."
+                "SPEC-3.3.20 through SPEC-3.3.25 verification gate: the runner's own `{command}` failed; {note}."
             )
         }
         GateFailure::Cause(cause) => format!(
-            "SPEC-3.3.20 through SPEC-3.3.25 verification gate: the runner's own `just {command}` could not be \
+            "SPEC-3.3.20 through SPEC-3.3.25 verification gate: the runner's own `{command}` could not be \
              run:\n\n{}",
             provider::fenced_block("", cause)
         ),
@@ -9434,6 +9530,137 @@ mod tests {
         assert_eq!(cap_gate_output(text.clone()), text);
     }
 
+    /// SPEC-3.3.34: `ResolvedCommand::Disabled` runs nothing and is
+    /// reported as such (no command, no failure), never as a passed check.
+    #[test]
+    fn run_verification_gate_disabled_runs_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let gate = run_verification_gate(dir.path(), &action::ResolvedCommand::Disabled);
+        assert!(gate.command.is_none());
+        assert!(gate.words.is_none());
+        assert!(gate.failure.is_none());
+        assert!(gate.timing.is_none());
+    }
+
+    /// SPEC-3.3.35: a named `*_env` key whose variable is unset at run
+    /// time is an incomplete configuration, not a disabled command: it
+    /// carries a `Cause` failure naming the variable, and runs nothing.
+    #[test]
+    fn run_verification_gate_unset_var_is_an_incomplete_configuration() {
+        let dir = tempfile::tempdir().unwrap();
+        let gate = run_verification_gate(
+            dir.path(),
+            &action::ResolvedCommand::UnsetVar {
+                var: "MY_CHECK".to_string(),
+            },
+        );
+        assert!(gate.command.is_none());
+        assert!(gate.words.is_none());
+        match gate.failure {
+            Some(GateFailure::Cause(cause)) => assert!(cause.contains("MY_CHECK"), "{cause}"),
+            _ => panic!("expected a Cause failure naming the variable"),
+        }
+    }
+
+    /// SPEC-3.3.35: a variable that is set but unparsable is also an
+    /// incomplete configuration, carrying a `Cause` naming the variable.
+    #[test]
+    fn run_verification_gate_invalid_is_an_incomplete_configuration() {
+        let dir = tempfile::tempdir().unwrap();
+        let gate = run_verification_gate(
+            dir.path(),
+            &action::ResolvedCommand::Invalid {
+                var: "MY_CHECK".to_string(),
+                reason: "is empty".to_string(),
+            },
+        );
+        assert!(gate.command.is_none());
+        match gate.failure {
+            Some(GateFailure::Cause(cause)) => {
+                assert!(cause.contains("MY_CHECK"), "{cause}");
+                assert!(cause.contains("is empty"), "{cause}");
+            }
+            _ => panic!("expected a Cause failure naming the variable"),
+        }
+    }
+
+    /// A resolved command that runs and exits non-zero is an ordinary gate
+    /// failure (`Output`), not an incomplete configuration.
+    #[test]
+    fn run_verification_gate_resolved_command_runs_and_reports_the_command() {
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("check.sh");
+        crate::testutil::write_stub(
+            &script,
+            "#!/usr/bin/env sh\necho 'test result::FAIL some_test'\nexit 1\n",
+        );
+        let gate = run_verification_gate(
+            dir.path(),
+            &action::ResolvedCommand::Command {
+                var: "MY_CHECK".to_string(),
+                words: vec![script.to_str().unwrap().to_string()],
+            },
+        );
+        assert_eq!(gate.command.as_deref(), Some(script.to_str().unwrap()));
+        match gate.failure {
+            Some(GateFailure::Output { stdout, code, .. }) => {
+                assert!(stdout.contains("test result::FAIL some_test"), "{stdout}");
+                assert_eq!(code, Some(1));
+            }
+            _ => panic!("expected an Output failure"),
+        }
+    }
+
+    /// SPEC-3.3.35: exit 127 from a command that DID start (as opposed to a
+    /// spawn error, which never produces an exit code) is an ordinary gate
+    /// failure (`Output`), never the incomplete-configuration `Cause`.
+    #[test]
+    fn run_verification_gate_exit_127_from_a_started_command_is_an_ordinary_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("check.sh");
+        crate::testutil::write_stub(&script, "#!/usr/bin/env sh\nexit 127\n");
+        let gate = run_verification_gate(
+            dir.path(),
+            &action::ResolvedCommand::Command {
+                var: "MY_CHECK".to_string(),
+                words: vec![script.to_str().unwrap().to_string()],
+            },
+        );
+        assert_eq!(gate.command.as_deref(), Some(script.to_str().unwrap()));
+        match gate.failure {
+            Some(GateFailure::Output { code, .. }) => assert_eq!(code, Some(127)),
+            _ => panic!("expected an Output failure, not an incomplete-configuration Cause"),
+        }
+    }
+
+    /// SPEC-3.3.35: a resolved command whose program itself cannot be
+    /// spawned (here, a path that does not exist, so `Command::spawn` fails
+    /// with `NotFound` rather than exiting) is an incomplete configuration
+    /// naming the variable and the program, same as `UnsetVar`/`Invalid`,
+    /// never a 127 exit (which requires the process to have started).
+    #[test]
+    fn run_verification_gate_program_not_found_is_an_incomplete_configuration() {
+        let dir = tempfile::tempdir().unwrap();
+        let gate = run_verification_gate(
+            dir.path(),
+            &action::ResolvedCommand::Command {
+                var: "MY_CHECK".to_string(),
+                words: vec!["/definitely/does/not/exist/claude-run-check-bin".to_string()],
+            },
+        );
+        assert_eq!(
+            gate.command.as_deref(),
+            Some("/definitely/does/not/exist/claude-run-check-bin")
+        );
+        match gate.failure {
+            Some(GateFailure::Cause(cause)) => {
+                assert!(cause.contains("MY_CHECK"), "{cause}");
+                assert!(cause.contains("was not found"), "{cause}");
+            }
+            _ => panic!("expected a Cause failure naming the variable and the missing program"),
+        }
+    }
+
     /// Acceptance criterion: the gate's full output is stored
     /// beside the attempt's stream log, creating the `streams/` directory
     /// first since nothing earlier in a claude-never-ran attempt necessarily
@@ -9480,8 +9707,13 @@ mod tests {
             stderr: String::new(),
             code: Some(1),
         };
-        let events: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
-        let sink = |m: &str| events.lock().unwrap().push(m.to_string());
+        let events: std::sync::Mutex<Vec<(String, String)>> = std::sync::Mutex::new(Vec::new());
+        let sink = |level: &str, m: &str| {
+            events
+                .lock()
+                .unwrap()
+                .push((level.to_string(), m.to_string()))
+        };
         let note = store_gate_output_and_note(
             &failure,
             &path,
@@ -9503,8 +9735,10 @@ mod tests {
             .contains("test result::FAIL some_test"));
         let events = events.lock().unwrap();
         assert_eq!(events.len(), 1, "{events:?}");
+        assert_eq!(events[0].0, "error", "{events:?}");
         assert!(
             events[0]
+                .1
                 .contains("https://forge.example.org/runs/1/jobs/DEMO-1/attempt/1/gate-output"),
             "{events:?}"
         );
@@ -9527,8 +9761,13 @@ mod tests {
             stderr: String::new(),
             code: Some(1),
         };
-        let events: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
-        let sink = |m: &str| events.lock().unwrap().push(m.to_string());
+        let events: std::sync::Mutex<Vec<(String, String)>> = std::sync::Mutex::new(Vec::new());
+        let sink = |level: &str, m: &str| {
+            events
+                .lock()
+                .unwrap()
+                .push((level.to_string(), m.to_string()))
+        };
         let note = store_gate_output_and_note(
             &failure,
             &path,
@@ -9548,8 +9787,9 @@ mod tests {
         assert!(!note.contains("/gate-output"), "{note}");
         let events = events.lock().unwrap();
         assert_eq!(events.len(), 1, "{events:?}");
+        assert_eq!(events[0].0, "error", "{events:?}");
         assert!(
-            events[0].contains("storing its output failed"),
+            events[0].1.contains("storing its output failed"),
             "{events:?}"
         );
     }
@@ -9562,8 +9802,13 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("DEMO-1-attempt-1-gate.log");
         let failure = GateFailure::Cause("running `just` failed: no such file".into());
-        let events: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
-        let sink = |m: &str| events.lock().unwrap().push(m.to_string());
+        let events: std::sync::Mutex<Vec<(String, String)>> = std::sync::Mutex::new(Vec::new());
+        let sink = |level: &str, m: &str| {
+            events
+                .lock()
+                .unwrap()
+                .push((level.to_string(), m.to_string()))
+        };
         let note = store_gate_output_and_note(
             &failure,
             &path,
@@ -9632,6 +9877,7 @@ mod tests {
             SystemTime::now(),
             "",
             "",
+            None,
             None,
         );
         assert!(rendered.contains("https://dev.a8n.run/contoso/claude-run.git"));
@@ -12495,20 +12741,8 @@ mod tests {
             "targeted-tests rule missing: {p}"
         );
         assert!(
-            p.contains("When the repo has a 'pre-push' recipe")
-                && p.contains(
-                    "run it exactly once, after formatting and lint are clean and the work is complete"
-                )
-                && p.contains("do NOT also run 'just check', 'cargo test', 'cargo clippy'")
-                && p.contains("the full build, clippy, and test run belongs to CI"),
-            "pre-push-only rule missing: {p}"
-        );
-        assert!(
-            p.contains("When there is no 'pre-push' recipe, fall back to running the repo's full check suite")
-                && p.contains(
-                    "('just check', else the repo's documented checks) exactly once, after formatting and lint are clean and the work is complete"
-                ),
-            "no-pre-push fallback rule missing: {p}"
+            p.contains("{{check_command_clause}}"),
+            "check-command-clause placeholder missing: {p}"
         );
         assert!(
             p.contains("Never re-run a long command only to read its output again")
@@ -12516,8 +12750,12 @@ mod tests {
             "no-rerun-to-read rule missing: {p}"
         );
         assert!(
-            p.contains("re-run only what failed until it is green, then run the full check suite once more"),
+            p.contains("re-run only what failed until it is green, then run it once more"),
             "re-run-only-what-failed rule missing: {p}"
+        );
+        assert!(
+            p.contains("{{check_command_rerun_note}}"),
+            "check-command-rerun-note placeholder missing: {p}"
         );
         assert!(
             p.contains("The `Bash` tool itself kills a foreground command at its own timeout")
@@ -12538,7 +12776,7 @@ mod tests {
     fn default_prompt_re_reads_the_issue_before_the_final_commit() {
         let p = default_youtrack_prompt();
         let check_suite_step = p
-            .find("When the repo has a 'pre-push' recipe")
+            .find("{{check_command_clause}}")
             .expect("check suite step present");
         let reread_step = p
             .find("Immediately before your final commit, re-run 'yt issue inspect {{key}}'")
@@ -12814,6 +13052,7 @@ mod tests {
             "MX",
             "",
             None,
+            None,
         );
         assert_eq!(
             p,
@@ -12832,8 +13071,61 @@ mod tests {
             "",
             "Story",
             None,
+            None,
         );
         assert_eq!(p, "Type `Story`");
+    }
+
+    /// SPEC-3.3.36: with no check command configured, the three
+    /// check-command placeholders render the disabled text verbatim, never
+    /// naming a command or implying one ran.
+    #[test]
+    fn render_check_command_placeholders_are_disabled_text_when_none() {
+        let t = "{{check_command}}|{{check_command_clause}}|{{check_command_rerun_note}}|{{verification_example}}";
+        let p = render_prompt_template(
+            t,
+            &job(),
+            std::path::Path::new("/wd"),
+            hour(),
+            SystemTime::now(),
+            "MX",
+            "",
+            None,
+            None,
+        );
+        assert_eq!(
+            p,
+            "|No check command is configured for this action; skip running one.|No check command is configured for this action, so the '## Verification' section in your final commit must say that no check command is configured and that no command ran.|     No check command is configured; no command ran."
+        );
+    }
+
+    /// SPEC-3.3.36: a resolved check command renders into the clause,
+    /// the re-run note, and the verification example instead of the
+    /// disabled text.
+    #[test]
+    fn render_check_command_placeholders_name_the_command_when_some() {
+        let t = "{{check_command}}|{{check_command_clause}}|{{check_command_rerun_note}}|{{verification_example}}";
+        let p = render_prompt_template(
+            t,
+            &job(),
+            std::path::Path::new("/wd"),
+            hour(),
+            SystemTime::now(),
+            "MX",
+            "",
+            None,
+            Some("scripts/check.sh"),
+        );
+        assert!(p.starts_with("scripts/check.sh|"), "{p}");
+        assert!(
+            p.contains("Run the configured check command, `scripts/check.sh`, exactly once"),
+            "{p}"
+        );
+        assert!(
+            p.contains("re-runs the repository's own check command (`scripts/check.sh`)"),
+            "{p}"
+        );
+        assert!(p.contains("`scripts/check.sh` passed"), "{p}");
     }
 
     /// `{{deadline_utc}}` is `now + claude_timeout`, formatted as
@@ -12849,6 +13141,7 @@ mod tests {
             now,
             "MX",
             "",
+            None,
             None,
         );
         assert_eq!(p, "2023-11-14T23:43:20Z");
@@ -12891,6 +13184,7 @@ mod tests {
             "MX",
             "",
             Some(&resume),
+            None,
         );
         assert_eq!(
             p,
@@ -12910,6 +13204,7 @@ mod tests {
             SystemTime::now(),
             "MX",
             "",
+            None,
             None,
         );
         assert_eq!(p, "MX-16 {{bogus}} {{oops");
@@ -13797,8 +14092,8 @@ mod tests {
     }
 
     /// `native.youtrack.install_hooks: false` makes `run_pre` skip the hook
-    /// install entirely: a clone whose repo has an `install-hooks` recipe
-    /// gets no `.git/hooks/pre-commit` written. The default (`true`) is
+    /// install entirely, even when an install-hooks command is configured:
+    /// the clone gets no `.git/hooks/pre-commit` written. The default (`true`) is
     /// unchanged: the existing `install_hooks_*` unit tests above cover that
     /// behavior directly, and `run_pre_clones_the_resume_branch_when_set`
     /// above already exercises `run_pre` with the default enabled.
@@ -13809,11 +14104,6 @@ mod tests {
         std::fs::create_dir_all(&origin).unwrap();
         git_in(&origin, &["init"]);
         set_identity(&origin);
-        std::fs::write(
-            origin.join("justfile"),
-            "install-hooks:\n    #!/usr/bin/env sh\n    printf '#!/usr/bin/env sh\\nexec just pre-commit\\n' > .git/hooks/pre-commit\n    chmod +x .git/hooks/pre-commit\n",
-        )
-        .unwrap();
         std::fs::write(origin.join("f.txt"), "main").unwrap();
         git_in(&origin, &["add", "."]);
         git_in(&origin, &["commit", "-m", "feat: base"]);
@@ -13853,6 +14143,72 @@ mod tests {
         assert!(
             !wd.join(".git/hooks/pre-commit").exists(),
             "install_hooks: false must skip the hook install"
+        );
+    }
+
+    /// SPEC-3.3.35: an install-hooks command with an incomplete
+    /// configuration (here, a named `*_env` key whose variable is unset)
+    /// must not fail pickup: `run_pre` still returns `Ok`, no hook is
+    /// written, and the cause is posted as an issue comment (`warn` is
+    /// logged too, but not test-observable here) so a reader is told why
+    /// the clone has no local pre-commit hook.
+    #[test]
+    fn run_pre_install_hooks_incomplete_config_warns_comments_and_continues() {
+        let base = tempfile::tempdir().unwrap();
+        let origin = base.path().join("origin");
+        std::fs::create_dir_all(&origin).unwrap();
+        git_in(&origin, &["init"]);
+        set_identity(&origin);
+        std::fs::write(origin.join("f.txt"), "main").unwrap();
+        git_in(&origin, &["add", "."]);
+        git_in(&origin, &["commit", "-m", "feat: base"]);
+
+        let wd = base.path().join("clone");
+        let cause = "Incomplete configuration: `install_hooks_command_env` names \
+            `CLAUDE_RUN_TEST_UNSET_INSTALL_HOOKS_VAR_XYZ`, which is unset.";
+        let runner = Arc::new(
+            StubRunner::new()
+                .ok(
+                    "yt",
+                    &["issue", "set-field", "MX-16", "AI Agent", "Working"],
+                    "",
+                )
+                .ok("yt", &["issue", "set-state", "MX-16", "In Progress"], "")
+                .ok("yt", &["issue", "comment", "MX-16", cause], ""),
+        );
+        let keys = base.path().join("keys.json");
+        std::fs::write(&keys, r#"{"hosts":{}}"#).unwrap();
+        let backend = CliBackend::new(runner.clone()).with_keys_path(&keys);
+        let mut j = job();
+        j.clone_url = origin.to_str().unwrap().to_string();
+        let mut s = src();
+        s.install_hooks = true;
+        s.install_hooks_command_env = Some("CLAUDE_RUN_TEST_UNSET_INSTALL_HOOKS_VAR_XYZ".into());
+
+        let mut clone_timing = None;
+        run_pre(
+            &backend,
+            &backend,
+            &s,
+            &j,
+            &wd,
+            None,
+            "test-action",
+            &mut clone_timing,
+            &mut None,
+        )
+        .expect("an incomplete install-hooks configuration must not abort pickup");
+
+        assert!(
+            !wd.join(".git/hooks/pre-commit").exists(),
+            "an incomplete configuration must write no hook"
+        );
+        let calls = runner.calls.lock().unwrap();
+        assert!(
+            calls
+                .iter()
+                .any(|c| c == &format!("yt issue comment MX-16 {cause}")),
+            "the incomplete-configuration cause must be posted as an issue comment: {calls:?}"
         );
     }
 
@@ -14263,7 +14619,7 @@ mod tests {
             1,
             1000,
             &wd.join("gate-output.log"),
-            &|_: &str| {},
+            &|_, _| {},
             None,
             &|_| {},
             None,
@@ -14326,7 +14682,7 @@ mod tests {
             1,
             1000,
             &wd.join("gate-output.log"),
-            &|_: &str| {},
+            &|_, _| {},
             None,
             &|_| {},
             None,
@@ -14380,7 +14736,7 @@ mod tests {
             1,
             1000,
             &wd.join("gate-output.log"),
-            &|_: &str| {},
+            &|_, _| {},
             None,
             &|_| {},
             None,
@@ -14861,16 +15217,92 @@ mod tests {
         );
     }
 
-    /// SPEC-3.3.20 through SPEC-3.3.25: a clone whose `pre-push` recipe passes proceeds exactly as
-    /// before, and the success comment names the command the gate actually ran.
+    /// SPEC-3.3.34: with no check command configured (the default `src()`
+    /// has no `check_command_env` and the environment has no
+    /// `CLAUDE_RUN_CHECK_COMMAND`), the success branch's gate runs nothing,
+    /// logs that fact at `info`, and records an `info`-level run event
+    /// saying so, rather than silently skipping both or reporting a pass.
+    #[test]
+    fn finalize_success_with_no_check_command_logs_and_records_an_info_event() {
+        let _env_guard = crate::testutil::path_env_lock();
+        std::env::remove_var("CLAUDE_RUN_CHECK_COMMAND");
+        let dir = tempfile::tempdir().unwrap();
+        let backend = FakeTracker::new("Working");
+        let forge = ReviewForge::default();
+        let events: std::sync::Mutex<Vec<(String, String)>> = std::sync::Mutex::new(Vec::new());
+        let sink = |level: &str, m: &str| {
+            events
+                .lock()
+                .unwrap()
+                .push((level.to_string(), m.to_string()))
+        };
+        let res: std::sync::Mutex<Option<Finalized>> = std::sync::Mutex::new(None);
+        let logs = capture_logs(|| {
+            let r = finalize_with_steps(
+                &backend,
+                &forge,
+                &src(),
+                &job(),
+                dir.path(),
+                &ok_result(),
+                PrStrategy::Branch,
+                None,
+                Duration::from_secs(1800),
+                false,
+                None,
+                test_comment_run(),
+                None,
+                None,
+                None,
+                1,
+                1000,
+                &dir.path().join("gate-output.log"),
+                &sink,
+                None,
+                &|_| {},
+                None,
+            )
+            .unwrap();
+            *res.lock().unwrap() = Some(r);
+        });
+        match res.lock().unwrap().take().unwrap() {
+            Finalized::CodeReview {
+                pr_number, merged, ..
+            } => {
+                assert_eq!(pr_number, Some(7));
+                assert!(!merged);
+            }
+            other => panic!("expected CodeReview, got {other:?}"),
+        }
+        assert!(
+            logs.contains("no check command is configured for this action"),
+            "{logs}"
+        );
+        let events = events.lock().unwrap();
+        assert_eq!(events.len(), 1, "{events:?}");
+        assert_eq!(events[0].0, "info", "{events:?}");
+        assert!(
+            events[0]
+                .1
+                .contains("no check command is configured for this action"),
+            "{events:?}"
+        );
+        let comments = backend.comments.lock().unwrap();
+        let comment = comments
+            .iter()
+            .find(|c| c.contains("Verification: no check command is configured; no command ran."))
+            .unwrap_or_else(|| panic!("no matching comment found: {comments:?}"));
+        assert!(comment.contains("Verification: no check command is configured; no command ran."));
+    }
+
+    /// SPEC-3.3.20 through SPEC-3.3.25: a clone whose configured check command passes proceeds
+    /// exactly as before, and the success comment names the command the gate actually ran.
     #[test]
     fn finalize_verification_gate_pass_proceeds_as_before() {
-        if !just_available() {
-            eprintln!("skipping: `just` not available in this environment");
-            return;
-        }
         let dir = tempfile::tempdir().unwrap();
-        std::fs::write(dir.path().join("justfile"), "pre-push:\n    @true\n").unwrap();
+        let script = dir.path().join("check.sh");
+        crate::testutil::write_stub(&script, "#!/usr/bin/env sh\nexit 0\n");
+        let script_str = script.display().to_string();
         let git_dir = dir.path().join(".git");
         let body_path = git_dir
             .join("claude-run")
@@ -14958,24 +15390,26 @@ mod tests {
                 ),
         );
         let backend = CliBackend::new(runner.clone()).with_git_retry_waits([Duration::ZERO; 3]);
-        let res = finalize(
-            &backend,
-            &backend,
-            &src(),
-            &job(),
-            dir.path(),
-            &ok_result(),
-            PrStrategy::Branch,
-            None,
-            Duration::from_secs(1800),
-            false,
-            None,
-            test_comment_run(),
-            None,
-            None,
-            1,
-            1000,
-        )
+        let res = with_check_command_env(&script_str, || {
+            finalize(
+                &backend,
+                &backend,
+                &src(),
+                &job(),
+                dir.path(),
+                &ok_result(),
+                PrStrategy::Branch,
+                None,
+                Duration::from_secs(1800),
+                false,
+                None,
+                test_comment_run(),
+                None,
+                None,
+                1,
+                1000,
+            )
+        })
         .unwrap();
         assert_eq!(
             res,
@@ -14992,7 +15426,7 @@ mod tests {
             .find(|c| c.starts_with("yt issue comment MX-16"))
             .unwrap_or_else(|| panic!("no issue comment call found: {calls:?}"));
         assert!(
-            comment_call.contains("Verification: `just pre-push` passed."),
+            comment_call.contains(&format!("Verification: `{script_str}` passed.")),
             "{comment_call}"
         );
         assert!(
@@ -15008,12 +15442,10 @@ mod tests {
     /// outcome comment is posted.
     #[test]
     fn finalize_hands_push_pr_create_and_gate_spans_to_the_sink_before_the_comment() {
-        if !just_available() {
-            eprintln!("skipping: `just` not available in this environment");
-            return;
-        }
         let dir = tempfile::tempdir().unwrap();
-        std::fs::write(dir.path().join("justfile"), "pre-push:\n    @true\n").unwrap();
+        let script = dir.path().join("check.sh");
+        crate::testutil::write_stub(&script, "#!/usr/bin/env sh\nexit 0\n");
+        let script_str = script.display().to_string();
         let git_dir = dir.path().join(".git");
         let body_path = git_dir
             .join("claude-run")
@@ -15115,30 +15547,32 @@ mod tests {
                 seen.push((s.kind.as_str().to_string(), commented));
             }
         };
-        let res = finalize_with_steps(
-            &backend,
-            &backend,
-            &src(),
-            &job(),
-            dir.path(),
-            &ok_result(),
-            PrStrategy::Branch,
-            None,
-            Duration::from_secs(1800),
-            false,
-            None,
-            test_comment_run(),
-            None,
-            None,
-            None,
-            1,
-            1000,
-            &dir.path().join("gate-output.log"),
-            &|_: &str| {},
-            None,
-            &sink,
-            None,
-        )
+        let res = with_check_command_env(&script_str, || {
+            finalize_with_steps(
+                &backend,
+                &backend,
+                &src(),
+                &job(),
+                dir.path(),
+                &ok_result(),
+                PrStrategy::Branch,
+                None,
+                Duration::from_secs(1800),
+                false,
+                None,
+                test_comment_run(),
+                None,
+                None,
+                None,
+                1,
+                1000,
+                &dir.path().join("gate-output.log"),
+                &|_, _| {},
+                None,
+                &sink,
+                None,
+            )
+        })
         .unwrap();
         assert!(matches!(res, Finalized::CodeReview { .. }), "{res:?}");
         let seen = seen.lock().unwrap();
@@ -15152,21 +15586,18 @@ mod tests {
         );
     }
 
-    /// SPEC-3.3.20 through SPEC-3.3.25: a clone whose `pre-push` recipe fails is recorded as a
-    /// failure, with the redacted output attached to both the issue and the
+    /// SPEC-3.3.20 through SPEC-3.3.25: a clone whose configured check command fails is recorded
+    /// as a failure, with the redacted output attached to both the issue and the
     /// PR, and the draft PR the push already opened stays a draft.
     #[test]
     fn finalize_verification_gate_failure_records_failed_and_keeps_the_draft_pr() {
-        if !just_available() {
-            eprintln!("skipping: `just` not available in this environment");
-            return;
-        }
         let dir = tempfile::tempdir().unwrap();
-        std::fs::write(
-            dir.path().join("justfile"),
-            "pre-push:\n    #!/usr/bin/env sh\n    echo 'test result::FAIL some_test'\n    exit 1\n",
-        )
-        .unwrap();
+        let script = dir.path().join("check.sh");
+        crate::testutil::write_stub(
+            &script,
+            "#!/usr/bin/env sh\necho 'test result::FAIL some_test'\nexit 1\n",
+        );
+        let script_str = script.display().to_string();
         let git_dir = dir.path().join(".git");
         let body_path = git_dir
             .join("claude-run")
@@ -15263,30 +15694,33 @@ mod tests {
                 ),
         );
         let backend = CliBackend::new(runner.clone()).with_git_retry_waits([Duration::ZERO; 3]);
-        let res = finalize(
-            &backend,
-            &backend,
-            &src(),
-            &job(),
-            dir.path(),
-            &ok_result(),
-            PrStrategy::Branch,
-            None,
-            Duration::from_secs(1800),
-            false,
-            None,
-            test_comment_run(),
-            None,
-            None,
-            1,
-            1000,
-        )
+        let res = with_check_command_env(&script_str, || {
+            finalize(
+                &backend,
+                &backend,
+                &src(),
+                &job(),
+                dir.path(),
+                &ok_result(),
+                PrStrategy::Branch,
+                None,
+                Duration::from_secs(1800),
+                false,
+                None,
+                test_comment_run(),
+                None,
+                None,
+                1,
+                1000,
+            )
+        })
         .unwrap();
         assert_eq!(
             res,
             Finalized::Failed {
-                cause: "SPEC-3.3.20 through SPEC-3.3.25 verification gate failed (`just pre-push`)"
-                    .into(),
+                cause: format!(
+                    "SPEC-3.3.20 through SPEC-3.3.25 verification gate failed (`{script_str}`)"
+                ),
                 pr_step: Some("verify"),
                 requeued: false,
                 pr_number: Some(7),
@@ -15321,8 +15755,184 @@ mod tests {
             "the issue comment must not carry gate output: {comment_call}"
         );
         assert!(
-            comment_call.contains("just pre-push"),
+            comment_call.contains(&script_str),
             "the issue comment must still name the failed command: {comment_call}"
+        );
+        assert!(
+            calls
+                .iter()
+                .any(|c| c == "yt issue set-field MX-16 AI Agent Failed"),
+            "{calls:?}"
+        );
+    }
+
+    /// SPEC-3.3.35: `check_command_env` names a variable that is unset, so
+    /// `run_verification_gate` never starts a command at all and reports a
+    /// [`GateFailure::Cause`] rather than an [`GateFailure::Output`]. `finalize`
+    /// must still record `Failed`, keep the draft PR (never promote it), and
+    /// post the incomplete-configuration cause rather than any command output.
+    #[test]
+    fn finalize_verification_gate_cause_failure_records_failed_and_keeps_the_draft_pr() {
+        let dir = tempfile::tempdir().unwrap();
+        let git_dir = dir.path().join(".git");
+        let body_path = git_dir
+            .join("claude-run")
+            .join(".claude-run-pr-body.md")
+            .to_string_lossy()
+            .to_string();
+        // Derived at runtime from `job()`/`src()` rather than spelled out
+        // here, so this fixture's forge host is never a literal in this test's
+        // own source text.
+        let host = job().repo_host.trim_start_matches("https://").to_string();
+        let repo = job().repo_path.clone();
+        let clone_url = job().clone_url.clone();
+        let pulls_url = format!("https://{host}/{repo}/pulls/7");
+        let gate_comment_prefix = format!(
+            "fj --host {host} pr comment {repo}#7 --body-file {}",
+            std::env::temp_dir()
+                .join("claude-run-gate-pr-comment-MX-16-")
+                .display()
+        );
+        let runner = Arc::new(
+            StubRunner::new()
+                .ok(
+                    "git",
+                    &["rev-parse", "--abbrev-ref", "origin/HEAD"],
+                    "origin/main",
+                )
+                .ok(
+                    "git",
+                    &["for-each-ref", "--format=%(refname:short)", "refs/heads/"],
+                    "main\nfeat/x",
+                )
+                .ok("git", &["rev-list", "origin/main..feat/x"], "abc\n")
+                .ok("git", &["remote", "get-url", "origin"], &clone_url)
+                .ok("git", &["rev-parse", "feat/x"], "abc\n")
+                .ok("git", &["ls-remote", "--heads", "origin", "feat/x"], "")
+                .ok(
+                    "fj",
+                    &[
+                        "--host",
+                        host.as_str(),
+                        "pr",
+                        "search",
+                        "--repo",
+                        repo.as_str(),
+                        "--state",
+                        "open",
+                        "--json",
+                    ],
+                    "[]",
+                )
+                .ok(
+                    "git",
+                    &[
+                        "push",
+                        "--no-verify",
+                        "--set-upstream",
+                        "origin",
+                        "feat/x:feat/x",
+                    ],
+                    "",
+                )
+                .ok("git", &["log", "-1", "--format=%s", "feat/x"], "feat: x\n")
+                .ok(
+                    "git",
+                    &["log", "-1", "--format=%b", "feat/x"],
+                    "body\n\n#MX-16\n",
+                )
+                .ok(
+                    "git",
+                    &["rev-parse", "--absolute-git-dir"],
+                    &git_dir.to_string_lossy(),
+                )
+                .ok(
+                    "fj",
+                    &[
+                        "--host",
+                        host.as_str(),
+                        "pr",
+                        "create",
+                        "WIP: feat: x",
+                        "--body-file",
+                        body_path.as_str(),
+                        "--head",
+                        "feat/x",
+                        "--json",
+                    ],
+                    &format!(r#"{{"number":7,"html_url":"{pulls_url}"}}"#),
+                )
+                .ok_prefix(&gate_comment_prefix, "")
+                .ok_prefix("yt issue comment MX-16", "")
+                .ok(
+                    "yt",
+                    &["issue", "set-field", "MX-16", "AI Agent", "Failed"],
+                    "",
+                ),
+        );
+        let backend = CliBackend::new(runner.clone()).with_git_retry_waits([Duration::ZERO; 3]);
+        let mut s = src();
+        s.check_command_env = Some("CLAUDE_RUN_TEST_UNSET_CHECK_VAR_XYZ".into());
+        let res = finalize(
+            &backend,
+            &backend,
+            &s,
+            &job(),
+            dir.path(),
+            &ok_result(),
+            PrStrategy::Branch,
+            None,
+            Duration::from_secs(1800),
+            false,
+            None,
+            test_comment_run(),
+            None,
+            None,
+            1,
+            1000,
+        )
+        .unwrap();
+        assert_eq!(
+            res,
+            Finalized::Failed {
+                cause: "SPEC-3.3.20 through SPEC-3.3.25 verification gate failed (`none`)"
+                    .to_string(),
+                pr_step: Some("verify"),
+                requeued: false,
+                pr_number: Some(7),
+                head_branch: Some("feat/x".into()),
+            }
+        );
+        let calls = runner.calls.lock().unwrap();
+        assert!(
+            calls
+                .iter()
+                .any(|c| c == "git push --no-verify --set-upstream origin feat/x:feat/x"),
+            "{calls:?}"
+        );
+        assert!(
+            calls.iter().any(|c| c.contains("pr create")),
+            "the draft PR from the push must still be created: {calls:?}"
+        );
+        assert!(
+            !calls.iter().any(|c| c.contains("pr edit")),
+            "a gate failure must never promote the draft PR: {calls:?}"
+        );
+        assert!(
+            calls.iter().any(|c| c.contains("pr comment")),
+            "the gate failure must be posted on the PR: {calls:?}"
+        );
+        let comment_call = calls
+            .iter()
+            .find(|c| c.starts_with("yt issue comment MX-16"))
+            .unwrap_or_else(|| panic!("no issue comment call found: {calls:?}"));
+        assert!(
+            comment_call.contains("Incomplete configuration"),
+            "the issue comment must name the incomplete-configuration cause: {comment_call}"
+        );
+        assert!(
+            comment_call.contains("CLAUDE_RUN_TEST_UNSET_CHECK_VAR_XYZ"),
+            "the issue comment must name the unset variable: {comment_call}"
         );
         assert!(
             calls
@@ -15754,6 +16364,22 @@ mod tests {
         );
     }
 
+    /// SPEC-3.3.37: run `f` with `CLAUDE_RUN_CHECK_COMMAND` set to `cmd`, so a
+    /// test exercises the real `resolve_check_command` env lookup against a
+    /// stub script instead of a task runner. Serialized against other env
+    /// mutators via `path_env_lock` and restored afterward.
+    fn with_check_command_env<T>(cmd: &str, f: impl FnOnce() -> T) -> T {
+        let _guard = crate::testutil::path_env_lock();
+        let prev = std::env::var("CLAUDE_RUN_CHECK_COMMAND").ok();
+        std::env::set_var("CLAUDE_RUN_CHECK_COMMAND", cmd);
+        let result = f();
+        match prev {
+            Some(v) => std::env::set_var("CLAUDE_RUN_CHECK_COMMAND", v),
+            None => std::env::remove_var("CLAUDE_RUN_CHECK_COMMAND"),
+        }
+        result
+    }
+
     // Set a local git identity. `git clone` does not copy the
     // origin's local `user.*`, and CI's container has no global or
     // auto-detectable identity, so every repo that commits must set its own or
@@ -15886,34 +16512,30 @@ mod tests {
 
     // ---- post-clone pre-commit hook install -----------------
 
-    fn just_available() -> bool {
-        Command::new("just")
-            .arg("--version")
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .map(|s| s.success())
-            .unwrap_or(false)
+    /// SPEC-3.3.37: a stub script in a temp dir, no task runner.
+    fn install_hooks_stub(dir: &Path) -> action::ResolvedCommand {
+        let script = dir.join("install-hooks.sh");
+        crate::testutil::write_stub(
+            &script,
+            "#!/usr/bin/env sh\nprintf '#!/usr/bin/env sh\\nexit 0\\n' > .git/hooks/pre-commit\nchmod +x .git/hooks/pre-commit\n",
+        );
+        action::ResolvedCommand::Command {
+            var: "CLAUDE_RUN_INSTALL_HOOKS_COMMAND".to_string(),
+            words: vec![script.display().to_string()],
+        }
     }
 
     #[test]
-    fn install_hooks_writes_executable_hook_when_recipe_present() {
-        if !just_available() {
-            eprintln!("skipping: `just` not on PATH");
-            return;
-        }
+    fn install_hooks_writes_executable_hook_when_configured() {
         let dir = tempfile::tempdir().unwrap();
         git_in(dir.path(), &["init"]);
-        // A minimal, portable install-hooks recipe (sh, no nu) mirroring the
-        // real one: it rewrites .git/hooks/pre-commit and marks it executable.
-        std::fs::write(
-            dir.path().join("justfile"),
-            "install-hooks:\n    #!/usr/bin/env sh\n    printf '#!/usr/bin/env sh\\nexec just pre-commit\\n' > .git/hooks/pre-commit\n    chmod +x .git/hooks/pre-commit\n",
-        )
-        .unwrap();
+        let resolved = install_hooks_stub(dir.path());
 
-        // SPEC-3.14.4: a recipe that ran reports `Some(ok)` so `run_pre` times it.
-        assert_eq!(install_hooks(dir.path()), Some(true));
+        // SPEC-3.3.34: a command that ran reports `Some(Ran(ok))` so `run_pre` times it.
+        assert_eq!(
+            install_hooks(dir.path(), &resolved),
+            Some(InstallHooksOutcome::Ran(true))
+        );
 
         let hook = dir.path().join(".git/hooks/pre-commit");
         assert!(hook.exists(), "hook must be written");
@@ -15926,36 +16548,99 @@ mod tests {
     }
 
     #[test]
-    fn install_hooks_is_a_noop_without_a_recipe() {
-        // A repo with no justfile (so no install-hooks recipe) must not gain a
-        // hook and must not fail the bootstrap. Environment-independent: holds
-        // whether or not `just` is installed.
+    fn install_hooks_is_a_noop_when_disabled() {
+        // No `*_env` key and no default variable set: install-hooks is disabled.
+        // Must not gain a hook and must not fail the bootstrap.
         let dir = tempfile::tempdir().unwrap();
         git_in(dir.path(), &["init"]);
-        // SPEC-3.14.4: nothing ran, so there is no `hook_install` step.
-        assert_eq!(install_hooks(dir.path()), None);
+        // SPEC-3.3.34: nothing ran, so there is no `hook_install` step.
+        assert_eq!(
+            install_hooks(dir.path(), &action::ResolvedCommand::Disabled),
+            None
+        );
         assert!(
             !dir.path().join(".git/hooks/pre-commit").exists(),
-            "no recipe means no hook"
+            "disabled means no hook"
         );
     }
 
     #[test]
     fn install_hooks_is_idempotent() {
-        if !just_available() {
-            eprintln!("skipping: `just` not on PATH");
-            return;
-        }
         let dir = tempfile::tempdir().unwrap();
         git_in(dir.path(), &["init"]);
-        std::fs::write(
-            dir.path().join("justfile"),
-            "install-hooks:\n    #!/usr/bin/env sh\n    printf '#!/usr/bin/env sh\\nexec just pre-commit\\n' > .git/hooks/pre-commit\n    chmod +x .git/hooks/pre-commit\n",
-        )
-        .unwrap();
-        install_hooks(dir.path());
-        install_hooks(dir.path());
+        let resolved = install_hooks_stub(dir.path());
+        install_hooks(dir.path(), &resolved);
+        install_hooks(dir.path(), &resolved);
         assert!(dir.path().join(".git/hooks/pre-commit").exists());
+    }
+
+    /// SPEC-3.3.35: a named `*_env` key whose variable is unset at run time
+    /// is an incomplete configuration, not a disabled command: no hook is
+    /// written and the outcome names the variable.
+    #[test]
+    fn install_hooks_unset_var_is_an_incomplete_configuration() {
+        let dir = tempfile::tempdir().unwrap();
+        git_in(dir.path(), &["init"]);
+        let outcome = install_hooks(
+            dir.path(),
+            &action::ResolvedCommand::UnsetVar {
+                var: "MY_HOOKS".to_string(),
+            },
+        );
+        match outcome {
+            Some(InstallHooksOutcome::IncompleteConfig(cause)) => {
+                assert!(cause.contains("MY_HOOKS"), "{cause}")
+            }
+            _ => panic!("expected an IncompleteConfig outcome naming the variable"),
+        }
+        assert!(!dir.path().join(".git/hooks/pre-commit").exists());
+    }
+
+    /// SPEC-3.3.35: a variable that is set but unparsable is also an
+    /// incomplete configuration.
+    #[test]
+    fn install_hooks_invalid_is_an_incomplete_configuration() {
+        let dir = tempfile::tempdir().unwrap();
+        git_in(dir.path(), &["init"]);
+        let outcome = install_hooks(
+            dir.path(),
+            &action::ResolvedCommand::Invalid {
+                var: "MY_HOOKS".to_string(),
+                reason: "is empty".to_string(),
+            },
+        );
+        match outcome {
+            Some(InstallHooksOutcome::IncompleteConfig(cause)) => {
+                assert!(cause.contains("MY_HOOKS"), "{cause}");
+                assert!(cause.contains("is empty"), "{cause}");
+            }
+            _ => panic!("expected an IncompleteConfig outcome naming the variable"),
+        }
+        assert!(!dir.path().join(".git/hooks/pre-commit").exists());
+    }
+
+    /// SPEC-3.3.35: a resolved command whose program cannot even be spawned
+    /// (a path that does not exist) is also an incomplete configuration,
+    /// never a hard pickup failure.
+    #[test]
+    fn install_hooks_program_not_found_is_an_incomplete_configuration() {
+        let dir = tempfile::tempdir().unwrap();
+        git_in(dir.path(), &["init"]);
+        let outcome = install_hooks(
+            dir.path(),
+            &action::ResolvedCommand::Command {
+                var: "MY_HOOKS".to_string(),
+                words: vec!["/definitely/does/not/exist/claude-run-hooks-bin".to_string()],
+            },
+        );
+        match outcome {
+            Some(InstallHooksOutcome::IncompleteConfig(cause)) => {
+                assert!(cause.contains("MY_HOOKS"), "{cause}");
+                assert!(cause.contains("was not found"), "{cause}");
+            }
+            _ => panic!("expected an IncompleteConfig outcome naming the variable and program"),
+        }
+        assert!(!dir.path().join(".git/hooks/pre-commit").exists());
     }
 
     // Build an origin + single-branch clone, mimicking the shallow
@@ -16102,10 +16787,10 @@ mod tests {
             "abc123",
             "def456",
             "src/foo.rs",
-            "running ``just pre-push`` failed: exit 1",
+            "running ``check.sh`` failed: exit 1",
         );
         assert!(
-            body.contains("running ``just pre-push`` failed: exit 1"),
+            body.contains("running ``check.sh`` failed: exit 1"),
             "the detail text itself must still be present: {body}"
         );
         assert!(
@@ -16295,7 +16980,7 @@ mod tests {
             None,
         );
         assert!(
-            body.contains("just pre-push"),
+            body.contains("pre-push"),
             "the failed command must still be named: {body}"
         );
         assert!(
@@ -16418,7 +17103,7 @@ mod tests {
         .unwrap();
         let body = forge.captured.lock().unwrap().clone().unwrap();
         assert!(
-            body.contains("just pre-push"),
+            body.contains("pre-push"),
             "the PR comment must still name the failed command: {body}"
         );
         assert!(
@@ -16992,7 +17677,7 @@ mod tests {
             2,
             3,
             &dir.join("gate-output.log"),
-            &|_: &str| {},
+            &|_, _| {},
             None,
             &|_| {},
             previous,
@@ -19579,7 +20264,7 @@ mod tests {
             1,
             1000,
             &dir.path().join("gate-output.log"),
-            &|_: &str| {},
+            &|_, _| {},
             None,
             &sink,
             None,

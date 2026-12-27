@@ -3,7 +3,7 @@
 //! instead of being summarized by one `job_outcomes.duration_ms`.
 //!
 //! [`StepRecorder`] times the runner-owned steps directly; [`derive_claude_steps`]
-//! and [`classify_bash_command`] derive the `coding` / `check` / `build` steps
+//! and [`classify_bash_command`] derive the `coding` / `check` steps
 //! from a `claude` invocation's stream log after the attempt (SPEC-3.14.5).
 //! Every gap the recorder never saw a step for is written back as its own
 //! `kind = "other", label = "unaccounted"` row (SPEC-3.14.7), so
@@ -25,7 +25,6 @@ pub enum StepKind {
     PostgresHealthy,
     Coding,
     Check,
-    Build,
     Checkpoint,
     Push,
     PrCreate,
@@ -45,7 +44,6 @@ impl StepKind {
             StepKind::PostgresHealthy => "postgres_healthy",
             StepKind::Coding => "coding",
             StepKind::Check => "check",
-            StepKind::Build => "build",
             StepKind::Checkpoint => "checkpoint",
             StepKind::Push => "push",
             StepKind::PrCreate => "pr_create",
@@ -161,7 +159,7 @@ impl Outcome {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ClaudeStep {
     pub kind: StepKind,
-    pub label: &'static str,
+    pub label: String,
     pub start: DateTime<Utc>,
     pub end: DateTime<Utc>,
     pub detail: Option<&'static str>,
@@ -256,26 +254,26 @@ pub fn stage_spans(lines: &[TimedLine], end: DateTime<Utc>) -> Vec<StageSpan> {
 /// With no stage spans the result is the single `parent` row, which the caller
 /// flags [`SUBSTEPS_UNKNOWN`].
 pub fn tile_check(
-    parent: &'static str,
+    parent: &str,
     start: DateTime<Utc>,
     end: DateTime<Utc>,
     stages: &[StageSpan],
-) -> Vec<(&'static str, DateTime<Utc>, DateTime<Utc>)> {
+) -> Vec<(String, DateTime<Utc>, DateTime<Utc>)> {
     let mut rows = Vec::new();
     let mut cursor = start;
     for st in stages {
         let s = st.start.clamp(start, end);
         let e = st.end.clamp(start, end);
         if s > cursor {
-            rows.push((parent, cursor, s));
+            rows.push((parent.to_string(), cursor, s));
         }
         if e > s.max(cursor) {
-            rows.push((st.label, s.max(cursor), e));
+            rows.push((st.label.to_string(), s.max(cursor), e));
             cursor = e;
         }
     }
     if end > cursor {
-        rows.push((parent, cursor, end));
+        rows.push((parent.to_string(), cursor, end));
     }
     rows
 }
@@ -283,7 +281,7 @@ pub fn tile_check(
 /// A verification-gate run's timing (SPEC-3.3.20 through SPEC-3.3.25, SPEC-3.14.1 through SPEC-3.14.9).
 #[derive(Debug, Clone)]
 pub struct GateTiming {
-    pub command: &'static str,
+    pub command: String,
     pub start: DateTime<Utc>,
     pub end: DateTime<Utc>,
     pub ok: bool,
@@ -295,7 +293,7 @@ pub struct GateTiming {
 #[derive(Debug, Clone)]
 pub struct StepSpan {
     pub kind: StepKind,
-    pub label: &'static str,
+    pub label: String,
     pub start: DateTime<Utc>,
     pub end: DateTime<Utc>,
     pub ok: bool,
@@ -312,14 +310,14 @@ pub fn gate_spans(g: &GateTiming) -> Vec<StepSpan> {
     if g.stages.is_empty() {
         return vec![StepSpan {
             kind: StepKind::Gate,
-            label: g.command,
+            label: g.command.clone(),
             start: g.start,
             end: g.end,
             ok: g.ok,
             detail: Some(SUBSTEPS_UNKNOWN),
         }];
     }
-    tile_check(g.command, g.start, g.end, &g.stages)
+    tile_check(&g.command, g.start, g.end, &g.stages)
         .into_iter()
         .map(|(label, start, end)| StepSpan {
             kind: if label == g.command {
@@ -376,7 +374,7 @@ impl<'a> StepRecorder<'a> {
     /// Record a batch of finished steps (SPEC-3.14.4).
     pub async fn record_spans(&mut self, stage: &str, spans: &[StepSpan]) {
         for s in spans {
-            self.record(stage, s.kind, s.label, s.start, s.end, s.ok, s.detail)
+            self.record(stage, s.kind, &s.label, s.start, s.end, s.ok, s.detail)
                 .await;
         }
     }
@@ -768,57 +766,35 @@ pub fn carve_steps(
     out
 }
 
-/// SPEC-3.14.5: classify a Bash tool call by its command text alone.
-/// Word-exact matching (not substring) so `git checkout` never matches
-/// `check` and `unchecked_foo.sh` never matches `check`. A repo's own
-/// pre-commit / pre-push / check / verify recipe wins over a generic build or
-/// ad-hoc test/lint command; anything unmatched is `other`, never silently
-/// `coding` (SPEC-3.14.5: "A command that matches no rule is `other`").
-pub fn classify_bash_command(cmd: &str) -> (StepKind, &'static str) {
-    let lower = cmd.to_lowercase();
-    let words: Vec<&str> = lower
-        .split(|c: char| c.is_whitespace() || matches!(c, '&' | '|' | ';' | '(' | ')'))
-        .filter(|w| !w.is_empty())
-        .collect();
-    let has = |w: &str| words.contains(&w);
-
-    if has("pre-commit") {
-        return (StepKind::Check, "pre-commit");
-    }
-    if has("pre-push") {
-        return (StepKind::Check, "pre-push");
-    }
-    if has("verify") {
-        return (StepKind::Check, "verify");
-    }
-    if has("check") {
-        return (StepKind::Check, "check");
-    }
-    if has("build") {
-        return (StepKind::Build, "build");
-    }
-    const AD_HOC: &[&str] = &[
-        "test", "tests", "pytest", "jest", "vitest", "rspec", "lint", "clippy", "eslint", "flake8",
-        "mypy", "tox",
-    ];
-    if words.iter().any(|w| AD_HOC.contains(w)) {
-        return (StepKind::Check, "ad-hoc");
+/// SPEC-3.14.5: classify a Bash tool call by its command text alone. A
+/// command beginning with the action's own resolved check command (`None`
+/// when no check command is configured) is `check`; anything else is
+/// `other`, never silently `coding` (SPEC-3.14.5: "A command that matches no
+/// rule is `other`"). No command is classified by recipe name or tool name,
+/// so none is a `build`.
+pub fn classify_bash_command(cmd: &str, check_command: Option<&str>) -> (StepKind, &'static str) {
+    if let Some(check_command) = check_command {
+        if !check_command.is_empty() && cmd.trim_start().starts_with(check_command) {
+            return (StepKind::Check, "check");
+        }
     }
     (StepKind::Other, "other")
 }
 
-/// SPEC-3.14.5: derive the `coding` / `check` / `build` / `other` steps
+/// SPEC-3.14.5: derive the `coding` / `check` / `other` steps
 /// for one `claude.invoke` call from its stream log. The time between
 /// recognized Bash tool calls is `coding`; a Bash call's own span runs from
 /// the `ts` of the `tool_use` line to the `ts` of the next stream-log line
 /// (the stamped arrival time of its result), clamped to
 /// `[invoke_start, invoke_end]`. The returned steps cover the whole
 /// `[invoke_start, invoke_end]` span with no gaps, so nothing here falls into
-/// the recorder's `unaccounted` remainder.
+/// the recorder's `unaccounted` remainder. `check_command` is the action's
+/// resolved check command text (SPEC-3.3.33), or `None` when it is disabled.
 pub fn derive_claude_steps(
     stream_log: &std::path::Path,
     invoke_start: DateTime<Utc>,
     invoke_end: DateTime<Utc>,
+    check_command: Option<&str>,
 ) -> std::io::Result<Vec<ClaudeStep>> {
     let raw = std::fs::read_to_string(stream_log)?;
     struct Event {
@@ -914,7 +890,7 @@ pub fn derive_claude_steps(
         if start > cursor {
             steps.push(ClaudeStep {
                 kind: StepKind::Coding,
-                label: "coding",
+                label: "coding".to_string(),
                 start: cursor,
                 end: start,
                 detail: None,
@@ -925,11 +901,11 @@ pub fn derive_claude_steps(
             .map(|n| n.ts)
             .unwrap_or(invoke_end)
             .clamp(start, invoke_end);
-        let (kind, label) = classify_bash_command(cmd);
+        let (kind, label) = classify_bash_command(cmd, check_command);
         if end > start {
             if kind == StepKind::Check {
                 // SPEC-3.14.6: the result arrives on the next line; its
-                // text names the recipe's stages and, when timed, their spans.
+                // text names the check command's stages and, when timed, their spans.
                 let lines = events
                     .get(i + 1)
                     .and_then(|n| n.result_text.as_deref())
@@ -949,7 +925,7 @@ pub fn derive_claude_steps(
             } else {
                 steps.push(ClaudeStep {
                     kind,
-                    label,
+                    label: label.to_string(),
                     start,
                     end,
                     detail: None,
@@ -961,7 +937,7 @@ pub fn derive_claude_steps(
     if invoke_end > cursor {
         steps.push(ClaudeStep {
             kind: StepKind::Coding,
-            label: "coding",
+            label: "coding".to_string(),
             start: cursor,
             end: invoke_end,
             detail: None,
@@ -984,7 +960,7 @@ mod tests {
         };
         let step = |kind, start, end| ClaudeStep {
             kind,
-            label: "x",
+            label: "x".to_string(),
             start: at(start),
             end: at(end),
             detail: None,
@@ -1009,76 +985,40 @@ mod tests {
     use super::*;
 
     #[test]
-    fn classifies_recipe_names_as_check() {
+    fn classifies_a_command_beginning_with_the_check_command_as_check() {
         assert_eq!(
-            classify_bash_command("just pre-commit"),
-            (StepKind::Check, "pre-commit")
-        );
-        assert_eq!(
-            classify_bash_command("just pre-push"),
-            (StepKind::Check, "pre-push")
-        );
-        assert_eq!(
-            classify_bash_command("just check"),
+            classify_bash_command("./ci/check.sh --all", Some("./ci/check.sh")),
             (StepKind::Check, "check")
         );
         assert_eq!(
-            classify_bash_command("npm run verify"),
-            (StepKind::Check, "verify")
+            classify_bash_command("./ci/check.sh", Some("./ci/check.sh")),
+            (StepKind::Check, "check")
         );
     }
 
     #[test]
-    fn classifies_build_commands() {
+    fn unmatched_or_unconfigured_commands_are_other_never_coding_or_build() {
         assert_eq!(
-            classify_bash_command("cargo build --release"),
-            (StepKind::Build, "build")
-        );
-        assert_eq!(
-            classify_bash_command("npm run build"),
-            (StepKind::Build, "build")
-        );
-        assert_eq!(
-            classify_bash_command("just build"),
-            (StepKind::Build, "build")
-        );
-    }
-
-    #[test]
-    fn classifies_ad_hoc_test_and_lint_commands() {
-        assert_eq!(
-            classify_bash_command("cargo test --lib"),
-            (StepKind::Check, "ad-hoc")
-        );
-        assert_eq!(
-            classify_bash_command("pytest -k foo"),
-            (StepKind::Check, "ad-hoc")
-        );
-        assert_eq!(
-            classify_bash_command("cargo clippy --all-targets"),
-            (StepKind::Check, "ad-hoc")
-        );
-    }
-
-    #[test]
-    fn unmatched_commands_are_other_never_coding() {
-        assert_eq!(
-            classify_bash_command("git checkout main"),
+            classify_bash_command("git checkout main", Some("./ci/check.sh")),
             (StepKind::Other, "other")
         );
-        assert_eq!(classify_bash_command("ls -la"), (StepKind::Other, "other"));
         assert_eq!(
-            classify_bash_command("echo unchecked"),
+            classify_bash_command("cargo build --release", Some("./ci/check.sh")),
+            (StepKind::Other, "other")
+        );
+        assert_eq!(
+            classify_bash_command("./ci/check.sh --all", None),
             (StepKind::Other, "other")
         );
     }
 
     /// A recorded-shaped stream log: an init event, two assistant turns each
-    /// with a Bash `tool_use` (one `just pre-push`, one an unmatched `ls`),
-    /// a user tool_result after each, then a terminal result, each line
-    /// stamped with an increasing `ts` the way `crate::claude::stamp_line`
-    /// stamps every real line. Exercises the classifier end to end against a
-    /// log shaped like a real recording rather than one line in isolation.
+    /// with a Bash `tool_use` (one running the configured check command, one
+    /// an unmatched `ls`), a user tool_result after each, then a terminal
+    /// result, each line stamped with an increasing `ts` the way
+    /// `crate::claude::stamp_line` stamps every real line. Exercises the
+    /// classifier end to end against a log shaped like a real recording
+    /// rather than one line in isolation.
     #[test]
     fn derives_steps_from_a_recorded_shaped_log() {
         let dir = tempfile::tempdir().unwrap();
@@ -1098,7 +1038,7 @@ mod tests {
             line(0, r#"{"type":"system","subtype":"init"}"#),
             line(
                 5,
-                r#"{"type":"assistant","message":{"content":[{"type":"tool_use","name":"Bash","input":{"command":"just pre-push"}}]}}"#,
+                r#"{"type":"assistant","message":{"content":[{"type":"tool_use","name":"Bash","input":{"command":"./ci/check.sh"}}]}}"#,
             ),
             line(65, r#"{"type":"user","message":{"content":[]}}"#),
             line(
@@ -1115,16 +1055,17 @@ mod tests {
 
         let invoke_start = base;
         let invoke_end = base + chrono::Duration::seconds(90);
-        let steps = derive_claude_steps(&log, invoke_start, invoke_end).unwrap();
+        let steps =
+            derive_claude_steps(&log, invoke_start, invoke_end, Some("./ci/check.sh")).unwrap();
 
-        // coding(0..5), check/pre-push(5..65), coding(65..70), other(70..71), coding(71..90)
+        // coding(0..5), check(5..65), coding(65..70), other(70..71), coding(71..90)
         assert_eq!(steps.len(), 5, "{steps:?}");
         assert_eq!(steps[0].kind, StepKind::Coding);
         assert_eq!(
             steps[1],
             ClaudeStep {
                 kind: StepKind::Check,
-                label: "pre-push",
+                label: "check".to_string(),
                 start: base + chrono::Duration::seconds(5),
                 end: base + chrono::Duration::seconds(65),
                 detail: Some(SUBSTEPS_UNKNOWN),
@@ -1274,11 +1215,11 @@ mod tests {
         assert_eq!(
             rows,
             vec![
-                ("pre-push", at(0), at(2)),
-                ("fmt", at(2), at(12)),
-                ("clippy", at(12), at(72)),
-                ("test", at(72), at(192)),
-                ("pre-push", at(192), at(200)),
+                ("pre-push".to_string(), at(0), at(2)),
+                ("fmt".to_string(), at(2), at(12)),
+                ("clippy".to_string(), at(12), at(72)),
+                ("test".to_string(), at(72), at(192)),
+                ("pre-push".to_string(), at(192), at(200)),
             ]
         );
         let total: chrono::Duration = rows.iter().map(|r| r.2 - r.1).sum();
@@ -1295,7 +1236,7 @@ mod tests {
         assert!(stage_spans(&lines, at(100)).is_empty());
         assert_eq!(
             tile_check("pre-push", at(0), at(100), &[]),
-            vec![("pre-push", at(0), at(100))],
+            vec![("pre-push".to_string(), at(0), at(100))],
             "no boundary: one row, never zero-length sub-steps"
         );
     }
@@ -1323,7 +1264,7 @@ mod tests {
         };
         let lines = [
             line(0, serde_json::json!({"type":"system","subtype":"init"})),
-            line(10, bash("just pre-push")),
+            line(10, bash("./ci/check.sh")),
             line(
                 100,
                 result(
@@ -1331,15 +1272,15 @@ mod tests {
                      2026-01-01T00:00:20Z [pre-push] cargo test\n",
                 ),
             ),
-            line(110, bash("just check")),
+            line(110, bash("./ci/check.sh")),
             line(150, result("everything passed")),
         ];
         std::fs::write(&log, lines.join("\n") + "\n").unwrap();
-        let steps = derive_claude_steps(&log, at(0), at(160)).unwrap();
+        let steps = derive_claude_steps(&log, at(0), at(160), Some("./ci/check.sh")).unwrap();
         let checks: Vec<_> = steps
             .iter()
             .filter(|s| s.kind == StepKind::Check)
-            .map(|s| (s.label, (s.end - s.start).num_seconds(), s.detail))
+            .map(|s| (s.label.as_str(), (s.end - s.start).num_seconds(), s.detail))
             .collect();
         assert_eq!(
             checks,
@@ -1361,9 +1302,9 @@ mod tests {
             .await
             .unwrap();
         let mut recorder = StepRecorder::new(&pool, run_id, "youtrack", "T-1", 1);
-        let span = |kind, label, start, end| StepSpan {
+        let span = |kind, label: &str, start, end| StepSpan {
             kind,
-            label,
+            label: label.to_string(),
             start: at(start),
             end: at(end),
             ok: true,
@@ -1382,7 +1323,7 @@ mod tests {
             .record_gate(
                 "initial",
                 &GateTiming {
-                    command: "pre-push",
+                    command: "pre-push".to_string(),
                     start: at(8),
                     end: at(20),
                     ok: true,
@@ -1419,7 +1360,7 @@ mod tests {
             .record_gate(
                 "initial",
                 &GateTiming {
-                    command: "pre-push",
+                    command: "pre-push".to_string(),
                     start: at(0),
                     end: at(100),
                     ok: true,
@@ -1435,7 +1376,7 @@ mod tests {
             .record_gate(
                 "initial",
                 &GateTiming {
-                    command: "check",
+                    command: "check".to_string(),
                     start: at(100),
                     end: at(130),
                     ok: true,
@@ -1470,9 +1411,9 @@ mod tests {
     /// latest end is returned so the caller's next step starts after them.
     #[test]
     fn stashed_conflict_resolution_and_gate_spans_drain_in_order() {
-        let span = |kind, label, start, end| StepSpan {
+        let span = |kind, label: &str, start, end| StepSpan {
             kind,
-            label,
+            label: label.to_string(),
             start: at(start),
             end: at(end),
             ok: true,
@@ -1490,7 +1431,7 @@ mod tests {
         stash_step_spans(
             "T-DRAIN",
             gate_spans(&GateTiming {
-                command: "pre-push",
+                command: "pre-push".to_string(),
                 start: at(30),
                 end: at(45),
                 ok: true,
