@@ -359,9 +359,10 @@ pub enum ResolvedCommand {
     /// Neither a named `*_env` key nor the default variable is set
     /// (`SPEC-3.3.34`): the command is disabled.
     Disabled,
-    /// The resolved command line, split into POSIX shell words. `[0]` is the
-    /// program, run directly with no shell.
-    Command(Vec<String>),
+    /// The resolved command line, split into POSIX shell words (`words[0]`
+    /// is the program, run directly with no shell), and the variable it came
+    /// from, so a spawn failure can still name the variable (`SPEC-3.3.35`).
+    Command { var: String, words: Vec<String> },
     /// SPEC-3.3.35: a `*_env` key names a variable that is unset. An
     /// incomplete configuration at run time; not fatal at daemon start,
     /// since the variable may simply not apply to this host yet.
@@ -401,12 +402,62 @@ impl ResolvedCommand {
                     };
                 }
                 match shlex::split(&raw) {
-                    Some(words) if !words.is_empty() => ResolvedCommand::Command(words),
+                    Some(words) if !words.is_empty() => ResolvedCommand::Command {
+                        var: var.to_string(),
+                        words,
+                    },
                     _ => ResolvedCommand::Invalid {
                         var: var.to_string(),
                         reason: "could not be split into shell words".to_string(),
                     },
                 }
+            }
+        }
+    }
+
+    /// Human-readable text for the resolved command line, used in prompts,
+    /// log lines and comments. `None` when there is no command to show
+    /// (`Disabled`, `UnsetVar`, `Invalid`).
+    pub fn display(&self) -> Option<String> {
+        match self {
+            ResolvedCommand::Command { words, .. } => Some(shlex::try_join(words.iter().map(String::as_str)).unwrap_or_else(|_| words.join(" "))),
+            _ => None,
+        }
+    }
+
+    /// SPEC-3.3.35: the "Incomplete configuration: ..." cause for a command
+    /// that could not even start, naming the variable and (when known) the
+    /// program and the operating-system reason. `field` is the `*_env` key
+    /// name (`check_command_env` / `install_hooks_command_env`), used only
+    /// when `self` is `UnsetVar` (a named key points at nothing); every other
+    /// case names the variable that was actually used instead, matching
+    /// `SPEC-3.3.35`'s own example. Returns `None` for `Disabled`.
+    pub fn incomplete_configuration_cause(
+        &self,
+        field: &str,
+        spawn_error: Option<&std::io::Error>,
+    ) -> Option<String> {
+        match self {
+            ResolvedCommand::Disabled => None,
+            ResolvedCommand::UnsetVar { var } => Some(format!(
+                "Incomplete configuration: `{field}` names `{var}`, which is unset."
+            )),
+            ResolvedCommand::Invalid { var, reason } => {
+                Some(format!("Incomplete configuration: `{var}` {reason}."))
+            }
+            ResolvedCommand::Command { var, words } => {
+                let err = spawn_error?;
+                let program = words.first().map(String::as_str).unwrap_or("");
+                let cause = match err.kind() {
+                    std::io::ErrorKind::NotFound => "was not found".to_string(),
+                    std::io::ErrorKind::PermissionDenied => {
+                        "could not be run (permission denied)".to_string()
+                    }
+                    _ => format!("could not be run (invalid format: {err})"),
+                };
+                Some(format!(
+                    "Incomplete configuration: `{var}` runs `{program}`, which {cause}."
+                ))
             }
         }
     }

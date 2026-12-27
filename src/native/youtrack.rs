@@ -453,6 +453,7 @@ async fn run_youtrack(ctx: NativeContext<'_>) -> Result<()> {
                     pool: pool.clone(),
                     run_id,
                     action_name: action.name.clone(),
+                    src: src.clone(),
                 }));
             if let Err(e) = state::run_inflight_add(&pool, run_id, &job.key, &inflight_ckey).await {
                 warn!(error = %e, "run_inflight_add failed (non-fatal)");
@@ -2519,12 +2520,19 @@ async fn process_job(
         // The clone, checkpoint and review rows are already stored
         // and loaded above; only the derived steps are still to add.
         if let Some((log_path, invoke_start, invoke_end)) = claude_span.as_ref() {
-            match crate::attempt_steps::derive_claude_steps(log_path, *invoke_start, *invoke_end) {
+            let resolved_check = src.resolve_check_command(|k| std::env::var(k).ok());
+            let check_command = resolved_check.display();
+            match crate::attempt_steps::derive_claude_steps(
+                log_path,
+                *invoke_start,
+                *invoke_end,
+                check_command.as_deref(),
+            ) {
                 Ok(steps) => {
                     let (pg_steps, holes) =
                         child_postgres_steps(log_path, &checkpoint_spans, &action.name, key);
                     for step in crate::attempt_steps::carve_steps(steps, &holes) {
-                        push_row(step.kind.as_str(), step.label, step.start, step.end, true);
+                        push_row(step.kind.as_str(), &step.label, step.start, step.end, true);
                     }
                     for pg in &pg_steps {
                         push_row(pg.kind.as_str(), pg.kind.as_str(), pg.start, pg.end, pg.ok);
@@ -2886,7 +2894,14 @@ async fn process_job(
     } else {
         let mut recorder = recorder.lock().await;
         if let Some((log_path, invoke_start, invoke_end)) = claude_span.as_ref() {
-            match crate::attempt_steps::derive_claude_steps(log_path, *invoke_start, *invoke_end) {
+            let resolved_check = src.resolve_check_command(|k| std::env::var(k).ok());
+            let check_command = resolved_check.display();
+            match crate::attempt_steps::derive_claude_steps(
+                log_path,
+                *invoke_start,
+                *invoke_end,
+                check_command.as_deref(),
+            ) {
                 Ok(steps) => {
                     // SPEC-3.14.4: the Postgres steps `test-postgres` timed
                     // itself, carved out of the derived steps.
@@ -2897,7 +2912,7 @@ async fn process_job(
                             .record(
                                 stage,
                                 step.kind,
-                                step.label,
+                                &step.label,
                                 step.start,
                                 step.end,
                                 true,
@@ -4020,9 +4035,30 @@ fn run_pre(
     *clone_timing = Some((clone_start, clone_end, clone_result.is_ok()));
     clone_result.map_err(|e| format!("git clone: {e}"))?;
     if src.install_hooks {
+        let resolved = src.resolve_install_hooks_command(|k| std::env::var(k).ok());
         let hook_start = chrono::Utc::now();
-        if let Some(ok) = install_hooks(workdir) {
-            *hook_timing = Some((hook_start, chrono::Utc::now(), ok));
+        match install_hooks(workdir, &resolved) {
+            None => {
+                info!(
+                    action = action_name,
+                    key = %job.key,
+                    "no install-hooks command is configured; skipping repo git hook install"
+                );
+            }
+            Some(InstallHooksOutcome::Ran(ok)) => {
+                *hook_timing = Some((hook_start, chrono::Utc::now(), ok));
+            }
+            Some(InstallHooksOutcome::IncompleteConfig(cause)) => {
+                warn!(
+                    action = action_name,
+                    key = %job.key,
+                    cause = %cause,
+                    "install-hooks command has an incomplete configuration; continuing without local pre-commit hook"
+                );
+                if let Err(e) = backend.comment(&job.key, &cause) {
+                    error!(action = action_name, key = %job.key, error = %e, "posting the install-hooks incomplete-configuration comment failed (continuing)");
+                }
+            }
         }
     } else {
         info!(
@@ -4034,68 +4070,70 @@ fn run_pre(
     Ok(())
 }
 
-/// SPEC-3.3.1 through SPEC-3.3.25: "install the repo's own git hooks (`just install-hooks`, when
-/// the clone has that recipe) ... best-effort: a repo with no
-/// `install-hooks` recipe, or a host without `just`, is left unchanged and
+/// SPEC-3.3.4, SPEC-3.3.33 through SPEC-3.3.35: the outcome of a real attempt
+/// to run the resolved install-hooks command, for the caller to time and log.
+/// `None` from [`install_hooks`] itself (not this enum) means the command is
+/// disabled and nothing was attempted.
+enum InstallHooksOutcome {
+    /// The command started and ran to completion; `bool` is its success.
+    Ran(bool),
+    /// SPEC-3.3.35: the command could not even start (an unset `*_env`
+    /// variable, or the resolved program itself could not be spawned).
+    IncompleteConfig(String),
+}
+
+/// SPEC-3.3.4, SPEC-3.3.33 through SPEC-3.3.35: "install the repo's own git hooks (the
+/// configured install-hooks command, when one is configured) ... best-effort:
+/// a disabled command, or one that cannot start, is left unchanged and
 /// pickup continues."
 ///
 /// Install the repo's git hooks on a fresh clone so a
 /// commit or push that fails the repo's local checks is blocked locally instead of only
-/// being caught by CI. Detects a `just
-/// install-hooks` recipe and, when present, runs it; the recipe is idempotent
-/// (it rewrites `.git/hooks/pre-commit`, `.git/hooks/commit-msg` and
-/// `.git/hooks/pre-push`), so running it on every clone is safe.
+/// being caught by CI. Runs the resolved install-hooks command with no probe
+/// (SPEC-3.3.35): the command is expected to be idempotent (rewriting
+/// `.git/hooks/pre-commit`, `.git/hooks/commit-msg` and `.git/hooks/pre-push`
+/// is the usual shape), so running it on every clone is safe.
 ///
 /// Non-fatal by contract: this is an additional local backstop, not a hard
-/// gate. A repo with no `install-hooks` recipe, or a host without `just`, is
-/// left unchanged and the bootstrap continues - failing the job here would be
-/// strictly worse than the CI-only status quo.
+/// gate. A disabled command, or one that cannot start, is left unchanged and
+/// the bootstrap continues - failing the job here would be strictly worse
+/// than the CI-only status quo.
 ///
-/// Returns `Some(ok)` when `just install-hooks` was run (`ok` is its success)
-/// and `None` when there was nothing to run, so the caller times only a real
-/// install (SPEC-3.14.4).
-fn install_hooks(workdir: &Path) -> Option<bool> {
-    // `just --show <recipe>` exits non-zero when the recipe (or the justfile
-    // itself) is absent, so it doubles as the presence probe with no output
-    // parsing. A spawn error means `just` is not installed: nothing to do.
-    match Command::new("just")
-        .current_dir(workdir)
-        .arg("--show")
-        .arg("install-hooks")
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-    {
-        Ok(s) if s.success() => {}
-        Ok(_) => return None, // no install-hooks recipe; leave the clone unchanged
-        Err(e) => {
-            info!(error = %e, "just not available; skipping pre-commit hook install");
-            return None;
+/// Returns `Some(outcome)` when the command was disabled is `None`, so the
+/// caller times only a real attempt (SPEC-3.14.4).
+fn install_hooks(workdir: &Path, resolved: &action::ResolvedCommand) -> Option<InstallHooksOutcome> {
+    let words = match resolved {
+        action::ResolvedCommand::Disabled => return None,
+        action::ResolvedCommand::UnsetVar { .. } | action::ResolvedCommand::Invalid { .. } => {
+            return Some(InstallHooksOutcome::IncompleteConfig(
+                resolved
+                    .incomplete_configuration_cause("install_hooks_command_env", None)
+                    .unwrap_or_default(),
+            ));
         }
-    }
-    match Command::new("just")
+        action::ResolvedCommand::Command { words, .. } => words,
+    };
+    match Command::new(&words[0])
+        .args(&words[1..])
         .current_dir(workdir)
-        .arg("install-hooks")
         .status()
     {
         Ok(s) if s.success() => {
             info!("installed repo pre-commit hook on fresh clone");
-            Some(true)
+            Some(InstallHooksOutcome::Ran(true))
         }
         Ok(s) => {
             warn!(
                 code = s.code(),
-                "just install-hooks failed; continuing without local pre-commit hook"
+                "install-hooks command failed; continuing without local pre-commit hook"
             );
-            Some(false)
+            Some(InstallHooksOutcome::Ran(false))
         }
-        Err(e) => {
-            warn!(
-                error = %e,
-                "running just install-hooks failed; continuing without local pre-commit hook"
-            );
-            Some(false)
-        }
+        Err(e) => Some(InstallHooksOutcome::IncompleteConfig(
+            resolved
+                .incomplete_configuration_cause("install_hooks_command_env", Some(&e))
+                .unwrap_or_default(),
+        )),
     }
 }
 
@@ -4121,29 +4159,33 @@ enum GateFailure {
     Cause(String),
 }
 
-/// SPEC-3.3.20 through SPEC-3.3.25: what the runner's own re-run of the repository's pre-push
-/// checks found, before any success outcome is recorded. `command` is the
-/// recipe the runner actually invoked (`"pre-push"` or `"check"`), or
-/// `None` when the clone has neither and the gate ran nothing. `failure`
+/// SPEC-3.3.20 through SPEC-3.3.25: what the runner's own re-run of the repository's check
+/// command found, before any success outcome is recorded. `command` is the
+/// resolved command line the runner actually invoked, or
+/// `None` when the check command is disabled and the gate ran nothing. `failure`
 /// carries the redacted, bounded combined stdout/stderr of a non-zero exit
 /// as [`GateFailure::Output`], or the reason the command never ran as
-/// [`GateFailure::Cause`]; `None` means the chosen recipe passed, or there
-/// was no recipe to run.
+/// [`GateFailure::Cause`]; `None` means the command passed, or there
+/// was no command to run.
 struct GateResult {
-    command: Option<&'static str>,
+    command: Option<String>,
+    /// The same command's POSIX shell words, for [`run_gate_on_base_branch`]
+    /// to re-run with no shell; `None` exactly when `command` is `None`.
+    words: Option<Vec<String>>,
     failure: Option<GateFailure>,
-    /// SPEC-3.14.1 through SPEC-3.14.9: when the recipe ran, its timing and timed stage spans, for
+    /// SPEC-3.14.1 through SPEC-3.14.9: when the command ran, its timing and timed stage spans, for
     /// the caller to hand to the step sink.
     timing: Option<crate::attempt_steps::GateTiming>,
 }
 
-/// Run `just <recipe>` in `workdir`, stamping each stdout line with its
-/// arrival time so the recipe's stage banners can be timed (SPEC-3.14.6).
-/// Returns the exit status, the full stdout and stderr, and the timed stdout
-/// lines. A reader thread that fails is an error, never a silently short log.
+/// Run `words` (already POSIX shell-word split, no shell) in `workdir`,
+/// stamping each stdout line with its arrival time so the command's stage
+/// banners can be timed (SPEC-3.14.6). Returns the exit status, the full
+/// stdout and stderr, and the timed stdout lines. A reader thread that fails
+/// is an error, never a silently short log.
 fn run_recipe_timed(
     workdir: &Path,
-    recipe: &str,
+    words: &[String],
 ) -> std::io::Result<(
     std::process::ExitStatus,
     String,
@@ -4151,9 +4193,9 @@ fn run_recipe_timed(
     Vec<crate::attempt_steps::TimedLine>,
 )> {
     use std::io::Read;
-    let mut child = Command::new("just")
+    let mut child = Command::new(&words[0])
+        .args(&words[1..])
         .current_dir(workdir)
-        .arg(recipe)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -4193,61 +4235,71 @@ fn run_recipe_timed(
     Ok((status, out_text, err_text, timed))
 }
 
-/// SPEC-3.3.20 through SPEC-3.3.25 "Verification gate": re-run the repository's own pre-push
-/// entrypoint in the clone before the runner records an attempt as
-/// successful, rather than trusting the agent's own report that checks
-/// passed (the gap that let two runs report passing checks while the
-/// repo's `pre-push` hook actually failed `cargo test --lib`). Tries `just
-/// pre-push`, then `just check`; mirrors `install_hooks`'s `just --show`
-/// presence probe, so a clone with neither recipe (or a host with no `just`)
-/// runs no command and is reported as such, never as a passed check.
-fn run_verification_gate(workdir: &Path) -> GateResult {
-    for recipe in ["pre-push", "check"] {
-        let probe = Command::new("just")
-            .current_dir(workdir)
-            .arg("--show")
-            .arg(recipe)
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
-        if !matches!(probe, Ok(s) if s.success()) {
-            continue;
-        }
-        let start = chrono::Utc::now();
-        let ran = run_recipe_timed(workdir, recipe);
-        let end = chrono::Utc::now();
-        return match ran {
-            Ok((status, stdout, stderr, timed)) => {
-                let timing = crate::attempt_steps::GateTiming {
-                    command: recipe,
-                    start,
-                    end,
-                    ok: status.success(),
-                    stages: crate::attempt_steps::stage_spans(&timed, end),
-                };
-                GateResult {
-                    command: Some(recipe),
-                    failure: (!status.success()).then(|| GateFailure::Output {
-                        stdout,
-                        stderr,
-                        code: status.code(),
-                    }),
-                    timing: Some(timing),
-                }
-            }
-            Err(e) => GateResult {
-                command: Some(recipe),
-                failure: Some(GateFailure::Cause(format!(
-                    "running `just {recipe}` failed: {e}"
-                ))),
+/// SPEC-3.3.20 through SPEC-3.3.25, SPEC-3.3.33 through SPEC-3.3.35 "Verification gate":
+/// re-run the repository's own resolved check command in the clone before the
+/// runner records an attempt as successful, rather than trusting the agent's
+/// own report that checks passed (the gap that let two runs report passing
+/// checks while the repo's own pre-push check actually failed `cargo test
+/// --lib`). Runs the resolved command with no probe (SPEC-3.3.35): a disabled
+/// command runs nothing and is reported as such, never as a passed check.
+fn run_verification_gate(workdir: &Path, resolved: &action::ResolvedCommand) -> GateResult {
+    let words = match resolved {
+        action::ResolvedCommand::Disabled => {
+            return GateResult {
+                command: None,
+                words: None,
+                failure: None,
                 timing: None,
-            },
-        };
-    }
-    GateResult {
-        command: None,
-        failure: None,
-        timing: None,
+            };
+        }
+        action::ResolvedCommand::UnsetVar { .. } | action::ResolvedCommand::Invalid { .. } => {
+            return GateResult {
+                command: None,
+                words: None,
+                failure: Some(GateFailure::Cause(
+                    resolved
+                        .incomplete_configuration_cause("check_command_env", None)
+                        .unwrap_or_default(),
+                )),
+                timing: None,
+            };
+        }
+        action::ResolvedCommand::Command { words, .. } => words,
+    };
+    let display = resolved.display().unwrap_or_default();
+    let start = chrono::Utc::now();
+    let ran = run_recipe_timed(workdir, words);
+    let end = chrono::Utc::now();
+    match ran {
+        Ok((status, stdout, stderr, timed)) => {
+            let timing = crate::attempt_steps::GateTiming {
+                command: display.clone(),
+                start,
+                end,
+                ok: status.success(),
+                stages: crate::attempt_steps::stage_spans(&timed, end),
+            };
+            GateResult {
+                command: Some(display),
+                words: Some(words.clone()),
+                failure: (!status.success()).then(|| GateFailure::Output {
+                    stdout,
+                    stderr,
+                    code: status.code(),
+                }),
+                timing: Some(timing),
+            }
+        }
+        Err(e) => GateResult {
+            command: Some(display),
+            words: Some(words.clone()),
+            failure: Some(GateFailure::Cause(
+                resolved
+                    .incomplete_configuration_cause("check_command_env", Some(&e))
+                    .unwrap_or_default(),
+            )),
+            timing: None,
+        },
     }
 }
 
@@ -4269,13 +4321,14 @@ struct BaseGateCheck {
     output: Option<(String, String)>,
 }
 
-/// SPEC-3.3.22: re-run `command` once more against the base branch
-/// tip, in a separate `git worktree` off this same clone (so the base
-/// branch's own history is used, never this attempt's branch), to tell a
-/// failure this attempt introduced apart from one the base branch already
-/// has. Only called for a [`GateFailure::Output`]; a gate that never ran
-/// (`GateFailure::Cause`) has nothing to compare.
-fn run_gate_on_base_branch(workdir: &Path, command: &str) -> BaseGateCheck {
+/// SPEC-3.3.22, SPEC-3.3.35: re-run the resolved check command (`words`) once
+/// more against the base branch tip, in a separate `git worktree` off this
+/// same clone (so the base branch's own history is used, never this
+/// attempt's branch), to tell a failure this attempt introduced apart from
+/// one the base branch already has. No probe: the command is run directly,
+/// as the gate itself does. Only called for a [`GateFailure::Output`]; a
+/// gate that never ran (`GateFailure::Cause`) has nothing to compare.
+fn run_gate_on_base_branch(workdir: &Path, words: &[String]) -> BaseGateCheck {
     let base_ref = match Command::new("git")
         .current_dir(workdir)
         .args(["rev-parse", "--abbrev-ref", "origin/HEAD"])
@@ -4348,28 +4401,7 @@ fn run_gate_on_base_branch(workdir: &Path, command: &str) -> BaseGateCheck {
             }
         }
     }
-    let probe = Command::new("just")
-        .current_dir(tmp.path())
-        .arg("--show")
-        .arg(command)
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status();
-    if !matches!(probe, Ok(s) if s.success()) {
-        let _ = Command::new("git")
-            .current_dir(workdir)
-            .args(["worktree", "remove", "--force"])
-            .arg(tmp.path())
-            .status();
-        return BaseGateCheck {
-            base_branch,
-            result: BaseGateResult::CouldNotRun(format!(
-                "the base branch has no `{command}` recipe"
-            )),
-            output: None,
-        };
-    }
-    let ran = run_recipe_timed(tmp.path(), command);
+    let ran = run_recipe_timed(tmp.path(), words);
     let _ = Command::new("git")
         .current_dir(workdir)
         .args(["worktree", "remove", "--force"])
@@ -4388,7 +4420,7 @@ fn run_gate_on_base_branch(workdir: &Path, command: &str) -> BaseGateCheck {
         Err(e) => BaseGateCheck {
             base_branch,
             result: BaseGateResult::CouldNotRun(format!(
-                "running `just {command}` on the base branch failed: {e}"
+                "running the check command on the base branch failed: {e}"
             )),
             output: None,
         },
@@ -4541,14 +4573,14 @@ fn store_gate_output_and_note(
                 let link = gate_output_link_text(public_url, run_id, key, attempt);
                 info!(key = %key, command, gate_output = %gate_output_path.display(), "SPEC-3.3.20 through SPEC-3.3.25 verification gate failed; full output stored");
                 record_gate_event(&format!(
-                    "SPEC-3.3.20 through SPEC-3.3.25 verification gate failed (`just {command}`); full output: {link}"
+                    "SPEC-3.3.20 through SPEC-3.3.25 verification gate failed (`{command}`); full output: {link}"
                 ));
                 format!("the full output is at {link}")
             }
             Err(e) => {
                 error!(key = %key, command, gate_output = %gate_output_path.display(), error = %e, "storing the SPEC-3.3.20 through SPEC-3.3.25 gate output failed");
                 record_gate_event(&format!(
-                "SPEC-3.3.20 through SPEC-3.3.25 verification gate failed (`just {command}`); storing its output failed: {e}"
+                "SPEC-3.3.20 through SPEC-3.3.25 verification gate failed (`{command}`); storing its output failed: {e}"
             ));
                 format!("storing it failed: {e}")
             }
@@ -5326,6 +5358,7 @@ struct FinalPushConflictResolver {
     pool: crate::db::DbPool,
     run_id: i64,
     action_name: String,
+    src: action::YoutrackSource,
 }
 
 impl ConflictResolver for FinalPushConflictResolver {
@@ -5369,7 +5402,7 @@ impl ConflictResolver for FinalPushConflictResolver {
             &self.key,
             vec![crate::attempt_steps::StepSpan {
                 kind: crate::attempt_steps::StepKind::ConflictResolution,
-                label: "conflict_resolution",
+                label: "conflict_resolution".to_string(),
                 start: pass_start,
                 end: chrono::Utc::now(),
                 ok: matches!(&invoked, Ok(r) if r.ok && !r.timed_out),
@@ -5404,12 +5437,13 @@ impl ConflictResolver for FinalPushConflictResolver {
         // push, rather than trusting the agent's own report; here it runs
         // before the push because a merge resolution that breaks the build
         // must not land as a fast-forward.
-        let gate = run_verification_gate(workdir);
+        let resolved_check = self.src.resolve_check_command(|k| std::env::var(k).ok());
+        let gate = run_verification_gate(workdir, &resolved_check);
         if let Some(t) = gate.timing.as_ref() {
             crate::attempt_steps::stash_step_spans(&self.key, crate::attempt_steps::gate_spans(t));
         }
         if let Some(failure) = gate.failure {
-            let command = gate.command.unwrap_or("none");
+            let command = gate.command.unwrap_or_else(|| "none".to_string());
             // The command's own output is never surfaced in the
             // issue/PR comment this error eventually reaches (it is already
             // stored with the run); it is still logged here so an operator
@@ -5423,14 +5457,14 @@ impl ConflictResolver for FinalPushConflictResolver {
                     code,
                 } => {
                     let output = provider::append_stdout_tail(&stderr, &stdout, &[]);
-                    error!(key = %self.key, command, code = ?code, output = %output, "conflict-resolution merge commit failed the SPEC-3.3.20 through SPEC-3.3.25 gate");
+                    error!(key = %self.key, command = %command, code = ?code, output = %output, "conflict-resolution merge commit failed the SPEC-3.3.20 through SPEC-3.3.25 gate");
                     String::new()
                 }
                 GateFailure::Cause(cause) => format!(": {cause}"),
             };
             return Err(Error::Other(anyhow::anyhow!(
                 "the conflict-resolution pass's merge commit failed the SPEC-3.3.20 through SPEC-3.3.25 verification \
-                 gate (`just {command}`){detail}"
+                 gate (`{command}`){detail}"
             )));
         }
         Ok(())
@@ -6056,11 +6090,11 @@ fn pr_open_spans(
         Some(pushed) => {
             let pushed = pushed.clamp(start, end);
             vec![
-                span(StepKind::Push, "push", start, pushed),
-                span(StepKind::PrCreate, "pr_create", pushed, end),
+                span(StepKind::Push, "push".to_string(), start, pushed),
+                span(StepKind::PrCreate, "pr_create".to_string(), pushed, end),
             ]
         }
-        None => vec![span(StepKind::PrCreate, "pr_create", start, end)],
+        None => vec![span(StepKind::PrCreate, "pr_create".to_string(), start, end)],
     }
 }
 
@@ -6085,7 +6119,7 @@ fn final_push(
     if !matches!(pushed, Ok(None)) {
         steps(vec![crate::attempt_steps::StepSpan {
             kind: crate::attempt_steps::StepKind::Push,
-            label: "push",
+            label: "push".to_string(),
             start: push_start,
             end,
             ok: pushed.is_ok(),
@@ -6334,7 +6368,8 @@ fn open_draft_pr_and_gate(
     // recorded as a success or a failure. Runs before the
     // post-success review session: there is no point reviewing a
     // diff whose own checks do not pass (SPEC-3.3.20 through SPEC-3.3.25).
-    let gate = run_verification_gate(workdir);
+    let resolved_check = src.resolve_check_command(|k| std::env::var(k).ok());
+    let gate = run_verification_gate(workdir, &resolved_check);
     // SPEC-3.14.4: stored the moment the gate ends.
     if let Some(t) = &gate.timing {
         collected.extend(crate::attempt_steps::gate_spans(t));
@@ -6674,12 +6709,12 @@ fn finalize_with_steps(
                 };
                 let gate = outcome.gate;
                 if let Some(output) = &gate.failure {
-                    let command = gate.command.unwrap_or("none");
+                    let command = gate.command.clone().unwrap_or_else(|| "none".to_string());
                     // SPEC-3.3.22: only a command that actually ran and
                     // failed has anything to compare; a `GateFailure::Cause`
                     // means the gate never ran at all.
                     let base_check = matches!(output, GateFailure::Output { .. })
-                        .then(|| run_gate_on_base_branch(workdir, command));
+                        .then(|| run_gate_on_base_branch(workdir, gate.words.as_deref().unwrap_or(&[])));
                     let output_note = store_gate_output_and_note(
                         output,
                         gate_output_path,
@@ -6687,7 +6722,7 @@ fn finalize_with_steps(
                         run.run_id,
                         &job.key,
                         run.attempt,
-                        command,
+                        &command,
                         record_gate_event,
                         base_check.as_ref(),
                     );
@@ -6698,7 +6733,7 @@ fn finalize_with_steps(
                             &job.repo_path,
                             pr_number,
                             &job.key,
-                            command,
+                            &command,
                             output,
                             output_note.as_deref(),
                         ) {
@@ -6708,7 +6743,7 @@ fn finalize_with_steps(
                     let body = gate_failure_comment(
                         claude_result,
                         &url,
-                        command,
+                        &command,
                         output,
                         output_note.as_deref(),
                         base_check.as_ref(),
@@ -6721,7 +6756,7 @@ fn finalize_with_steps(
                         lifecycle_footer(&body, public_url.as_deref(), run, &job.key, "Failed");
                     comment_then_field(backend, src, &job.key, &body, &src.states.failed)?;
                     return Ok(Finalized::Failed {
-                        cause: format!("SPEC-3.3.20 through SPEC-3.3.25 verification gate failed (`just {command}`)"),
+                        cause: format!("SPEC-3.3.20 through SPEC-3.3.25 verification gate failed (`{command}`)"),
                         pr_step: Some("verify"),
                         requeued: false,
                         pr_number: pr.number,
@@ -6793,7 +6828,7 @@ fn finalize_with_steps(
                                 Some("the PR number is unknown".to_string())
                             }
                         };
-                        let body = success_comment(claude_result, &url, gate.command);
+                        let body = success_comment(claude_result, &url, gate.command.as_deref());
                         let body = match &promote_error {
                             Some(e) => {
                                 format!("{body}\n\nPR could not be promoted from draft: {e}")
@@ -7059,7 +7094,7 @@ fn finalize_with_steps(
                     } else {
                         crate::attempt_steps::StepKind::PrCreate
                     },
-                    label: pr_step,
+                    label: pr_step.to_string(),
                     start: open_start,
                     end: open_end,
                     ok: false,
@@ -7486,7 +7521,7 @@ fn automerge_at_finalize(
     // attempt's `ci_wait` step; a failed or timed-out read closes it `ok = false`.
     steps(vec![crate::attempt_steps::StepSpan {
         kind: crate::attempt_steps::StepKind::CiWait,
-        label: "ci_wait",
+        label: "ci_wait".to_string(),
         start: read_start,
         end: chrono::Utc::now(),
         ok: read.is_ok(),
@@ -8135,15 +8170,14 @@ fn pr_url(job: &YoutrackJob, pr: &PullRequest) -> String {
     }
 }
 
-/// SPEC-3.3.20 through SPEC-3.3.25: "a report that the checks passed must name the command that
-/// actually ran"; `gate_command` is `None` only when the clone had neither a
-/// `pre-push` nor a `check` recipe, so the comment says so rather than
-/// naming a command that never ran.
+/// SPEC-3.3.20 through SPEC-3.3.25, SPEC-3.3.34: "a report that the checks passed must name the
+/// command that actually ran"; `gate_command` is `None` only when the check
+/// command is disabled, so the comment says so rather than naming a command
+/// that never ran, and never reports that checks passed.
 fn success_comment(r: &ClaudeResult, pr_url: &str, gate_command: Option<&str>) -> String {
     let verification = match gate_command {
-        Some(cmd) => format!("Verification: `just {cmd}` passed."),
-        None => "Verification: the clone has no `pre-push` or `check` recipe; no command ran."
-            .to_string(),
+        Some(cmd) => format!("Verification: `{cmd}` passed."),
+        None => "Verification: no check command is configured; no command ran.".to_string(),
     };
     [
         "Claude AI agent run summary:".to_string(),
@@ -8179,7 +8213,7 @@ fn gate_failure_comment(
     base_check: Option<&BaseGateCheck>,
 ) -> String {
     let mut first = format!(
-        "Claude AI agent run completed, but the runner's own re-run of `just {command}` \
+        "Claude AI agent run completed, but the runner's own re-run of `{command}` \
          failed. This is recorded as a failure regardless of what the agent itself \
          reported; the draft PR is left open with the agent's commits."
     );
@@ -8194,7 +8228,7 @@ fn gate_failure_comment(
     let mut lines = vec![first, String::new(), format!("Draft PR: {pr_url}")];
     if let GateFailure::Cause(cause) = failure {
         lines.push(String::new());
-        lines.push(format!("`just {command}` could not be run:"));
+        lines.push(format!("`{command}` could not be run:"));
         lines.push(String::new());
         lines.push(provider::fenced_block("", cause));
     }
@@ -8254,11 +8288,11 @@ fn post_gate_failure_on_pr(
         GateFailure::Output { .. } => {
             let note = output_note.unwrap_or("its output is not included here");
             format!(
-                "SPEC-3.3.20 through SPEC-3.3.25 verification gate: the runner's own `just {command}` failed; {note}."
+                "SPEC-3.3.20 through SPEC-3.3.25 verification gate: the runner's own `{command}` failed; {note}."
             )
         }
         GateFailure::Cause(cause) => format!(
-            "SPEC-3.3.20 through SPEC-3.3.25 verification gate: the runner's own `just {command}` could not be \
+            "SPEC-3.3.20 through SPEC-3.3.25 verification gate: the runner's own `{command}` could not be \
              run:\n\n{}",
             provider::fenced_block("", cause)
         ),
