@@ -1513,6 +1513,142 @@ post:
         );
     }
 
+    /// SPEC-3.3.33/SPEC-3.3.34: the three resolution outcomes a `*_env` key
+    /// and its default variable can produce: a named variable, the default
+    /// variable, and neither set (disabled).
+    #[test]
+    fn resolved_command_resolve_named_variable_wins_over_default() {
+        let resolved =
+            ResolvedCommand::resolve(Some("MY_CHECK"), "CLAUDE_RUN_CHECK_COMMAND", |k| match k {
+                "MY_CHECK" => Some("cargo test".to_string()),
+                "CLAUDE_RUN_CHECK_COMMAND" => Some("scripts/check.sh".to_string()),
+                _ => None,
+            });
+        assert_eq!(
+            resolved,
+            ResolvedCommand::Command {
+                var: "MY_CHECK".to_string(),
+                words: vec!["cargo".to_string(), "test".to_string()],
+            }
+        );
+    }
+
+    #[test]
+    fn resolved_command_resolve_falls_back_to_default_variable() {
+        let resolved = ResolvedCommand::resolve(None, "CLAUDE_RUN_CHECK_COMMAND", |k| {
+            (k == "CLAUDE_RUN_CHECK_COMMAND").then(|| "cargo test".to_string())
+        });
+        assert_eq!(
+            resolved,
+            ResolvedCommand::Command {
+                var: "CLAUDE_RUN_CHECK_COMMAND".to_string(),
+                words: vec!["cargo".to_string(), "test".to_string()],
+            }
+        );
+    }
+
+    #[test]
+    fn resolved_command_resolve_is_disabled_when_neither_is_set() {
+        let resolved = ResolvedCommand::resolve(None, "CLAUDE_RUN_CHECK_COMMAND", |_| None);
+        assert_eq!(resolved, ResolvedCommand::Disabled);
+    }
+
+    /// SPEC-3.3.35: a named `*_env` key pointing at an unset variable is an
+    /// incomplete configuration at run time, not a disabled command: the
+    /// default is never consulted once a key is named.
+    #[test]
+    fn resolved_command_resolve_named_key_with_unset_variable_is_unset_var() {
+        let resolved =
+            ResolvedCommand::resolve(Some("MY_CHECK"), "CLAUDE_RUN_CHECK_COMMAND", |k| {
+                (k == "CLAUDE_RUN_CHECK_COMMAND").then(|| "scripts/check.sh".to_string())
+            });
+        assert_eq!(
+            resolved,
+            ResolvedCommand::UnsetVar {
+                var: "MY_CHECK".to_string(),
+            }
+        );
+    }
+
+    /// SPEC-3.3.34: a variable that is set but empty or unparsable is
+    /// `Invalid`, fatal at daemon start.
+    #[test]
+    fn resolved_command_resolve_empty_value_is_invalid() {
+        let resolved =
+            ResolvedCommand::resolve(None, "CLAUDE_RUN_CHECK_COMMAND", |_| Some("  ".to_string()));
+        assert!(
+            matches!(&resolved, ResolvedCommand::Invalid { var, reason }
+                if var == "CLAUDE_RUN_CHECK_COMMAND" && reason == "is empty"),
+            "got {resolved:?}"
+        );
+    }
+
+    #[test]
+    fn resolved_command_resolve_unparsable_value_is_invalid() {
+        let resolved = ResolvedCommand::resolve(None, "CLAUDE_RUN_CHECK_COMMAND", |_| {
+            Some("unterminated \"quote".to_string())
+        });
+        assert!(
+            matches!(&resolved, ResolvedCommand::Invalid { var, reason }
+                if var == "CLAUDE_RUN_CHECK_COMMAND" && reason == "could not be split into shell words"),
+            "got {resolved:?}"
+        );
+    }
+
+    /// SPEC-3.3.34: a `check_command_env` variable that is set but empty or
+    /// unparsable stops the daemon at start (via `validate_str`, which
+    /// `validate_native` runs), naming the variable and the action.
+    #[test]
+    fn validate_str_rejects_invalid_check_command_env_variable() {
+        let _guard = crate::testutil::path_env_lock();
+        let prev = std::env::var("CLAUDE_TEST_CHECK_CMD").ok();
+        std::env::set_var("CLAUDE_TEST_CHECK_CMD", "");
+        let raw = "name: yt\nkind: youtrack\nnative:\n  youtrack:\n    check_command_env: CLAUDE_TEST_CHECK_CMD\n";
+        let err = validate_str(raw, "<candidate>").unwrap_err();
+        match prev {
+            Some(v) => std::env::set_var("CLAUDE_TEST_CHECK_CMD", v),
+            None => std::env::remove_var("CLAUDE_TEST_CHECK_CMD"),
+        }
+        assert!(
+            matches!(&err, Error::ActionInvalidField { field, reason, .. }
+                if field == "native.youtrack.check_command_env"
+                    && reason.contains("CLAUDE_TEST_CHECK_CMD")),
+            "got {err:?}"
+        );
+    }
+
+    /// Same as above for `install_hooks_command_env`, with an unparsable
+    /// rather than empty value.
+    #[test]
+    fn validate_str_rejects_invalid_install_hooks_command_env_variable() {
+        let _guard = crate::testutil::path_env_lock();
+        let prev = std::env::var("CLAUDE_TEST_HOOKS_CMD").ok();
+        std::env::set_var("CLAUDE_TEST_HOOKS_CMD", "unterminated \"quote");
+        let raw = "name: yt\nkind: youtrack\nnative:\n  youtrack:\n    install_hooks_command_env: CLAUDE_TEST_HOOKS_CMD\n";
+        let err = validate_str(raw, "<candidate>").unwrap_err();
+        match prev {
+            Some(v) => std::env::set_var("CLAUDE_TEST_HOOKS_CMD", v),
+            None => std::env::remove_var("CLAUDE_TEST_HOOKS_CMD"),
+        }
+        assert!(
+            matches!(&err, Error::ActionInvalidField { field, reason, .. }
+                if field == "native.youtrack.install_hooks_command_env"
+                    && reason.contains("CLAUDE_TEST_HOOKS_CMD")),
+            "got {err:?}"
+        );
+    }
+
+    /// An unset `check_command_env` variable is fine at daemon start
+    /// (deferred to run time as an incomplete configuration), unlike an
+    /// empty or unparsable one.
+    #[test]
+    fn validate_str_accepts_check_command_env_naming_an_unset_variable() {
+        let _guard = crate::testutil::path_env_lock();
+        std::env::remove_var("CLAUDE_TEST_UNSET_CHECK_CMD");
+        let raw = "name: yt\nkind: youtrack\nnative:\n  youtrack:\n    check_command_env: CLAUDE_TEST_UNSET_CHECK_CMD\n";
+        validate_str(raw, "<candidate>").unwrap();
+    }
+
     /// `limits.review_timeout_seconds: 0` is rejected at load: a
     /// zero-second review session can never do anything, so it fails fast
     /// instead of silently reading as a crash/no-marker NoVerdict at run time.

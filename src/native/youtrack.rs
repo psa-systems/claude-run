@@ -2587,9 +2587,9 @@ async fn process_job(
     // it fails.
     let gate_output_path =
         ClaudeInvoker::gate_output_path(&paths.logs_dir(), &action.name, key, attempts + 1);
-    let gate_event_sink = |message: &str| {
+    let gate_event_sink = |level: &str, message: &str| {
         let event = state::InputEvent {
-            level: "error".to_string(),
+            level: level.to_string(),
             context: Some(key.to_string()),
             message: message.to_string(),
         };
@@ -4561,7 +4561,7 @@ fn store_gate_output_and_note(
     key: &str,
     attempt: u32,
     command: &str,
-    record_gate_event: &dyn Fn(&str),
+    record_gate_event: &dyn Fn(&str, &str),
     base_check: Option<&BaseGateCheck>,
 ) -> Option<String> {
     let GateFailure::Output { stdout, stderr, .. } = output else {
@@ -4577,16 +4577,22 @@ fn store_gate_output_and_note(
             Ok(()) => {
                 let link = gate_output_link_text(public_url, run_id, key, attempt);
                 info!(key = %key, command, gate_output = %gate_output_path.display(), "SPEC-3.3.20 through SPEC-3.3.25 verification gate failed; full output stored");
-                record_gate_event(&format!(
-                    "SPEC-3.3.20 through SPEC-3.3.25 verification gate failed (`{command}`); full output: {link}"
-                ));
+                record_gate_event(
+                    "error",
+                    &format!(
+                        "SPEC-3.3.20 through SPEC-3.3.25 verification gate failed (`{command}`); full output: {link}"
+                    ),
+                );
                 format!("the full output is at {link}")
             }
             Err(e) => {
                 error!(key = %key, command, gate_output = %gate_output_path.display(), error = %e, "storing the SPEC-3.3.20 through SPEC-3.3.25 gate output failed");
-                record_gate_event(&format!(
-                "SPEC-3.3.20 through SPEC-3.3.25 verification gate failed (`{command}`); storing its output failed: {e}"
-            ));
+                record_gate_event(
+                    "error",
+                    &format!(
+                        "SPEC-3.3.20 through SPEC-3.3.25 verification gate failed (`{command}`); storing its output failed: {e}"
+                    ),
+                );
                 format!("storing it failed: {e}")
             }
         },
@@ -6466,7 +6472,7 @@ fn finalize(
         attempts_after,
         max_attempts_per_key,
         &workdir.join("test-gate-output.log"),
-        &|_| {},
+        &|_, _| {},
         None,
         &|_| {},
         None,
@@ -6529,11 +6535,12 @@ fn finalize_with_steps(
     // caller (which knows the logs dir, action name, key and attempt number)
     // rather than here, mirroring how `stream_log` itself is passed in.
     gate_output_path: &Path,
-    // Records one `error`-level `run_events` row for a gate
-    // failure. A plain callback, not a DB handle, since this function is
-    // deliberately synchronous; the caller supplies a closure that blocks on
-    // its own async write, mirroring `step_sink`.
-    record_gate_event: &dyn Fn(&str),
+    // Records one `run_events` row for the gate: a gate failure
+    // (`error`) or, per SPEC-3.3.34, a disabled check command (`info`). Takes
+    // the level first, then the message. A plain callback, not a DB handle,
+    // since this function is deliberately synchronous; the caller supplies a
+    // closure that blocks on its own async write, mirroring `step_sink`.
+    record_gate_event: &dyn Fn(&str, &str),
     // SPEC-3.3.20 through SPEC-3.3.25: the success branch's
     // [`open_draft_pr_and_gate`] result, computed earlier in `process_job`
     // (before the post-success review session is billed) so a failing gate
@@ -6750,6 +6757,17 @@ fn finalize_with_steps(
                     }
                 };
                 let gate = outcome.gate;
+                if gate.command.is_none() && gate.failure.is_none() {
+                    // SPEC-3.3.34: no check command is configured for this
+                    // action; the gate ran nothing. The tracker comment says
+                    // so too, via `success_comment`'s `None` arm below, and
+                    // this is never recorded as a passed check.
+                    info!(key = %job.key, "SPEC-3.3.34: no check command is configured for this action; the verification gate ran nothing");
+                    record_gate_event(
+                        "info",
+                        "SPEC-3.3.34: no check command is configured for this action; the verification gate ran nothing (not recorded as a pass)",
+                    );
+                }
                 if let Some(output) = &gate.failure {
                     let command = gate.command.clone().unwrap_or_else(|| "none".to_string());
                     // SPEC-3.3.22: only a command that actually ran and
@@ -9512,6 +9530,87 @@ mod tests {
         assert_eq!(cap_gate_output(text.clone()), text);
     }
 
+    /// SPEC-3.3.34: `ResolvedCommand::Disabled` runs nothing and is
+    /// reported as such (no command, no failure), never as a passed check.
+    #[test]
+    fn run_verification_gate_disabled_runs_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let gate = run_verification_gate(dir.path(), &action::ResolvedCommand::Disabled);
+        assert!(gate.command.is_none());
+        assert!(gate.words.is_none());
+        assert!(gate.failure.is_none());
+        assert!(gate.timing.is_none());
+    }
+
+    /// SPEC-3.3.35: a named `*_env` key whose variable is unset at run
+    /// time is an incomplete configuration, not a disabled command: it
+    /// carries a `Cause` failure naming the variable, and runs nothing.
+    #[test]
+    fn run_verification_gate_unset_var_is_an_incomplete_configuration() {
+        let dir = tempfile::tempdir().unwrap();
+        let gate = run_verification_gate(
+            dir.path(),
+            &action::ResolvedCommand::UnsetVar {
+                var: "MY_CHECK".to_string(),
+            },
+        );
+        assert!(gate.command.is_none());
+        assert!(gate.words.is_none());
+        match gate.failure {
+            Some(GateFailure::Cause(cause)) => assert!(cause.contains("MY_CHECK"), "{cause}"),
+            _ => panic!("expected a Cause failure naming the variable"),
+        }
+    }
+
+    /// SPEC-3.3.35: a variable that is set but unparsable is also an
+    /// incomplete configuration, carrying a `Cause` naming the variable.
+    #[test]
+    fn run_verification_gate_invalid_is_an_incomplete_configuration() {
+        let dir = tempfile::tempdir().unwrap();
+        let gate = run_verification_gate(
+            dir.path(),
+            &action::ResolvedCommand::Invalid {
+                var: "MY_CHECK".to_string(),
+                reason: "is empty".to_string(),
+            },
+        );
+        assert!(gate.command.is_none());
+        match gate.failure {
+            Some(GateFailure::Cause(cause)) => {
+                assert!(cause.contains("MY_CHECK"), "{cause}");
+                assert!(cause.contains("is empty"), "{cause}");
+            }
+            _ => panic!("expected a Cause failure naming the variable"),
+        }
+    }
+
+    /// A resolved command that runs and exits non-zero is an ordinary gate
+    /// failure (`Output`), not an incomplete configuration.
+    #[test]
+    fn run_verification_gate_resolved_command_runs_and_reports_the_command() {
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("check.sh");
+        crate::testutil::write_stub(
+            &script,
+            "#!/usr/bin/env sh\necho 'test result::FAIL some_test'\nexit 1\n",
+        );
+        let gate = run_verification_gate(
+            dir.path(),
+            &action::ResolvedCommand::Command {
+                var: "MY_CHECK".to_string(),
+                words: vec![script.to_str().unwrap().to_string()],
+            },
+        );
+        assert_eq!(gate.command.as_deref(), Some(script.to_str().unwrap()));
+        match gate.failure {
+            Some(GateFailure::Output { stdout, code, .. }) => {
+                assert!(stdout.contains("test result::FAIL some_test"), "{stdout}");
+                assert_eq!(code, Some(1));
+            }
+            _ => panic!("expected an Output failure"),
+        }
+    }
+
     /// Acceptance criterion: the gate's full output is stored
     /// beside the attempt's stream log, creating the `streams/` directory
     /// first since nothing earlier in a claude-never-ran attempt necessarily
@@ -9558,8 +9657,13 @@ mod tests {
             stderr: String::new(),
             code: Some(1),
         };
-        let events: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
-        let sink = |m: &str| events.lock().unwrap().push(m.to_string());
+        let events: std::sync::Mutex<Vec<(String, String)>> = std::sync::Mutex::new(Vec::new());
+        let sink = |level: &str, m: &str| {
+            events
+                .lock()
+                .unwrap()
+                .push((level.to_string(), m.to_string()))
+        };
         let note = store_gate_output_and_note(
             &failure,
             &path,
@@ -9581,8 +9685,10 @@ mod tests {
             .contains("test result::FAIL some_test"));
         let events = events.lock().unwrap();
         assert_eq!(events.len(), 1, "{events:?}");
+        assert_eq!(events[0].0, "error", "{events:?}");
         assert!(
             events[0]
+                .1
                 .contains("https://forge.example.org/runs/1/jobs/DEMO-1/attempt/1/gate-output"),
             "{events:?}"
         );
@@ -9605,8 +9711,13 @@ mod tests {
             stderr: String::new(),
             code: Some(1),
         };
-        let events: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
-        let sink = |m: &str| events.lock().unwrap().push(m.to_string());
+        let events: std::sync::Mutex<Vec<(String, String)>> = std::sync::Mutex::new(Vec::new());
+        let sink = |level: &str, m: &str| {
+            events
+                .lock()
+                .unwrap()
+                .push((level.to_string(), m.to_string()))
+        };
         let note = store_gate_output_and_note(
             &failure,
             &path,
@@ -9626,8 +9737,9 @@ mod tests {
         assert!(!note.contains("/gate-output"), "{note}");
         let events = events.lock().unwrap();
         assert_eq!(events.len(), 1, "{events:?}");
+        assert_eq!(events[0].0, "error", "{events:?}");
         assert!(
-            events[0].contains("storing its output failed"),
+            events[0].1.contains("storing its output failed"),
             "{events:?}"
         );
     }
@@ -9640,8 +9752,13 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("DEMO-1-attempt-1-gate.log");
         let failure = GateFailure::Cause("running `just` failed: no such file".into());
-        let events: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
-        let sink = |m: &str| events.lock().unwrap().push(m.to_string());
+        let events: std::sync::Mutex<Vec<(String, String)>> = std::sync::Mutex::new(Vec::new());
+        let sink = |level: &str, m: &str| {
+            events
+                .lock()
+                .unwrap()
+                .push((level.to_string(), m.to_string()))
+        };
         let note = store_gate_output_and_note(
             &failure,
             &path,
@@ -12909,6 +13026,58 @@ mod tests {
         assert_eq!(p, "Type `Story`");
     }
 
+    /// SPEC-3.3.36: with no check command configured, the three
+    /// check-command placeholders render the disabled text verbatim, never
+    /// naming a command or implying one ran.
+    #[test]
+    fn render_check_command_placeholders_are_disabled_text_when_none() {
+        let t = "{{check_command}}|{{check_command_clause}}|{{check_command_rerun_note}}|{{verification_example}}";
+        let p = render_prompt_template(
+            t,
+            &job(),
+            std::path::Path::new("/wd"),
+            hour(),
+            SystemTime::now(),
+            "MX",
+            "",
+            None,
+            None,
+        );
+        assert_eq!(
+            p,
+            "|No check command is configured for this action; skip running one.|No check command is configured for this action, so the '## Verification' section in your final commit must say that no check command is configured and that no command ran.|     No check command is configured; no command ran."
+        );
+    }
+
+    /// SPEC-3.3.36: a resolved check command renders into the clause,
+    /// the re-run note, and the verification example instead of the
+    /// disabled text.
+    #[test]
+    fn render_check_command_placeholders_name_the_command_when_some() {
+        let t = "{{check_command}}|{{check_command_clause}}|{{check_command_rerun_note}}|{{verification_example}}";
+        let p = render_prompt_template(
+            t,
+            &job(),
+            std::path::Path::new("/wd"),
+            hour(),
+            SystemTime::now(),
+            "MX",
+            "",
+            None,
+            Some("scripts/check.sh"),
+        );
+        assert!(p.starts_with("scripts/check.sh|"), "{p}");
+        assert!(
+            p.contains("Run the configured check command, `scripts/check.sh`, exactly once"),
+            "{p}"
+        );
+        assert!(
+            p.contains("re-runs the repository's own check command (`scripts/check.sh`)"),
+            "{p}"
+        );
+        assert!(p.contains("`scripts/check.sh` passed"), "{p}");
+    }
+
     /// `{{deadline_utc}}` is `now + claude_timeout`, formatted as
     /// RFC 3339 UTC to the second, via an injected clock rather than a live one.
     #[test]
@@ -14334,7 +14503,7 @@ mod tests {
             1,
             1000,
             &wd.join("gate-output.log"),
-            &|_: &str| {},
+            &|_, _| {},
             None,
             &|_| {},
             None,
@@ -14397,7 +14566,7 @@ mod tests {
             1,
             1000,
             &wd.join("gate-output.log"),
-            &|_: &str| {},
+            &|_, _| {},
             None,
             &|_| {},
             None,
@@ -14451,7 +14620,7 @@ mod tests {
             1,
             1000,
             &wd.join("gate-output.log"),
-            &|_: &str| {},
+            &|_, _| {},
             None,
             &|_| {},
             None,
@@ -14932,6 +15101,84 @@ mod tests {
         );
     }
 
+    /// SPEC-3.3.34: with no check command configured (the default `src()`
+    /// has no `check_command_env` and the environment has no
+    /// `CLAUDE_RUN_CHECK_COMMAND`), the success branch's gate runs nothing,
+    /// logs that fact at `info`, and records an `info`-level run event
+    /// saying so, rather than silently skipping both or reporting a pass.
+    #[test]
+    fn finalize_success_with_no_check_command_logs_and_records_an_info_event() {
+        let _env_guard = crate::testutil::path_env_lock();
+        std::env::remove_var("CLAUDE_RUN_CHECK_COMMAND");
+        let dir = tempfile::tempdir().unwrap();
+        let backend = FakeTracker::new("Working");
+        let forge = ReviewForge::default();
+        let events: std::sync::Mutex<Vec<(String, String)>> = std::sync::Mutex::new(Vec::new());
+        let sink = |level: &str, m: &str| {
+            events
+                .lock()
+                .unwrap()
+                .push((level.to_string(), m.to_string()))
+        };
+        let res: std::sync::Mutex<Option<Finalized>> = std::sync::Mutex::new(None);
+        let logs = capture_logs(|| {
+            let r = finalize_with_steps(
+                &backend,
+                &forge,
+                &src(),
+                &job(),
+                dir.path(),
+                &ok_result(),
+                PrStrategy::Branch,
+                None,
+                Duration::from_secs(1800),
+                false,
+                None,
+                test_comment_run(),
+                None,
+                None,
+                None,
+                1,
+                1000,
+                &dir.path().join("gate-output.log"),
+                &sink,
+                None,
+                &|_| {},
+                None,
+            )
+            .unwrap();
+            *res.lock().unwrap() = Some(r);
+        });
+        match res.lock().unwrap().take().unwrap() {
+            Finalized::CodeReview {
+                pr_number, merged, ..
+            } => {
+                assert_eq!(pr_number, Some(7));
+                assert!(!merged);
+            }
+            other => panic!("expected CodeReview, got {other:?}"),
+        }
+        assert!(
+            logs.contains("no check command is configured for this action"),
+            "{logs}"
+        );
+        let events = events.lock().unwrap();
+        assert_eq!(events.len(), 1, "{events:?}");
+        assert_eq!(events[0].0, "info", "{events:?}");
+        assert!(
+            events[0]
+                .1
+                .contains("no check command is configured for this action"),
+            "{events:?}"
+        );
+        let comments = backend.comments.lock().unwrap();
+        let comment = comments
+            .iter()
+            .find(|c| c.contains("Verification: no check command is configured; no command ran."))
+            .unwrap_or_else(|| panic!("no matching comment found: {comments:?}"));
+        assert!(comment.contains("Verification: no check command is configured; no command ran."));
+    }
+
     /// SPEC-3.3.20 through SPEC-3.3.25: a clone whose configured check command passes proceeds
     /// exactly as before, and the success comment names the command the gate actually ran.
     #[test]
@@ -15204,7 +15451,7 @@ mod tests {
                 1,
                 1000,
                 &dir.path().join("gate-output.log"),
-                &|_: &str| {},
+                &|_, _| {},
                 None,
                 &sink,
                 None,
@@ -17069,7 +17316,7 @@ mod tests {
             2,
             3,
             &dir.join("gate-output.log"),
-            &|_: &str| {},
+            &|_, _| {},
             None,
             &|_| {},
             previous,
@@ -19656,7 +19903,7 @@ mod tests {
             1,
             1000,
             &dir.path().join("gate-output.log"),
-            &|_: &str| {},
+            &|_, _| {},
             None,
             &sink,
             None,
