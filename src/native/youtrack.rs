@@ -4007,8 +4007,9 @@ fn run_pre(
         chrono::DateTime<chrono::Utc>,
         bool,
     )>,
-    // SPEC-3.14.1 through SPEC-3.14.9: the `hook_install` step, set only when `just install-hooks`
-    // actually ran (no recipe, no `just`, or `install_hooks: false` is no step).
+    // SPEC-3.14.1 through SPEC-3.14.9: the `hook_install` step, set only when the
+    // configured install-hooks command actually ran (disabled or
+    // `install_hooks: false` is no step).
     hook_timing: &mut Option<(
         chrono::DateTime<chrono::Utc>,
         chrono::DateTime<chrono::Utc>,
@@ -4074,6 +4075,7 @@ fn run_pre(
 /// to run the resolved install-hooks command, for the caller to time and log.
 /// `None` from [`install_hooks`] itself (not this enum) means the command is
 /// disabled and nothing was attempted.
+#[derive(Debug, PartialEq, Eq)]
 enum InstallHooksOutcome {
     /// The command started and ran to completion; `bool` is its success.
     Ran(bool),
@@ -4141,7 +4143,7 @@ fn install_hooks(workdir: &Path, resolved: &action::ResolvedCommand) -> Option<I
 /// captured output, or a cause naming why the command could not even start.
 /// The two are rendered differently in a comment: `Output` is never posted
 /// (it is stored with the run instead; a reader does not need
-/// `just check`'s full report pasted into the issue), while `Cause` (an io
+/// the check command's full report pasted into the issue), while `Cause` (an io
 /// error from trying to spawn the command at all) is a short, non-output
 /// reason that stays visible, fenced.
 ///
@@ -4749,12 +4751,12 @@ pub(crate) fn default_youtrack_prompt() -> String {
         "2. If any acceptance criterion depends on another issue, repo, endpoint, or symbol, verify that dependency exists in the source of truth NOW, before writing code: read the actual file, query the endpoint, or grep for the symbol on the current default branch. Do NOT trust another issue's Done or Resolved state - an issue marked Done may not have shipped its code. If the depended-on artifact is missing or contradicts this issue, take the blocker path below instead of building against it.",
         "3. If {{existing_branch}} is empty, create a feature branch off the default branch (name it for the change, e.g. 'fix/...', 'feat/...', 'chore/...'). If {{existing_branch}} is NOT empty, that branch is already checked out here with its open PR at {{existing_pr_url}}: this issue was re-queued onto its own existing PR, so run 'yt issue inspect {{key}}' and read the newest comments for what needs fixing, ALSO read that PR's own comments (a prior timed-out run may have left one explaining what it salvaged and why, e.g. a draft PR opened from uncommitted work at kill time, or a separate fresh-context review session may have left one listing findings that kept the PR a draft), then fix it on this SAME branch - do not create another branch or PR. Either way, do ALL work on that branch and leave it checked out as HEAD when you stop. Never run 'git checkout main' / 'git switch main' or otherwise move HEAD off the feature branch: the runner opens the PR from whatever branch is checked out, so switching back to 'main' strands your work on the unpushed branch and produces an empty PR.",
         "4. Make the minimum change required to satisfy the acceptance criteria, in coherent layers (for example schema, model, API, UI, docs). After each layer, make a local commit with a plain commit message describing only the change itself, so a kill leaves committed progress instead of none; the final commit still carries the full PR-description format from step 7 and stays the branch tip. The runner pushes your commits as WIP checkpoints automatically every 60 seconds while you work, from whatever feature branch is checked out, and opens a draft PR from the first one - this is not something you do, and a checkpoint landing is not a stopping point or a reason to wrap up early; keep working exactly as step 1 describes until you are done, blocked, or killed. Because of those checkpoint pushes, a commit on this branch may already be on the remote before you notice a mistake in it: never run 'git reset', 'git commit --amend', 'git rebase', 'git filter-branch', or any force push on this branch to fix it - any of those rewrites history the runner has already published and orphans the checkpoint. Fix a mistake, including a wrong commit message, with a new commit on top instead.",
-        "5. Test discipline: while iterating, run only the targeted tests for the code you just changed (the repo's single-test or single-binary form), not the full suite. When the repo has a 'pre-push' recipe (for example 'just pre-push'), run it exactly once, after formatting and lint are clean and the work is complete, and do NOT also run 'just check', 'cargo test', 'cargo clippy', or any other suite, linter, or type check that the 'pre-push' recipe, the repo's git hooks, or CI already run: the full build, clippy, and test run belongs to CI. When there is no 'pre-push' recipe, fall back to running the repo's full check suite ('just check', else the repo's documented checks) exactly once, after formatting and lint are clean and the work is complete. Never re-run a long command only to read its output again: capture it to a file outside {{workdir}} the first time and read the file. If a long command fails in a way that needs a fix, re-run only what failed until it is green, then run the full check suite once more. HARD RULE: run every long command in the FOREGROUND and wait for it inline. Do NOT background a build, check, or watch and poll/wait on it across turns. Leave NO background task running when you end your turn: any lingering background process keeps the run's process group alive and will get the whole run timeout-killed (exit 124) even after the functional work is complete - that is what blew the run timeout previously. Kill or wait out every spawned background job before you stop. This is enforced, not just requested: the runner starts every session with background tasks disabled and the 'Monitor' / 'ScheduleWakeup' tools disallowed, so a turn that ends still waiting on either is never finalized as a success. The `Bash` tool itself kills a foreground command at its own timeout, so pass an explicit `timeout` for a command you know will run long. A timeout kill (exit 143, \"Command timed out\") means the command was interrupted, not that it failed or passed: never re-run it identical, raise the `timeout` or run only the part that was cut off. The runner itself re-runs the repository's own pre-push entrypoint (`just pre-push`, else `just check`) in the clone after this attempt finishes and before recording it as successful (SPEC-3.3.20 through SPEC-3.3.25): it does not trust this report, so the '## Verification' section in your final commit must name the exact command you ran and, when a 'pre-push' recipe exists, say the full build, clippy, and test run is left to CI; a failing check still needs fixing here rather than left for the gate to catch.",
+        "5. Test discipline: while iterating, run only the targeted tests for the code you just changed (the repo's single-test or single-binary form), not the full suite. {{check_command_clause}} Never re-run a long command only to read its output again: capture it to a file outside {{workdir}} the first time and read the file. If a long command fails in a way that needs a fix, re-run only what failed until it is green, then run it once more. HARD RULE: run every long command in the FOREGROUND and wait for it inline. Do NOT background a build, check, or watch and poll/wait on it across turns. Leave NO background task running when you end your turn: any lingering background process keeps the run's process group alive and will get the whole run timeout-killed (exit 124) even after the functional work is complete - that is what blew the run timeout previously. Kill or wait out every spawned background job before you stop. This is enforced, not just requested: the runner starts every session with background tasks disabled and the 'Monitor' / 'ScheduleWakeup' tools disallowed, so a turn that ends still waiting on either is never finalized as a success. The `Bash` tool itself kills a foreground command at its own timeout, so pass an explicit `timeout` for a command you know will run long. A timeout kill (exit 143, \"Command timed out\") means the command was interrupted, not that it failed or passed: never re-run it identical, raise the `timeout` or run only the part that was cut off. {{check_command_rerun_note}}",
         "6. Immediately before your final commit, re-run 'yt issue inspect {{key}}' and compare its description, acceptance criteria, and every comment against what step 1 (or step 3's resume read) showed. If nothing changed, continue to the commit. If anything changed, treat the latest text as authoritative: make the additional changes it requires, re-run the step 5 command to green, and only then commit. If you already made a commit before reaching this step, this re-read still happens before the LAST commit: any further commits made after it are the final ones. If the new text makes the work unsafe, contradictory, or ambiguous, take the blocker path below instead of committing.",
         "7. The runner uses this commit's SUBJECT as the PR title and its body as the PR description (if you make more than one commit, the LAST commit carries both, since the runner reads only the branch tip). The subject is a SEPARATE line from the body, not the body's first heading: write one short imperative line (about 72 characters or fewer, no leading '#', not a Markdown heading like '## Summary') that names the change itself, e.g. 'Fix the off-by-one in the retry budget'; confirm it with 'git log -1 --format=%s' before you stop - if that prints a Markdown heading, a bare issue reference, or anything else that is not a one-line summary of the change, the commit is wrong and the runner will refuse to open the PR from it. The body (what 'git log -1 --format=%b' prints) is the PR description; it joins any hard-wrapped prose lines back together before posting it, but do not rely on that, write it in exactly this format, in order: (a) '## Before this PR is merged' as the FIRST section, but ONLY when the change has a human prerequisite for merging (a secret, a grant, a deploy step, a dependency PR) - name the exact action, identifier and owner; omit the section entirely when there is none, no empty heading and no 'None'. (b) The description of the change under Markdown ATX headings, in order '## Summary', then '## Changes', then '## Verification'; omit a section with nothing to say rather than leaving it empty. The '## Verification' section names the exact command you actually ran in step 5, never a different or heavier one, and says the full build, clippy, and test run is left to CI (`SPEC-3.3.23`). (c) Every paragraph and every list item on ONE line, however long - newlines only between paragraphs, between list items, and inside fenced code blocks; never hard-wrap prose. (d) Nothing after the last section: the body ends with the '## Verification' (or last non-empty) section and carries no issue reference, because the runner adds the issue reference itself. A 'Co-Authored-By:' trailer, when you add one, is the only thing allowed after the last section, as its own block separated by one blank line. Example of the tail:",
         "     ## Verification",
         "",
-        "     `just pre-push` passed; the full build and test suite is left to CI.",
+        "{{verification_example}}",
         "   Write the message to a file OUTSIDE {{workdir}} and commit with 'git commit --cleanup=verbatim --file <message-file>', so the '##' headings survive verbatim. Do NOT write 'State Done' - the issue must stay In Progress until a human merges the PR.",
         "8. Verify completion against the acceptance criteria before stopping. Re-read each criterion and state the concrete evidence that it is met: the file:line you changed, the command and its output, or the test that now passes. For any criterion that REMOVES or DELETES something, prove absence with a search (grep for the symbol or file) and confirm zero hits - never assert a removal you have not grep-verified - and add or extend a test or CI guard that fails if it reappears, so the removal is enforced mechanically. A green check suite is necessary but NOT sufficient: green checks do not prove the acceptance criteria are met. If you cannot produce objective evidence for EVERY criterion, you have NOT completed the issue - take the blocker path below instead of stopping as done. Ending the run as done while any acceptance criterion lacks objective evidence is forbidden.",
         "9. Stop. Do not push and do not open a PR; beyond the YouTrack writes permitted above, do not touch the tracker. The runner opens the PR from your commits and transitions the issue.",
@@ -4826,12 +4828,12 @@ pub(crate) fn default_youtrack_prompt_tracker_free() -> String {
         "2. If any acceptance criterion depends on another issue, repo, endpoint, or symbol, verify that dependency exists in the source of truth NOW, before writing code: read the actual file, query the endpoint, or grep for the symbol on the current default branch. Do NOT trust another issue's Done or Resolved state - an issue marked Done may not have shipped its code. If the depended-on artifact is missing or contradicts this issue, take the blocker path below instead of building against it.",
         "3. If {{existing_branch}} is empty, create a feature branch off the default branch, named only for the change itself (e.g. 'fix/redact-log-output', 'feat/add-export-button', 'chore/bump-deps') - never include {{key}} or any other tracker key in the branch name, per the ban above. If {{existing_branch}} is NOT empty, that branch is already checked out here with its open PR at {{existing_pr_url}}: this issue was re-queued onto its own existing PR, so run 'yt issue inspect {{key}}' and read the newest comments for what needs fixing, ALSO read that PR's own comments (a prior timed-out run may have left one explaining what it salvaged and why, e.g. a draft PR opened from uncommitted work at kill time, or a separate fresh-context review session may have left one listing findings that kept the PR a draft), then fix it on this SAME branch - do not create another branch or PR. Either way, do ALL work on that branch and leave it checked out as HEAD when you stop. Never run 'git checkout main' / 'git switch main' or otherwise move HEAD off the feature branch: the runner opens the PR from whatever branch is checked out, so switching back to 'main' strands your work on the unpushed branch and produces an empty PR.",
         "4. Make the minimum change required to satisfy the acceptance criteria, in coherent layers (for example schema, model, API, UI, docs). After each layer, make a local commit with a plain commit message describing only the change itself - no bare issue reference, no tracker key, no internal hostname, local path, person's name, or realistic-looking secret anywhere in the subject or body, per the ban above. The final commit still carries the full PR-description format from step 7 and stays the branch tip. The runner pushes your commits as WIP checkpoints automatically every 60 seconds while you work, from whatever feature branch is checked out, and opens a draft PR from the first one that passes its tracker-key scan - this is not something you do, and a checkpoint landing is not a stopping point or a reason to wrap up early; keep working exactly as step 1 describes until you are done, blocked, or killed. Because of those checkpoint pushes, a commit on this branch may already be on the remote before you notice a mistake in it: never run 'git reset', 'git commit --amend', 'git rebase', 'git filter-branch', or any force push on this branch to fix it - any of those rewrites history the runner has already published and orphans the checkpoint. Fix a mistake, including a wrong commit message, with a new commit on top instead.",
-        "5. Test discipline: while iterating, run only the targeted tests for the code you just changed (the repo's single-test or single-binary form), not the full suite. When the repo has a 'pre-push' recipe (for example 'just pre-push'), run it exactly once, after formatting and lint are clean and the work is complete, and do NOT also run 'just check', 'cargo test', 'cargo clippy', or any other suite, linter, or type check that the 'pre-push' recipe, the repo's git hooks, or CI already run: the full build, clippy, and test run belongs to CI. When there is no 'pre-push' recipe, fall back to running the repo's full check suite ('just check', else the repo's documented checks) exactly once, after formatting and lint are clean and the work is complete. Never re-run a long command only to read its output again: capture it to a file outside {{workdir}} the first time and read the file. If a long command fails in a way that needs a fix, re-run only what failed until it is green, then run the full check suite once more. HARD RULE: run every long command in the FOREGROUND and wait for it inline. Do NOT background a build, check, or watch and poll/wait on it across turns. Leave NO background task running when you end your turn: any lingering background process keeps the run's process group alive and will get the whole run timeout-killed (exit 124) even after the functional work is complete - that is what blew the run timeout previously. Kill or wait out every spawned background job before you stop. This is enforced, not just requested: the runner starts every session with background tasks disabled and the 'Monitor' / 'ScheduleWakeup' tools disallowed, so a turn that ends still waiting on either is never finalized as a success. The `Bash` tool itself kills a foreground command at its own timeout, so pass an explicit `timeout` for a command you know will run long. A timeout kill (exit 143, \"Command timed out\") means the command was interrupted, not that it failed or passed: never re-run it identical, raise the `timeout` or run only the part that was cut off. The runner itself re-runs the repository's own pre-push entrypoint (`just pre-push`, else `just check`) in the clone after this attempt finishes and before recording it as successful (SPEC-3.3.20 through SPEC-3.3.25): it does not trust this report, so the '## Verification' section in your final commit must name the exact command you ran and, when a 'pre-push' recipe exists, say the full build, clippy, and test run is left to CI; a failing check still needs fixing here rather than left for the gate to catch.",
+        "5. Test discipline: while iterating, run only the targeted tests for the code you just changed (the repo's single-test or single-binary form), not the full suite. {{check_command_clause}} Never re-run a long command only to read its output again: capture it to a file outside {{workdir}} the first time and read the file. If a long command fails in a way that needs a fix, re-run only what failed until it is green, then run it once more. HARD RULE: run every long command in the FOREGROUND and wait for it inline. Do NOT background a build, check, or watch and poll/wait on it across turns. Leave NO background task running when you end your turn: any lingering background process keeps the run's process group alive and will get the whole run timeout-killed (exit 124) even after the functional work is complete - that is what blew the run timeout previously. Kill or wait out every spawned background job before you stop. This is enforced, not just requested: the runner starts every session with background tasks disabled and the 'Monitor' / 'ScheduleWakeup' tools disallowed, so a turn that ends still waiting on either is never finalized as a success. The `Bash` tool itself kills a foreground command at its own timeout, so pass an explicit `timeout` for a command you know will run long. A timeout kill (exit 143, \"Command timed out\") means the command was interrupted, not that it failed or passed: never re-run it identical, raise the `timeout` or run only the part that was cut off. {{check_command_rerun_note}}",
         "6. Immediately before your final commit, re-run 'yt issue inspect {{key}}' and compare its description, acceptance criteria, and every comment against what step 1 (or step 3's resume read) showed. If nothing changed, continue to the commit. If anything changed, treat the latest text as authoritative: make the additional changes it requires, re-run the step 5 command to green, and only then commit. If you already made a commit before reaching this step, this re-read still happens before the LAST commit: any further commits made after it are the final ones. If the new text makes the work unsafe, contradictory, or ambiguous, take the blocker path below instead of committing.",
         "7. The runner uses this commit's SUBJECT as the PR title and its body as the PR description (if you make more than one commit, the LAST commit carries both, since the runner reads only the branch tip). The subject is a SEPARATE line from the body, not the body's first heading: write one short imperative line (about 72 characters or fewer, no leading '#', not a Markdown heading like '## Summary') that names the change itself, e.g. 'Fix the off-by-one in the retry budget'; confirm it with 'git log -1 --format=%s' before you stop - if that prints a Markdown heading, a bare issue reference, or anything else that is not a one-line summary of the change, the commit is wrong and the runner will refuse to open the PR from it. The body (what 'git log -1 --format=%b' prints) is the PR description; it joins any hard-wrapped prose lines back together before posting it, but do not rely on that, write it in exactly this format, in order: (a) '## Before this PR is merged' as the FIRST section, but ONLY when the change has a human prerequisite for merging (a secret, a grant, a deploy step, a dependency PR) - name the exact action, identifier and owner; omit the section entirely when there is none, no empty heading and no 'None'. (b) The description of the change under Markdown ATX headings, in order '## Summary', then '## Changes', then '## Verification'; omit a section with nothing to say rather than leaving it empty. The '## Verification' section names the exact command you actually ran in step 5, never a different or heavier one, and says the full build, clippy, and test run is left to CI (`SPEC-3.3.23`). (c) Every paragraph and every list item on ONE line, however long - newlines only between paragraphs, between list items, and inside fenced code blocks; never hard-wrap prose. (d) Nothing after the last section: unlike a repo where the key may appear, this body ends with the '## Verification' (or last non-empty) section and carries NO bare issue reference, no '#<KEY>-N' anywhere, and no linking word toward {{key}} or any other tracker key, anywhere in the subject or body - the runner links {{key}} to this PR itself, through its own YouTrack comment, not through repo text. A 'Co-Authored-By:' trailer, when you add one, is the only thing allowed after the last section, as its own block separated by one blank line. Example of the tail:",
         "     ## Verification",
         "",
-        "     `just pre-push` passed; the full build and test suite is left to CI.",
+        "{{verification_example}}",
         "   Write the message to a file OUTSIDE {{workdir}} and commit with 'git commit --cleanup=verbatim --file <message-file>', so the '##' headings survive verbatim. Do NOT write 'State Done' - the issue must stay In Progress until a human merges the PR.",
         "8. Verify completion against the acceptance criteria before stopping. Re-read each criterion and state the concrete evidence that it is met: the file:line you changed, the command and its output, or the test that now passes. For any criterion that REMOVES or DELETES something, prove absence with a search (grep for the symbol or file) and confirm zero hits - never assert a removal you have not grep-verified - and add or extend a test or CI guard that fails if it reappears, so the removal is enforced mechanically. A green check suite is necessary but NOT sufficient: green checks do not prove the acceptance criteria are met. If you cannot produce objective evidence for EVERY criterion, you have NOT completed the issue - take the blocker path below instead of stopping as done. Ending the run as done while any acceptance criterion lacks objective evidence is forbidden.",
         "9. Stop. Do not push and do not open a PR; beyond the YouTrack writes permitted above, do not touch the tracker. The runner opens the PR from your commits and transitions the issue.",
@@ -4890,6 +4892,8 @@ fn build_prompt(
     resume: Option<&PrResume>,
 ) -> String {
     let template = prompt_template(src);
+    let resolved_check = src.resolve_check_command(|k| std::env::var(k).ok());
+    let check_command = resolved_check.display();
     let mut prompt = render_prompt_template(
         &template,
         job,
@@ -4899,6 +4903,7 @@ fn build_prompt(
         &write_projects(src, job),
         &src.audit_target_type,
         resume,
+        check_command.as_deref(),
     );
     if src.privacy_block().include_ac {
         prompt.push_str(&ac_checklist_step(workdir));
@@ -4946,13 +4951,34 @@ fn render_prompt_template(
     write_projects: &str,
     audit_target_type: &str,
     resume: Option<&PrResume>,
+    check_command: Option<&str>,
 ) -> String {
     let workdir = workdir.display().to_string();
     let timeout_minutes = (claude_timeout.as_secs() / 60).to_string();
     let deadline_utc = deadline_utc(now, claude_timeout);
     let existing_pr_url = resume.map(|r| r.pr_url.as_str()).unwrap_or("");
     let existing_branch = resume.map(|r| r.branch.as_str()).unwrap_or("");
-    let vars: [(&str, &str); 15] = [
+    // SPEC-3.3.36: the step-5 test-discipline clause and the step-7
+    // verification example both name the resolved check command, and both
+    // say plainly that none ran when the action has no check command
+    // configured, rather than ever implying one did.
+    let check_command_clause = match check_command {
+        Some(cmd) => format!(
+            "Run the configured check command, `{cmd}`, exactly once, after formatting and lint are clean and the work is complete, and do NOT also separately run whatever build, lint, or test commands it already runs internally: the full build, clippy, and test run belongs to CI."
+        ),
+        None => "No check command is configured for this action; skip running one.".to_string(),
+    };
+    let check_command_rerun_note = match check_command {
+        Some(cmd) => format!(
+            "The runner itself re-runs the repository's own check command (`{cmd}`) in the clone after this attempt finishes and before recording it as successful (SPEC-3.3.20 through SPEC-3.3.25): it does not trust this report, so the '## Verification' section in your final commit must name the exact command you ran and say the full build, clippy, and test run is left to CI; a failing check still needs fixing here rather than left for the gate to catch."
+        ),
+        None => "No check command is configured for this action, so the '## Verification' section in your final commit must say that no check command is configured and that no command ran.".to_string(),
+    };
+    let verification_example = match check_command {
+        Some(cmd) => format!("     `{cmd}` passed; the full build and test suite is left to CI."),
+        None => "     No check command is configured; no command ran.".to_string(),
+    };
+    let vars: [(&str, &str); 19] = [
         ("key", job.key.as_str()),
         ("summary", job.summary.as_str()),
         ("clone_url", job.clone_url.as_str()),
@@ -4968,6 +4994,10 @@ fn render_prompt_template(
         ("existing_branch", existing_branch),
         ("review_pass_marker", REVIEW_PASS_MARKER),
         ("review_fail_marker", REVIEW_FAIL_MARKER),
+        ("check_command", check_command.unwrap_or("")),
+        ("check_command_clause", check_command_clause.as_str()),
+        ("check_command_rerun_note", check_command_rerun_note.as_str()),
+        ("verification_example", verification_example.as_str()),
     ];
 
     let mut out = String::with_capacity(template.len());
@@ -5080,6 +5110,7 @@ fn build_review_prompt(
         SystemTime::now(),
         "",
         "",
+        None,
         None,
     )
 }
@@ -7931,6 +7962,7 @@ fn build_split_prompt(
         &write_projects(src, job),
         &src.audit_target_type,
         None,
+        None,
     )
 }
 
@@ -9666,6 +9698,7 @@ mod tests {
             SystemTime::now(),
             "",
             "",
+            None,
             None,
         );
         assert!(rendered.contains("https://dev.a8n.run/contoso/claude-run.git"));
@@ -12529,20 +12562,8 @@ mod tests {
             "targeted-tests rule missing: {p}"
         );
         assert!(
-            p.contains("When the repo has a 'pre-push' recipe")
-                && p.contains(
-                    "run it exactly once, after formatting and lint are clean and the work is complete"
-                )
-                && p.contains("do NOT also run 'just check', 'cargo test', 'cargo clippy'")
-                && p.contains("the full build, clippy, and test run belongs to CI"),
-            "pre-push-only rule missing: {p}"
-        );
-        assert!(
-            p.contains("When there is no 'pre-push' recipe, fall back to running the repo's full check suite")
-                && p.contains(
-                    "('just check', else the repo's documented checks) exactly once, after formatting and lint are clean and the work is complete"
-                ),
-            "no-pre-push fallback rule missing: {p}"
+            p.contains("{{check_command_clause}}"),
+            "check-command-clause placeholder missing: {p}"
         );
         assert!(
             p.contains("Never re-run a long command only to read its output again")
@@ -12550,8 +12571,12 @@ mod tests {
             "no-rerun-to-read rule missing: {p}"
         );
         assert!(
-            p.contains("re-run only what failed until it is green, then run the full check suite once more"),
+            p.contains("re-run only what failed until it is green, then run it once more"),
             "re-run-only-what-failed rule missing: {p}"
+        );
+        assert!(
+            p.contains("{{check_command_rerun_note}}"),
+            "check-command-rerun-note placeholder missing: {p}"
         );
         assert!(
             p.contains("The `Bash` tool itself kills a foreground command at its own timeout")
@@ -12572,7 +12597,7 @@ mod tests {
     fn default_prompt_re_reads_the_issue_before_the_final_commit() {
         let p = default_youtrack_prompt();
         let check_suite_step = p
-            .find("When the repo has a 'pre-push' recipe")
+            .find("{{check_command_clause}}")
             .expect("check suite step present");
         let reread_step = p
             .find("Immediately before your final commit, re-run 'yt issue inspect {{key}}'")
@@ -12848,6 +12873,7 @@ mod tests {
             "MX",
             "",
             None,
+            None,
         );
         assert_eq!(
             p,
@@ -12866,6 +12892,7 @@ mod tests {
             "",
             "Story",
             None,
+            None,
         );
         assert_eq!(p, "Type `Story`");
     }
@@ -12883,6 +12910,7 @@ mod tests {
             now,
             "MX",
             "",
+            None,
             None,
         );
         assert_eq!(p, "2023-11-14T23:43:20Z");
@@ -12925,6 +12953,7 @@ mod tests {
             "MX",
             "",
             Some(&resume),
+            None,
         );
         assert_eq!(
             p,
@@ -12944,6 +12973,7 @@ mod tests {
             SystemTime::now(),
             "MX",
             "",
+            None,
             None,
         );
         assert_eq!(p, "MX-16 {{bogus}} {{oops");
@@ -13831,8 +13861,8 @@ mod tests {
     }
 
     /// `native.youtrack.install_hooks: false` makes `run_pre` skip the hook
-    /// install entirely: a clone whose repo has an `install-hooks` recipe
-    /// gets no `.git/hooks/pre-commit` written. The default (`true`) is
+    /// install entirely, even when an install-hooks command is configured:
+    /// the clone gets no `.git/hooks/pre-commit` written. The default (`true`) is
     /// unchanged: the existing `install_hooks_*` unit tests above cover that
     /// behavior directly, and `run_pre_clones_the_resume_branch_when_set`
     /// above already exercises `run_pre` with the default enabled.
@@ -13843,11 +13873,6 @@ mod tests {
         std::fs::create_dir_all(&origin).unwrap();
         git_in(&origin, &["init"]);
         set_identity(&origin);
-        std::fs::write(
-            origin.join("justfile"),
-            "install-hooks:\n    #!/usr/bin/env sh\n    printf '#!/usr/bin/env sh\\nexec just pre-commit\\n' > .git/hooks/pre-commit\n    chmod +x .git/hooks/pre-commit\n",
-        )
-        .unwrap();
         std::fs::write(origin.join("f.txt"), "main").unwrap();
         git_in(&origin, &["add", "."]);
         git_in(&origin, &["commit", "-m", "feat: base"]);
@@ -14895,16 +14920,14 @@ mod tests {
         );
     }
 
-    /// SPEC-3.3.20 through SPEC-3.3.25: a clone whose `pre-push` recipe passes proceeds exactly as
-    /// before, and the success comment names the command the gate actually ran.
+    /// SPEC-3.3.20 through SPEC-3.3.25: a clone whose configured check command passes proceeds
+    /// exactly as before, and the success comment names the command the gate actually ran.
     #[test]
     fn finalize_verification_gate_pass_proceeds_as_before() {
-        if !just_available() {
-            eprintln!("skipping: `just` not available in this environment");
-            return;
-        }
         let dir = tempfile::tempdir().unwrap();
-        std::fs::write(dir.path().join("justfile"), "pre-push:\n    @true\n").unwrap();
+        let script = dir.path().join("check.sh");
+        crate::testutil::write_stub(&script, "#!/usr/bin/env sh\nexit 0\n");
+        let script_str = script.display().to_string();
         let git_dir = dir.path().join(".git");
         let body_path = git_dir
             .join("claude-run")
@@ -14992,24 +15015,26 @@ mod tests {
                 ),
         );
         let backend = CliBackend::new(runner.clone()).with_git_retry_waits([Duration::ZERO; 3]);
-        let res = finalize(
-            &backend,
-            &backend,
-            &src(),
-            &job(),
-            dir.path(),
-            &ok_result(),
-            PrStrategy::Branch,
-            None,
-            Duration::from_secs(1800),
-            false,
-            None,
-            test_comment_run(),
-            None,
-            None,
-            1,
-            1000,
-        )
+        let res = with_check_command_env(&script_str, || {
+            finalize(
+                &backend,
+                &backend,
+                &src(),
+                &job(),
+                dir.path(),
+                &ok_result(),
+                PrStrategy::Branch,
+                None,
+                Duration::from_secs(1800),
+                false,
+                None,
+                test_comment_run(),
+                None,
+                None,
+                1,
+                1000,
+            )
+        })
         .unwrap();
         assert_eq!(
             res,
@@ -15026,7 +15051,7 @@ mod tests {
             .find(|c| c.starts_with("yt issue comment MX-16"))
             .unwrap_or_else(|| panic!("no issue comment call found: {calls:?}"));
         assert!(
-            comment_call.contains("Verification: `just pre-push` passed."),
+            comment_call.contains(&format!("Verification: `{script_str}` passed.")),
             "{comment_call}"
         );
         assert!(
@@ -15042,12 +15067,10 @@ mod tests {
     /// outcome comment is posted.
     #[test]
     fn finalize_hands_push_pr_create_and_gate_spans_to_the_sink_before_the_comment() {
-        if !just_available() {
-            eprintln!("skipping: `just` not available in this environment");
-            return;
-        }
         let dir = tempfile::tempdir().unwrap();
-        std::fs::write(dir.path().join("justfile"), "pre-push:\n    @true\n").unwrap();
+        let script = dir.path().join("check.sh");
+        crate::testutil::write_stub(&script, "#!/usr/bin/env sh\nexit 0\n");
+        let script_str = script.display().to_string();
         let git_dir = dir.path().join(".git");
         let body_path = git_dir
             .join("claude-run")
@@ -15149,30 +15172,32 @@ mod tests {
                 seen.push((s.kind.as_str().to_string(), commented));
             }
         };
-        let res = finalize_with_steps(
-            &backend,
-            &backend,
-            &src(),
-            &job(),
-            dir.path(),
-            &ok_result(),
-            PrStrategy::Branch,
-            None,
-            Duration::from_secs(1800),
-            false,
-            None,
-            test_comment_run(),
-            None,
-            None,
-            None,
-            1,
-            1000,
-            &dir.path().join("gate-output.log"),
-            &|_: &str| {},
-            None,
-            &sink,
-            None,
-        )
+        let res = with_check_command_env(&script_str, || {
+            finalize_with_steps(
+                &backend,
+                &backend,
+                &src(),
+                &job(),
+                dir.path(),
+                &ok_result(),
+                PrStrategy::Branch,
+                None,
+                Duration::from_secs(1800),
+                false,
+                None,
+                test_comment_run(),
+                None,
+                None,
+                None,
+                1,
+                1000,
+                &dir.path().join("gate-output.log"),
+                &|_: &str| {},
+                None,
+                &sink,
+                None,
+            )
+        })
         .unwrap();
         assert!(matches!(res, Finalized::CodeReview { .. }), "{res:?}");
         let seen = seen.lock().unwrap();
@@ -15186,21 +15211,18 @@ mod tests {
         );
     }
 
-    /// SPEC-3.3.20 through SPEC-3.3.25: a clone whose `pre-push` recipe fails is recorded as a
-    /// failure, with the redacted output attached to both the issue and the
+    /// SPEC-3.3.20 through SPEC-3.3.25: a clone whose configured check command fails is recorded
+    /// as a failure, with the redacted output attached to both the issue and the
     /// PR, and the draft PR the push already opened stays a draft.
     #[test]
     fn finalize_verification_gate_failure_records_failed_and_keeps_the_draft_pr() {
-        if !just_available() {
-            eprintln!("skipping: `just` not available in this environment");
-            return;
-        }
         let dir = tempfile::tempdir().unwrap();
-        std::fs::write(
-            dir.path().join("justfile"),
-            "pre-push:\n    #!/usr/bin/env sh\n    echo 'test result::FAIL some_test'\n    exit 1\n",
-        )
-        .unwrap();
+        let script = dir.path().join("check.sh");
+        crate::testutil::write_stub(
+            &script,
+            "#!/usr/bin/env sh\necho 'test result::FAIL some_test'\nexit 1\n",
+        );
+        let script_str = script.display().to_string();
         let git_dir = dir.path().join(".git");
         let body_path = git_dir
             .join("claude-run")
@@ -15297,30 +15319,33 @@ mod tests {
                 ),
         );
         let backend = CliBackend::new(runner.clone()).with_git_retry_waits([Duration::ZERO; 3]);
-        let res = finalize(
-            &backend,
-            &backend,
-            &src(),
-            &job(),
-            dir.path(),
-            &ok_result(),
-            PrStrategy::Branch,
-            None,
-            Duration::from_secs(1800),
-            false,
-            None,
-            test_comment_run(),
-            None,
-            None,
-            1,
-            1000,
-        )
+        let res = with_check_command_env(&script_str, || {
+            finalize(
+                &backend,
+                &backend,
+                &src(),
+                &job(),
+                dir.path(),
+                &ok_result(),
+                PrStrategy::Branch,
+                None,
+                Duration::from_secs(1800),
+                false,
+                None,
+                test_comment_run(),
+                None,
+                None,
+                1,
+                1000,
+            )
+        })
         .unwrap();
         assert_eq!(
             res,
             Finalized::Failed {
-                cause: "SPEC-3.3.20 through SPEC-3.3.25 verification gate failed (`just pre-push`)"
-                    .into(),
+                cause: format!(
+                    "SPEC-3.3.20 through SPEC-3.3.25 verification gate failed (`{script_str}`)"
+                ),
                 pr_step: Some("verify"),
                 requeued: false,
                 pr_number: Some(7),
@@ -15355,7 +15380,7 @@ mod tests {
             "the issue comment must not carry gate output: {comment_call}"
         );
         assert!(
-            comment_call.contains("just pre-push"),
+            comment_call.contains(&script_str),
             "the issue comment must still name the failed command: {comment_call}"
         );
         assert!(
@@ -15788,6 +15813,22 @@ mod tests {
         );
     }
 
+    /// SPEC-3.3.37: run `f` with `CLAUDE_RUN_CHECK_COMMAND` set to `cmd`, so a
+    /// test exercises the real `resolve_check_command` env lookup against a
+    /// stub script instead of a task runner. Serialized against other env
+    /// mutators via `path_env_lock` and restored afterward.
+    fn with_check_command_env<T>(cmd: &str, f: impl FnOnce() -> T) -> T {
+        let _guard = crate::testutil::path_env_lock();
+        let prev = std::env::var("CLAUDE_RUN_CHECK_COMMAND").ok();
+        std::env::set_var("CLAUDE_RUN_CHECK_COMMAND", cmd);
+        let result = f();
+        match prev {
+            Some(v) => std::env::set_var("CLAUDE_RUN_CHECK_COMMAND", v),
+            None => std::env::remove_var("CLAUDE_RUN_CHECK_COMMAND"),
+        }
+        result
+    }
+
     // Set a local git identity. `git clone` does not copy the
     // origin's local `user.*`, and CI's container has no global or
     // auto-detectable identity, so every repo that commits must set its own or
@@ -15920,34 +15961,30 @@ mod tests {
 
     // ---- post-clone pre-commit hook install -----------------
 
-    fn just_available() -> bool {
-        Command::new("just")
-            .arg("--version")
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .map(|s| s.success())
-            .unwrap_or(false)
+    /// SPEC-3.3.37: a stub script in a temp dir, no task runner.
+    fn install_hooks_stub(dir: &Path) -> action::ResolvedCommand {
+        let script = dir.join("install-hooks.sh");
+        crate::testutil::write_stub(
+            &script,
+            "#!/usr/bin/env sh\nprintf '#!/usr/bin/env sh\\nexit 0\\n' > .git/hooks/pre-commit\nchmod +x .git/hooks/pre-commit\n",
+        );
+        action::ResolvedCommand::Command {
+            var: "CLAUDE_RUN_INSTALL_HOOKS_COMMAND".to_string(),
+            words: vec![script.display().to_string()],
+        }
     }
 
     #[test]
-    fn install_hooks_writes_executable_hook_when_recipe_present() {
-        if !just_available() {
-            eprintln!("skipping: `just` not on PATH");
-            return;
-        }
+    fn install_hooks_writes_executable_hook_when_configured() {
         let dir = tempfile::tempdir().unwrap();
         git_in(dir.path(), &["init"]);
-        // A minimal, portable install-hooks recipe (sh, no nu) mirroring the
-        // real one: it rewrites .git/hooks/pre-commit and marks it executable.
-        std::fs::write(
-            dir.path().join("justfile"),
-            "install-hooks:\n    #!/usr/bin/env sh\n    printf '#!/usr/bin/env sh\\nexec just pre-commit\\n' > .git/hooks/pre-commit\n    chmod +x .git/hooks/pre-commit\n",
-        )
-        .unwrap();
+        let resolved = install_hooks_stub(dir.path());
 
-        // SPEC-3.14.4: a recipe that ran reports `Some(ok)` so `run_pre` times it.
-        assert_eq!(install_hooks(dir.path()), Some(true));
+        // SPEC-3.3.34: a command that ran reports `Some(Ran(ok))` so `run_pre` times it.
+        assert_eq!(
+            install_hooks(dir.path(), &resolved),
+            Some(InstallHooksOutcome::Ran(true))
+        );
 
         let hook = dir.path().join(".git/hooks/pre-commit");
         assert!(hook.exists(), "hook must be written");
@@ -15960,35 +15997,26 @@ mod tests {
     }
 
     #[test]
-    fn install_hooks_is_a_noop_without_a_recipe() {
-        // A repo with no justfile (so no install-hooks recipe) must not gain a
-        // hook and must not fail the bootstrap. Environment-independent: holds
-        // whether or not `just` is installed.
+    fn install_hooks_is_a_noop_when_disabled() {
+        // No `*_env` key and no default variable set: install-hooks is disabled.
+        // Must not gain a hook and must not fail the bootstrap.
         let dir = tempfile::tempdir().unwrap();
         git_in(dir.path(), &["init"]);
-        // SPEC-3.14.4: nothing ran, so there is no `hook_install` step.
-        assert_eq!(install_hooks(dir.path()), None);
+        // SPEC-3.3.34: nothing ran, so there is no `hook_install` step.
+        assert_eq!(install_hooks(dir.path(), &action::ResolvedCommand::Disabled), None);
         assert!(
             !dir.path().join(".git/hooks/pre-commit").exists(),
-            "no recipe means no hook"
+            "disabled means no hook"
         );
     }
 
     #[test]
     fn install_hooks_is_idempotent() {
-        if !just_available() {
-            eprintln!("skipping: `just` not on PATH");
-            return;
-        }
         let dir = tempfile::tempdir().unwrap();
         git_in(dir.path(), &["init"]);
-        std::fs::write(
-            dir.path().join("justfile"),
-            "install-hooks:\n    #!/usr/bin/env sh\n    printf '#!/usr/bin/env sh\\nexec just pre-commit\\n' > .git/hooks/pre-commit\n    chmod +x .git/hooks/pre-commit\n",
-        )
-        .unwrap();
-        install_hooks(dir.path());
-        install_hooks(dir.path());
+        let resolved = install_hooks_stub(dir.path());
+        install_hooks(dir.path(), &resolved);
+        install_hooks(dir.path(), &resolved);
         assert!(dir.path().join(".git/hooks/pre-commit").exists());
     }
 
@@ -16136,10 +16164,10 @@ mod tests {
             "abc123",
             "def456",
             "src/foo.rs",
-            "running ``just pre-push`` failed: exit 1",
+            "running ``check.sh`` failed: exit 1",
         );
         assert!(
-            body.contains("running ``just pre-push`` failed: exit 1"),
+            body.contains("running ``check.sh`` failed: exit 1"),
             "the detail text itself must still be present: {body}"
         );
         assert!(
@@ -16329,7 +16357,7 @@ mod tests {
             None,
         );
         assert!(
-            body.contains("just pre-push"),
+            body.contains("pre-push"),
             "the failed command must still be named: {body}"
         );
         assert!(
@@ -16452,7 +16480,7 @@ mod tests {
         .unwrap();
         let body = forge.captured.lock().unwrap().clone().unwrap();
         assert!(
-            body.contains("just pre-push"),
+            body.contains("pre-push"),
             "the PR comment must still name the failed command: {body}"
         );
         assert!(

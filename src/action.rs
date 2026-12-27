@@ -275,10 +275,11 @@ pub struct YoutrackSource {
     /// `.claude-run-needs-review`.
     #[serde(skip_serializing_if = "Tags::is_default")]
     pub tags: Tags,
-    /// Install the repo's own git hooks (`just install-hooks`) on the fresh
-    /// clone during `run_pre`. Enabled by default; `false` skips the install
-    /// so the agent's commits are only checked by the `SPEC-3.3.20` through `SPEC-3.3.25`
-    /// verification gate and CI, which still run unconditionally.
+    /// Install the repo's own git hooks, via the configured install-hooks
+    /// command (`SPEC-3.3.33`), on the fresh clone during `run_pre`. Enabled
+    /// by default; `false` skips the install so the agent's commits are only
+    /// checked by the `SPEC-3.3.20` through `SPEC-3.3.25` verification gate
+    /// and CI, which still run unconditionally.
     #[serde(skip_serializing_if = "is_true")]
     pub install_hooks: bool,
     /// SPEC-3.3.33: name of the environment variable holding the repository's

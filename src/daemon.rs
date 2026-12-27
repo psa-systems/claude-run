@@ -3752,7 +3752,7 @@ mod tests {
         // proves post was skipped (the transient path, not merely a passing
         // assertion on the return value).
         let post_marker = tmp.path().join("post-ran");
-        // `sh`, not `nu`: the `just pre-commit` image has no `nu` (see snippet.rs tests).
+        // `sh`, not `nu`: the runtime image has no `nu` (see snippet.rs tests).
         let raw = format!(
             "name: t\ninput:\n  command:\n    run: printf '[{{}}]'\n    shell: sh\nprompt:\n  run: echo hi\n  shell: sh\npost:\n  - run: touch '{}'\n    shell: sh\n",
             post_marker.display()
@@ -3793,9 +3793,10 @@ mod tests {
     /// `ActionKind`, alongside `youtrack`) must get step data too, not only
     /// the native `youtrack` handler's attempts. Runs a real scripted job
     /// through `run_action_inner` -> `job::process_job` with a stub claude
-    /// whose stream log contains one recognizable `just pre-push` Bash call,
-    /// then asserts the resulting `attempt_steps` rows cover the full
-    /// attempt wall time with a `check`/`pre-push` row among them.
+    /// whose stream log contains one Bash call, then asserts the resulting
+    /// `attempt_steps` rows cover the full attempt wall time with an
+    /// `other`/`other` row among them (a scripted action has no configured
+    /// check command, so no Bash call can ever classify as `check`).
     #[tokio::test]
     async fn a_scripted_job_records_attempt_steps_from_its_stream_log() {
         let tmp = tempfile::tempdir().unwrap();
@@ -3807,7 +3808,7 @@ mod tests {
         crate::testutil::write_stub(
             &stub,
             "#!/bin/sh\n\
-             printf '%s\\n' '{\"type\":\"assistant\",\"message\":{\"content\":[{\"type\":\"tool_use\",\"name\":\"Bash\",\"input\":{\"command\":\"just pre-push\"}}]}}'\n\
+             printf '%s\\n' '{\"type\":\"assistant\",\"message\":{\"content\":[{\"type\":\"tool_use\",\"name\":\"Bash\",\"input\":{\"command\":\"echo building\"}}]}}'\n\
              sleep 0.05\n\
              printf '%s\\n' '{\"type\":\"user\",\"message\":{\"content\":[]}}'\n\
              sleep 0.05\n\
@@ -3854,8 +3855,8 @@ mod tests {
 
         assert!(
             rows.iter()
-                .any(|(kind, label, _, _)| kind == "check" && label == "pre-push"),
-            "expected a check/pre-push row derived from the stream log: {rows:?}"
+                .any(|(kind, label, _, _)| kind == "other" && label == "other"),
+            "expected an other/other row derived from the stream log: {rows:?}"
         );
 
         let total: chrono::Duration = rows
