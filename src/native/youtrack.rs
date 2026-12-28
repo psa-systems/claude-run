@@ -12678,7 +12678,9 @@ mod tests {
                 "{name}: resume rule missing"
             );
             assert!(
-                p.contains("grep the WHOLE repository for the shape of code that invariant governs"),
+                p.contains(
+                    "grep the WHOLE repository for the shape of code that invariant governs"
+                ),
                 "{name}: self-sweep missing"
             );
             assert!(
