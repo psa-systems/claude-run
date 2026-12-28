@@ -33,9 +33,9 @@ pub(crate) fn default_audit_prompt() -> String {
         "",
         "PER-TARGET RUN steps:",
         "P1. Clone the target repository named in the description READ-ONLY to a path OUTSIDE {{workdir}} (for example `git clone <target-clone-url> /tmp/<repo>`). For the whole run make no edits, builds, test runs, package installs, commits, or pushes in it. Never clone either repo inside the other's working tree.",
-        "P2. Read `<target>/_coverage.md` and `<target>/_deferred.md` in the audits checkout FIRST, per `prompts/_filing.md` step 0, and carry forward what is owed before anything found this run.",
-        "P3. Execute the audit-type prompt's phases, including its verification phase. Drop what you cannot substantiate and state the dropped count.",
-        "P4. Write the dated report BEFORE filing anything: the file the audit-type prompt names, led by its `## Result` block and carrying one finding block per finding you are about to file. Per `prompts/_filing.md`: dedup, group, and select at most 20 finding issues for this target, a roll-up issue included in that count; write everything over the cap to the target's `_deferred.md`; update this target's `_coverage.md`. This report is the record a compacted context re-reads instead of reconstructing a finding from memory, so it must exist, complete, before P5's first `yt issue create`.",
+        "P2. Read the target's coverage ledger (`<target>/_coverage.md`, frozen, then every file in `<target>/_coverage/` in name order) and `<target>/_deferred.md` in the audits checkout FIRST, per `prompts/_filing.md` step 0, and carry forward what is owed before anything found this run.",
+        "P3. Execute the audit-type prompt's phases, including its verification phase. Drop what you cannot substantiate and state the dropped count. Then, before P4, run the check the post-success review will run on this report: for each finding, state the invariant it violates in one sentence, grep the WHOLE target repository for the shape of code that invariant governs, and classify every hit as covered by a finding, not-applicable with a concrete reason, or uncovered. Fold every uncovered hit into its finding (or a new one) before writing the report: the review fails the report for any uncovered hit, and a miss costs a follow-up issue and another run.",
+        "P4. Write the dated report BEFORE filing anything: the file the audit-type prompt names, led by its `## Result` block and carrying one finding block per finding you are about to file. Per `prompts/_filing.md`: dedup, group, and select at most 20 finding issues for this target, a roll-up issue included in that count; write everything over the cap to the target's `_deferred.md`; write this run's own coverage file, `<target>/_coverage/<YYYY-MM-DD>-<audit-type>.md`, per `prompts/_filing.md` step 7, and never append to `<target>/_coverage.md`. This report is the record a compacted context re-reads instead of reconstructing a finding from memory, so it must exist, complete, before P5's first `yt issue create`.",
         "P5. Immediately before filing, re-run `yt issue inspect {{key}}` and compare its description and links against what S1 showed. If nothing changed, continue to P6. If it changed in a way that changes this target, its scope, or the audit-type prompt to use, reconcile the report P4 wrote against the new text before filing anything from it; if the change makes the run unsafe, contradictory, or ambiguous, take the blocker path below instead of filing.",
         "P6. File the findings, working only from the report P4 just wrote, never from conversation memory. For each finding, in this order: re-read that finding's block from the report ON DISK and re-open its first cited `file:line` in the clone; build the issue body from that re-read report text; create it ONLY in one of these projects: {{write_projects}}; set its Priority; add its `Audit-<Type>` tag; link it `subtask of` {{key}} (plus any `relates` or `depends on` links the filing procedure calls for); and set `AI Agent` to `Queued` LAST, so the agent never picks up a half-filed issue. Immediately after each `yt issue create`, before any other write for that finding, append one line `<finding id><TAB><issue key>` to the filing log at `/tmp/audit-filing-{{key}}.tsv` (outside {{workdir}}, so it survives regardless of what happens to this checkout). If you notice that earlier conversation has been replaced by a compaction summary, or you cannot account for a finding's text from your own prior turns, STOP before any further tracker write and re-read both the report and the filing log from disk: never create an issue for a finding id the filing log already lists, even if you no longer recall filing it. Once every finding is filed, append the `## Filed` table to the same report and confirm with ONE batch query, `yt list --query \"issue ID: <KEY>, <KEY>\" --json --top <N>`, that every issue you filed shows its Priority and `AI Agent = Queued`, and fix any that does not.",
         "P7. Tracker write-back for this target: post ONE summary comment for this target on the parent issue that {{key}} is a subtask of (if {{key}} has no parent, post none and say so in `## Result`), and rewrite the description of {{key}} so it leads with the `## Result` block, keeping the original instructions below it under `## Run instructions (completed <YYYY-MM-DD>)`. Do not touch the anchor issue.",
@@ -43,15 +43,15 @@ pub(crate) fn default_audit_prompt() -> String {
         "DAILY PARENT RUN steps:",
         "D1. Clone no target repository, run no audit phase, and create, tag, link, or queue no issue.",
         "D2. Read the per-target results: each per-target issue that is a subtask of {{key}} (`yt issue inspect` each for its `## Result`), the per-target reports those issues name on the default branch, and both ledger files for each target. A per-target issue named under `Parked blockers` at the end of this prompt is parked, not finished: read no report for it, and list it as parked, by key, in every table and summary D3 and D5 write.",
-        "D3. Write `runs/<TYPE>-<YYYY-MM-DD>.md` with its `## Result`, `## Run summary` (including the unfiled-backlog table from `prompts/_filing.md` step 7), and `## Anchor table` sections. Add no `_coverage.md` or `_deferred.md` row; those belong to the per-target runs. Create nothing else.",
+        "D3. Write `runs/<TYPE>-<YYYY-MM-DD>.md` with its `## Result`, `## Run summary` (including the unfiled-backlog table from `prompts/_filing.md` step 7), and `## Anchor table` sections. Add no coverage file or `_deferred.md` row; those belong to the per-target runs. Create nothing else.",
         "D4. Immediately before the write-back below, re-run `yt issue inspect {{key}}` and compare its description and links against what S1 showed. If nothing changed, continue to D5. If it changed, reconcile `runs/<TYPE>-<YYYY-MM-DD>.md` against the new text before writing back; if the change makes the run unsafe, contradictory, or ambiguous, take the blocker path below instead of writing back.",
         "D5. Tracker write-back for the day: rewrite the description of {{key}} so it leads with the run-wide `## Result` block (run-wide totals and a link to each per-target issue), keeping the original instructions below it under `## Run instructions (completed <YYYY-MM-DD>)`; then update the standing table in the description of the anchor issue named in the description of {{key}}. Anchor description only.",
         "",
         "REVIEW FOLLOW-UP RUN steps:",
         "F1. Name the per-target issue: <ORIGIN> is the issue key in {{key}}'s summary, and {{key}} carries a `relates to` link to it. Run `yt issue inspect <ORIGIN>` and take the target from its description (its run instructions are kept under `## Run instructions`): the project findings are filed into, the report code, the repositories to audit, the report path, the ledgers, and the date. If <ORIGIN> is missing, is not a per-target issue (Type `{{audit_target_type}}`), or does not name a report path that exists in this checkout, take the blocker path below.",
         "F2. Clone the target repository READ-ONLY to a path OUTSIDE {{workdir}}, under the same rules as P1.",
-        "F3. Read <ORIGIN>'s report at its report path, and the target's `_coverage.md` and `_deferred.md`. Then re-verify every hit listed under `## Review findings` in {{key}}'s description against the clone, re-opening each cited `file:line`. Drop a hit you cannot substantiate and state the dropped count; drop one the report already covers. Dedup and group what survives per `prompts/_filing.md` (an open issue that already covers a hit gets one comment carrying the new evidence instead of a new issue), and select at most 20 finding issues, the rest to `_deferred.md`.",
-        "F4. Write BEFORE filing anything: append one finding block per finding you are about to file to <ORIGIN>'s existing report, keeping its earlier findings unchanged, and update its `## Result` block and the target's `_coverage.md` to count them. That report on disk is what F6 files from.",
+        "F3. Read <ORIGIN>'s report at its report path, and the target's coverage ledger (`_coverage.md` and `_coverage/`) and `_deferred.md`. Then re-verify every hit listed under `## Review findings` in {{key}}'s description against the clone, re-opening each cited `file:line`. Drop a hit you cannot substantiate and state the dropped count; drop one the report already covers. Those listed hits are a SAMPLE, not the list: the review posts at most four hits from a sweep of the whole repository. So for each defect class they show, state its invariant, grep the WHOLE target repository for the shape of code it governs, and treat every uncovered hit the sweep finds exactly like a listed one; the same applies to the hits in any newer review comment on {{key}}. Dedup and group what survives per `prompts/_filing.md` (an open issue that already covers a hit gets one comment carrying the new evidence instead of a new issue), and select at most 20 finding issues, the rest to `_deferred.md`.",
+        "F4. Write BEFORE filing anything: append one finding block per finding you are about to file to <ORIGIN>'s existing report, keeping its earlier findings unchanged, and update its `## Result` block to count them. Write no coverage file and do not edit `_coverage.md`: the per-target run already recorded this target and date (CLAUDE-743). That report on disk is what F6 files from.",
         "F5. Immediately before filing, re-run `yt issue inspect {{key}}` and compare its description and links against what S1 showed; reconcile or take the blocker path exactly as P5 says.",
         "F6. File the findings exactly as P6 says (report on disk, first citation re-opened, the filing log at `/tmp/audit-filing-{{key}}.tsv`, the compaction resume rule, `AI Agent = Queued` LAST, the closing batch query), with two differences: link each issue `subtask of` <ORIGIN>, not {{key}}, and link it `relates` to {{key}}. Then append the new rows to the report's `## Filed` table.",
         "F7. Tracker write-back: rewrite the description of {{key}} so it leads with its own `## Result` block (hits verified, dropped, filed with keys, commented on, deferred), keeping the original description below it under `## Run instructions (completed <YYYY-MM-DD>)`. Write nothing on <ORIGIN> and nothing on any parent or anchor issue.",
@@ -288,5 +288,50 @@ mod tests {
         let step = &p[d2..d3];
         assert!(step.contains("named under `Parked blockers`"), "{step}");
         assert!(step.contains("list it as parked, by key"), "{step}");
+    }
+
+    /// CLAUDE-743: the review posts at most four hits from a whole-repo
+    /// sweep, so a run that fixes only the posted ones is failed again for the
+    /// next four. Both the per-target and the follow-up shape run that sweep
+    /// themselves before writing.
+    #[test]
+    fn audit_runs_sweep_before_writing_and_treat_review_hits_as_a_sample() {
+        let p = default_audit_prompt();
+        let p3 = &p[p.find("P3.").expect("P3")..p.find("P4.").expect("P4")];
+        assert!(p3.contains("grep the WHOLE target repository"), "{p3}");
+        assert!(p3.contains("before writing the report"), "{p3}");
+        let f3 = &p[p.find("F3.").expect("F3")..p.find("F4.").expect("F4")];
+        assert!(
+            f3.contains("Those listed hits are a SAMPLE, not the list"),
+            "{f3}"
+        );
+        assert!(f3.contains("grep the WHOLE target repository"), "{f3}");
+    }
+
+    /// CLAUDE-743: a review follow-up run extends only the original report;
+    /// it writes no coverage file, and a per-target run writes its own file
+    /// under `_coverage/` instead of appending to the shared `_coverage.md`,
+    /// which every open audit PR for the same target would conflict on.
+    #[test]
+    fn review_follow_up_run_does_not_edit_coverage() {
+        let p = default_audit_prompt();
+        let f4 = &p[p.find("F4.").expect("F4")..p.find("F5.").expect("F5")];
+        assert!(
+            f4.contains("Write no coverage file and do not edit `_coverage.md`"),
+            "{f4}"
+        );
+        let p4 = &p[p.find("P4.").expect("P4")..p.find("P5.").expect("P5")];
+        assert!(
+            p4.contains("`<target>/_coverage/<YYYY-MM-DD>-<audit-type>.md`"),
+            "{p4}"
+        );
+        assert!(
+            p4.contains("never append to `<target>/_coverage.md`"),
+            "{p4}"
+        );
+        assert!(
+            !f4.contains("and the target's `_coverage.md` to count them"),
+            "{f4}"
+        );
     }
 }

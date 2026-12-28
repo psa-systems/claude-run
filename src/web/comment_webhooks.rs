@@ -1791,12 +1791,14 @@ fn serve_run(
         first_line(&claude_result.summary)
     );
 
-    // SPEC-3.14.5: derive this delivery's `coding`/`check`/`build` steps
+    // SPEC-3.14.5: derive this delivery's `coding`/`check` steps
     // from the stream log, same as the `youtrack` native action and the
     // scripted-action pipeline, so a comment-command run carries step data
     // too instead of falling permanently into `/reports`' "no step data"
     // bucket. No `run_id` (the run-begin failed) means nothing to attribute
     // the rows to, so this is skipped rather than attributed to a fake run.
+    // A comment-command delivery has no `check_command_env` concept, so none
+    // of its Bash calls are classified `check`.
     if let Some(run_id) = run_id {
         let incomplete = tokio::runtime::Handle::current().block_on(async {
             let mut recorder = crate::attempt_steps::StepRecorder::new(
@@ -1807,13 +1809,17 @@ fn serve_run(
                 1,
             );
             if let Some((invoke_start, invoke_end)) = claude_span {
-                match crate::attempt_steps::derive_claude_steps(stream_log, invoke_start, invoke_end)
-                {
+                match crate::attempt_steps::derive_claude_steps(
+                    stream_log,
+                    invoke_start,
+                    invoke_end,
+                    None,
+                ) {
                     Ok(steps) => {
                         for step in steps {
                             recorder
                                 .record(
-                                    "initial", step.kind, step.label, step.start, step.end, true,
+                                    "initial", step.kind, &step.label, step.start, step.end, true,
                                     step.detail,
                                 )
                                 .await;
@@ -1822,7 +1828,7 @@ fn serve_run(
                     Err(e) => {
                         tracing::error!(
                             repo = %cmd.repo, pr = cmd.number, error = %e,
-                            "deriving claude steps from the stream log failed; coding/check/build steps for this delivery fall into unaccounted"
+                            "deriving claude steps from the stream log failed; coding/check steps for this delivery fall into unaccounted"
                         );
                     }
                 }

@@ -1822,9 +1822,9 @@ fn fetch_tags_retrying(url: &str, workdir: &std::path::Path, waits: &[Duration; 
 /// Check out every submodule the clone pinned, when the repo has any.
 ///
 /// A repo that vendors its task runner as a submodule (for example `common`,
-/// pulled in via a `justfile` import) is otherwise cloned with an empty
-/// submodule directory, and the repo's own gate recipes (`just pre-commit`)
-/// fail on the agent's very first call. Skipped silently when there is no
+/// pulled in via a task-runner import) is otherwise cloned with an empty
+/// submodule directory, and the repo's own configured check command fails on
+/// the agent's very first call. Skipped silently when there is no
 /// `.gitmodules`, so a repo with none behaves exactly as before. `--depth 1`
 /// assumes the pinned submodule commit is reachable from the submodule's
 /// default branch tip, matching the shallow top-level clone.

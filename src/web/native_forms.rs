@@ -84,6 +84,11 @@ pub(super) const YOUTRACK_KEYS: &[(&str, &str)] = &[
     ("native.youtrack.prompt_preset", "yt_prompt_preset"),
     ("native.youtrack.write_projects", "yt_write_projects"),
     ("native.youtrack.install_hooks", "yt_install_hooks"),
+    ("native.youtrack.check_command_env", "yt_check_command_env"),
+    (
+        "native.youtrack.install_hooks_command_env",
+        "yt_install_hooks_command_env",
+    ),
     ("native.youtrack.states.queued", "state_queued"),
     ("native.youtrack.states.working", "state_working"),
     ("native.youtrack.states.code_review", "state_code_review"),

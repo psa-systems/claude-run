@@ -804,6 +804,29 @@ pub async fn run_events_attach(
     Ok(())
 }
 
+/// CLAUDE-772: the newest `run_events` row for `action` whose `context` is
+/// `context`, as `(ts, message)`. Used to deduplicate a failure that repeats
+/// on every scheduler tick.
+pub async fn run_events_last_for_context(
+    pool: &DbPool,
+    action: &str,
+    context: &str,
+) -> Result<Option<(String, String)>> {
+    let row = sqlx::query_as::<_, (String, String)>(sqlx::AssertSqlSafe(
+        crate::db::q(
+            pool,
+            "SELECT ts, message FROM run_events WHERE action_name = ? AND context = ? \
+             ORDER BY ts DESC, id DESC LIMIT 1",
+        )
+        .into_owned(),
+    ))
+    .bind(action)
+    .bind(context)
+    .fetch_optional(pool)
+    .await?;
+    Ok(row)
+}
+
 /// The most recent input-phase events for an action, newest first,
 /// for the action-detail "Input errors / warnings" region. Queried by
 /// `action_name` independent of any run row, so a zero-job poll's events (NULL
