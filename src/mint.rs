@@ -133,6 +133,9 @@ pub struct MintCaps {
     pub daily: u32,
     /// Daily run cap (`EffectiveLimits::max_runs_per_day`).
     pub max_runs_per_day: u32,
+    /// SPEC-4.4.44: `webhook.mint_issues`. `false` mints nothing, whatever the
+    /// bucket.
+    pub mint_issues: bool,
 }
 
 /// SPEC-3.5.1 through SPEC-3.5.18: the outcome of a mint attempt. Every non-`Created` variant names why nothing
@@ -153,6 +156,8 @@ pub enum MintOutcome {
     SkippedAttemptCap,
     /// The daily run cap was already reached.
     SkippedDailyCap,
+    /// SPEC-4.4.44: `webhook.mint_issues` is off, so nothing is minted.
+    SkippedMintingOff,
 }
 
 /// How a (non-transient) bucket routes once an issue is minted.
@@ -578,6 +583,10 @@ pub fn mint(
         return Ok(MintOutcome::SkippedTransient);
     };
 
+    // SPEC-4.4.44: minting switched off creates no issue of any bucket.
+    if !caps.mint_issues {
+        return Ok(MintOutcome::SkippedMintingOff);
+    }
     // Caps, reused: per-key attempt cap, then daily run cap.
     if caps.attempts >= caps.max_attempts {
         return Ok(MintOutcome::SkippedAttemptCap);
@@ -950,6 +959,7 @@ mod tests {
             max_attempts: 3,
             daily: 0,
             max_runs_per_day: 20,
+            mint_issues: true,
         }
     }
 

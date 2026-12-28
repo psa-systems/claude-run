@@ -859,7 +859,12 @@ async fn enriched_actions(
     // dashboard / action-detail surfaces other actions have. It has no backing
     // YAML and is never indexed in the `actions` table; it lives only here.
     if let Some(providers) = webhook_providers {
-        out.push(synthetic_action_view(pool, webhooks::WEBHOOK_MINT_ACTION, providers).await?);
+        out.push(
+            synthetic_action_view(pool, webhooks::WEBHOOK_MINT_ACTION, providers.clone()).await?,
+        );
+        // SPEC-3.5.1, SPEC-3.3.14: automerge rides the same listener but has
+        // its own pause, so it gets its own row and Pause button (CLAUDE-696).
+        out.push(synthetic_action_view(pool, webhooks::AUTOMERGE_ACTION, providers).await?);
     }
     // The same treatment for the `/claude` comment listener, so both
     // event-driven listeners surface (and pause) like any other action.
@@ -941,6 +946,7 @@ pub fn is_synthetic_action(name: &str) -> bool {
 /// event-driven listener is reserved everywhere by adding one entry here.
 pub const SYNTHETIC_ACTIONS: &[&str] = &[
     webhooks::WEBHOOK_MINT_ACTION,
+    webhooks::AUTOMERGE_ACTION,
     comment_webhooks::WEBHOOK_COMMENT_ACTION,
 ];
 
@@ -952,7 +958,9 @@ pub const SYNTHETIC_ACTIONS: &[&str] = &[
 async fn synthetic_enabled(s: &WebState, name: &str) -> bool {
     let (webhook_providers, comment_webhook_providers) = listener_providers(s).await;
     match name {
-        n if n == webhooks::WEBHOOK_MINT_ACTION => webhook_providers.is_some(),
+        n if n == webhooks::WEBHOOK_MINT_ACTION || n == webhooks::AUTOMERGE_ACTION => {
+            webhook_providers.is_some()
+        }
         n if n == comment_webhooks::WEBHOOK_COMMENT_ACTION => comment_webhook_providers.is_some(),
         _ => false,
     }
@@ -6182,6 +6190,12 @@ fn section_fields(section: crate::settings::Section) -> Vec<FieldDoc> {
                 name: "sources",
                 badge: "live",
                 note: "a saved source puts webhook-triage on the dashboard immediately; per-source secret_ref, allowed_repos, rate_limit_per_min, log_token_ref, write_token_ref (WRITE scope, required to comment on a PR).",
+                used_by: &[],
+            },
+            FieldDoc {
+                name: "mint_issues",
+                badge: "next event",
+                note: "off: triage creates no issue of any bucket and reopens none; analysis, routing on the agent's own PRs and PR comments keep running. The switch for stopping minting while automerge keeps working (pausing webhook-triage also stops triage itself).",
                 used_by: &[],
             },
             FieldDoc {

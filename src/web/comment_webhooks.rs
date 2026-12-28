@@ -620,6 +620,7 @@ async fn forgejo_comment_webhook(
     if crate::web::webhooks::paused_accept_and_drop(
         &st.pool,
         WEBHOOK_COMMENT_ACTION,
+        "comment",
         &source,
         delivery,
     )
