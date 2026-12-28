@@ -111,7 +111,7 @@ impl IssueWriteAudit {
     fn claim_create(&self, project: &str) -> Result<u32> {
         let claimed = self
             .created
-            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| {
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| {
                 (n < self.max_issues_per_run).then_some(n + 1)
             });
         match claimed {

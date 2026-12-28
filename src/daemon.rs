@@ -1399,6 +1399,17 @@ pub async fn scan_actions(pool: &DbPool, actions_dir: &Path) -> Result<()> {
                 }
             }
             Err(e) => {
+                // SPEC-3.3.34: a `check_command_env` / `install_hooks_command_env`
+                // variable that is set but empty or unparsable stops the daemon
+                // at start, naming the variable and the action, rather than
+                // being indexed as just another broken file that pickup skips.
+                if let crate::error::Error::ActionInvalidField { field, .. } = &e {
+                    if field == "native.youtrack.check_command_env"
+                        || field == "native.youtrack.install_hooks_command_env"
+                    {
+                        return Err(e);
+                    }
+                }
                 // Index the broken file too so the operator can see it.
                 let stem = path
                     .file_stem()
@@ -1609,6 +1620,49 @@ impl Dispatcher {
     }
 }
 
+/// CLAUDE-772: the `run_events` context of a failure before a run row exists.
+pub(crate) const PRE_RUN_CONTEXT: &str = "pre-run";
+
+/// CLAUDE-772: how long an identical pre-run failure is recorded only once.
+/// A due action retries on every scheduler tick (SPEC-2.2.1), so without this
+/// a persistent failure would write a row a minute.
+const PRE_RUN_DEDUP_SECS: i64 = 3600;
+
+/// CLAUDE-772: record a failure that stopped a run before `run_begin` (an
+/// unknown secret, a failing `input.command`) as one `error` `run_events`
+/// row, which the action page's Events card and `/logs` show. Skipped when the
+/// action's last pre-run row carries the same message and is under an hour
+/// old. A failure to record is logged and never replaces the original error.
+async fn record_pre_run_failure(pool: &DbPool, action: &str, err: &crate::error::Error) {
+    let message = format!("run did not start: {err}");
+    let recent_duplicate = match state::run_events_last_for_context(pool, action, PRE_RUN_CONTEXT)
+        .await
+    {
+        Ok(Some((ts, last))) => {
+            last == message
+                && chrono::DateTime::parse_from_rfc3339(&ts).is_ok_and(|at| {
+                    (Utc::now() - at.with_timezone(&Utc)).num_seconds() < PRE_RUN_DEDUP_SECS
+                })
+        }
+        Ok(None) => false,
+        Err(e) => {
+            warn!(action = %action, error = %e, "reading the last pre-run event failed; recording anyway");
+            false
+        }
+    };
+    if recent_duplicate {
+        return;
+    }
+    let event = state::InputEvent {
+        level: "error".to_string(),
+        context: Some(PRE_RUN_CONTEXT.to_string()),
+        message,
+    };
+    if let Err(e) = state::run_events_record(pool, action, &state::now_iso(), &[event]).await {
+        warn!(action = %action, error = %e, "recording the pre-run failure failed");
+    }
+}
+
 /// SPEC-6.3.1 through SPEC-6.3.2: resolves the run's spend ceiling and checks
 /// the daily run-count cap and daily budget for every kind before any work
 /// starts, refusing with `exit::DAILY_CAP` (4) or `exit::OVER_BUDGET` (6).
@@ -1691,18 +1745,31 @@ pub async fn run_action_inner(
     }
 
     // The action's `env` and `secrets`. An unknown secret stops
-    // the run here, before a job is gathered or an attempt counted.
-    let snippet = match snippet.for_action(&loaded.action, pool).await? {
-        Some(scoped) => Arc::new(scoped),
-        None => snippet,
+    // the run here, before a job is gathered or an attempt counted. No run
+    // row exists yet, so the failure is recorded as a `run_events` row
+    // (CLAUDE-772) or it would show nowhere but the daemon log.
+    let snippet = match snippet.for_action(&loaded.action, pool).await {
+        Ok(Some(scoped)) => Arc::new(scoped),
+        Ok(None) => snippet,
+        Err(e) => {
+            record_pre_run_failure(pool, &loaded.action.name, &e).await;
+            return Err(e);
+        }
     };
 
     // Mark the action as gathering so the scheduler does not stack another
     // pickup on top of a slow `input.command`. Dropped right after the
     // gather; overlapping runs past this point stay allowed.
-    let jobs = {
+    let gathered = {
         let _gather_guard = gather.try_acquire(&loaded.action.name);
-        job::gather_jobs(loaded, snippet.as_ref(), paths).await?
+        job::gather_jobs(loaded, snippet.as_ref(), paths).await
+    };
+    let jobs = match gathered {
+        Ok(jobs) => jobs,
+        Err(e) => {
+            record_pre_run_failure(pool, &loaded.action.name, &e).await;
+            return Err(e);
+        }
     };
     info!(action = %loaded.action.name, count = jobs.len(), "input jobs gathered");
 
@@ -3684,6 +3751,156 @@ mod tests {
     /// blanket `OK`, so a standalone `claude-run run` that was refused exits
     /// non-zero with the code `actions/SCHEMA.md` documents. Both refusals are
     /// checked for every kind, native included.
+    /// CLAUDE-772 fixture: run a scripted action through `run_action_inner`
+    /// against `pool`, returning its error text (these runs never start).
+    async fn run_scripted_expecting_error(
+        raw: &str,
+        paths: &crate::config::Paths,
+        pool: &DbPool,
+    ) -> String {
+        let loaded = crate::action::validate_str(raw, "<test>").unwrap();
+        run_action_inner(
+            &loaded,
+            paths,
+            pool,
+            Arc::new(SnippetRunner::new(None)),
+            Arc::new(ClaudeInvoker::new(None)),
+            "test",
+            None,
+            &KeyGate::new(),
+            &Limiter::new(1),
+            &crate::pause::PauseGate::never(),
+            &GatherGate::new(),
+            None,
+        )
+        .await
+        .expect_err("the run must not start")
+        .to_string()
+    }
+
+    async fn pre_run_events(pool: &DbPool, action: &str) -> Vec<state::RunEventRecord> {
+        state::run_events_for_action(pool, action, 50)
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|e| e.context.as_deref() == Some(PRE_RUN_CONTEXT))
+            .collect()
+    }
+
+    async fn run_count(pool: &DbPool, action: &str) -> i64 {
+        sqlx::query_scalar(sqlx::AssertSqlSafe(
+            crate::db::q(pool, "SELECT COUNT(*) FROM runs WHERE action_name = ?").into_owned(),
+        ))
+        .bind(action)
+        .fetch_one(pool)
+        .await
+        .unwrap()
+    }
+
+    /// CLAUDE-772: an action naming a secret the store does not hold fails
+    /// before `run_begin`. That failure is recorded once as an `error`
+    /// `pre-run` event naming the secret (what the action page and `/logs`
+    /// show), a repeat within the hour adds nothing, and no run row is made.
+    #[tokio::test]
+    async fn a_missing_secret_is_recorded_once_as_a_pre_run_event() {
+        let _guard = crate::secrets::key_file_env_lock().await;
+        let tmp = tempfile::tempdir().unwrap();
+        std::env::set_var(crate::secrets::KEY_FILE_ENV, tmp.path().join("secrets.key"));
+        let paths = paths_with_runtime(tmp.path());
+        let pool = crate::db::open_sqlite(&paths.state_db()).await.unwrap();
+        crate::secrets::ensure_key(&pool).await.unwrap();
+        let raw = "name: notes\ninput:\n  command: \"[]\"\nprompt: \"x\"\nsecrets:\n  TOKEN: blog-token\n";
+
+        let err = run_scripted_expecting_error(raw, &paths, &pool).await;
+        assert!(err.contains("no secret named `blog-token`"), "{err}");
+        let again = run_scripted_expecting_error(raw, &paths, &pool).await;
+        std::env::remove_var(crate::secrets::KEY_FILE_ENV);
+        assert_eq!(again, err);
+
+        let events = pre_run_events(&pool, "notes").await;
+        assert_eq!(
+            events.len(),
+            1,
+            "an identical repeat is not re-recorded: {events:?}"
+        );
+        assert_eq!(events[0].level, "error");
+        assert!(
+            events[0].message.contains("no secret named `blog-token`"),
+            "{}",
+            events[0].message
+        );
+        assert_eq!(
+            run_count(&pool, "notes").await,
+            0,
+            "scheduling is unchanged"
+        );
+    }
+
+    /// CLAUDE-772: a failing `input.command` is recorded the same way.
+    #[tokio::test]
+    async fn a_failing_input_command_is_recorded_as_a_pre_run_event() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = paths_with_runtime(tmp.path());
+        let pool = crate::db::open_sqlite(&paths.state_db()).await.unwrap();
+        let raw = "name: broken\ninput:\n  command:\n    run: \"echo nope >&2; exit 3\"\n    shell: bash\nprompt: \"x\"\n";
+
+        run_scripted_expecting_error(raw, &paths, &pool).await;
+
+        let events = pre_run_events(&pool, "broken").await;
+        assert_eq!(events.len(), 1, "{events:?}");
+        assert!(
+            events[0].message.starts_with("run did not start: "),
+            "{}",
+            events[0].message
+        );
+        assert_eq!(run_count(&pool, "broken").await, 0);
+    }
+
+    /// CLAUDE-772: the dedup holds only for the same message within the
+    /// hour; an older one, or a different message, records again.
+    #[tokio::test]
+    async fn a_pre_run_failure_records_again_after_an_hour_or_on_a_new_message() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = paths_with_runtime(tmp.path());
+        let pool = crate::db::open_sqlite(&paths.state_db()).await.unwrap();
+        let err = crate::error::Error::Secret("no secret named `x`".to_string());
+        let message = format!("run did not start: {err}");
+        let old = (Utc::now() - chrono::Duration::hours(2))
+            .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        state::run_events_record(
+            &pool,
+            "a",
+            &old,
+            &[state::InputEvent {
+                level: "error".to_string(),
+                context: Some(PRE_RUN_CONTEXT.to_string()),
+                message,
+            }],
+        )
+        .await
+        .unwrap();
+
+        record_pre_run_failure(&pool, "a", &err).await;
+        assert_eq!(
+            pre_run_events(&pool, "a").await.len(),
+            2,
+            "an hour-old duplicate records again"
+        );
+        record_pre_run_failure(&pool, "a", &err).await;
+        assert_eq!(
+            pre_run_events(&pool, "a").await.len(),
+            2,
+            "a fresh duplicate does not"
+        );
+        let other = crate::error::Error::Secret("no secret named `y`".to_string());
+        record_pre_run_failure(&pool, "a", &other).await;
+        assert_eq!(
+            pre_run_events(&pool, "a").await.len(),
+            3,
+            "a new message records"
+        );
+    }
+
     #[tokio::test]
     async fn run_action_inner_reports_a_refused_run_as_non_zero() {
         let tmp = tempfile::tempdir().unwrap();
@@ -3752,7 +3969,7 @@ mod tests {
         // proves post was skipped (the transient path, not merely a passing
         // assertion on the return value).
         let post_marker = tmp.path().join("post-ran");
-        // `sh`, not `nu`: the `just pre-commit` image has no `nu` (see snippet.rs tests).
+        // `sh`, not `nu`: the runtime image has no `nu` (see snippet.rs tests).
         let raw = format!(
             "name: t\ninput:\n  command:\n    run: printf '[{{}}]'\n    shell: sh\nprompt:\n  run: echo hi\n  shell: sh\npost:\n  - run: touch '{}'\n    shell: sh\n",
             post_marker.display()
@@ -3793,9 +4010,10 @@ mod tests {
     /// `ActionKind`, alongside `youtrack`) must get step data too, not only
     /// the native `youtrack` handler's attempts. Runs a real scripted job
     /// through `run_action_inner` -> `job::process_job` with a stub claude
-    /// whose stream log contains one recognizable `just pre-push` Bash call,
-    /// then asserts the resulting `attempt_steps` rows cover the full
-    /// attempt wall time with a `check`/`pre-push` row among them.
+    /// whose stream log contains one Bash call, then asserts the resulting
+    /// `attempt_steps` rows cover the full attempt wall time with an
+    /// `other`/`other` row among them (a scripted action has no configured
+    /// check command, so no Bash call can ever classify as `check`).
     #[tokio::test]
     async fn a_scripted_job_records_attempt_steps_from_its_stream_log() {
         let tmp = tempfile::tempdir().unwrap();
@@ -3807,7 +4025,7 @@ mod tests {
         crate::testutil::write_stub(
             &stub,
             "#!/bin/sh\n\
-             printf '%s\\n' '{\"type\":\"assistant\",\"message\":{\"content\":[{\"type\":\"tool_use\",\"name\":\"Bash\",\"input\":{\"command\":\"just pre-push\"}}]}}'\n\
+             printf '%s\\n' '{\"type\":\"assistant\",\"message\":{\"content\":[{\"type\":\"tool_use\",\"name\":\"Bash\",\"input\":{\"command\":\"echo building\"}}]}}'\n\
              sleep 0.05\n\
              printf '%s\\n' '{\"type\":\"user\",\"message\":{\"content\":[]}}'\n\
              sleep 0.05\n\
@@ -3854,8 +4072,8 @@ mod tests {
 
         assert!(
             rows.iter()
-                .any(|(kind, label, _, _)| kind == "check" && label == "pre-push"),
-            "expected a check/pre-push row derived from the stream log: {rows:?}"
+                .any(|(kind, label, _, _)| kind == "other" && label == "other"),
+            "expected an other/other row derived from the stream log: {rows:?}"
         );
 
         let total: chrono::Duration = rows
@@ -3948,6 +4166,47 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(runs, 1, "run history is retained across a prune");
+    }
+
+    // SPEC-3.3.34: a `check_command_env` variable that is set but empty stops
+    // the daemon at start. `scan_actions` is the exact call `Daemon::run` makes
+    // at startup (via `?`), so an `Err` here is what propagates out of `run`
+    // and keeps the daemon from coming up, naming the variable and the action.
+    #[tokio::test]
+    async fn scan_actions_stops_on_an_invalid_check_command_env_variable() {
+        let _guard = crate::testutil::path_env_lock();
+        let prev = std::env::var("CLAUDE_TEST_DAEMON_CHECK_CMD").ok();
+        std::env::set_var("CLAUDE_TEST_DAEMON_CHECK_CMD", "");
+
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = paths_with_runtime(tmp.path());
+        let pool = crate::db::open_sqlite(&paths.state_db()).await.unwrap();
+        let actions_dir = tmp.path().join("actions");
+        std::fs::create_dir_all(&actions_dir).unwrap();
+        std::fs::write(
+            actions_dir.join("yt.yml"),
+            "name: yt\nkind: youtrack\nnative:\n  youtrack:\n    check_command_env: CLAUDE_TEST_DAEMON_CHECK_CMD\n",
+        )
+        .unwrap();
+
+        let err = scan_actions(&pool, &actions_dir).await.unwrap_err();
+
+        match prev {
+            Some(v) => std::env::set_var("CLAUDE_TEST_DAEMON_CHECK_CMD", v),
+            None => std::env::remove_var("CLAUDE_TEST_DAEMON_CHECK_CMD"),
+        }
+
+        assert!(
+            matches!(&err, crate::error::Error::ActionInvalidField { name, field, reason, .. }
+                if name == "yt"
+                    && field == "native.youtrack.check_command_env"
+                    && reason.contains("CLAUDE_TEST_DAEMON_CHECK_CMD")),
+            "got {err:?}"
+        );
+        assert!(
+            state::action_index_list(&pool).await.unwrap().is_empty(),
+            "the action is never indexed; the scan bails out before indexing it"
+        );
     }
 
     // An on-disk YAML claiming EITHER reserved synthetic

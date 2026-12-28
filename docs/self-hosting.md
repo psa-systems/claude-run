@@ -20,9 +20,12 @@ run `claude` once to log in, or set `ANTHROPIC_API_KEY`. A regular `.credentials
 is left alone rather than replaced by the link, because in a container that file is the login itself. On macOS
 credentials live in the Keychain rather than `.credentials.json`, so the symlink step is Linux-only.
 
-**Image.** `oci-build/Dockerfile` has a `runtime` target built on `dev.a8n.run/pandoras-box/opensuse-dev:v1.21.0-leap-16.1`,
+**Image.** `oci-build/Dockerfile` has a `runtime` target built on `dev.a8n.run/pandoras-box/opensuse-dev:v1.23.0-leap-16.1`,
 the org's dev image. It already carries the whole runtime toolchain: `nu`, the `claude` CLI, coreutils
 `timeout`, `git`, `yt` (youtrack-cli), `fj` (forgejo-cli), `just`, `kingfisher`, and `docker` (client, Compose, buildx).
+`just` is baked in because this project's own check and install-hooks commands (see "Repository check and
+install-hooks commands" below) happen to use it, not because the runner invokes it by name; a deployment whose
+target repo's commands need a different task runner or none at all installs that into its own image layer instead.
 Tool versions come from the base image tag; moving a tool means bumping that tag, not editing a Dockerfile `RUN` block.
 The runtime stage smoke-checks every one of those tools in a single `RUN`, so a base image that loses a tool fails the
 image build instead of the first job. The container runs as the non-root user `appuser` (uid 1001, gid 1001, the id
@@ -125,6 +128,8 @@ for the verified cause and the upstream reports.
 
 **Actions.** The `./actions` bind is gone with the other host mounts. The image bakes this repo's action YAML at `/usr/share/claude-run/actions`, and the entrypoint copies it into the config volume the first time that volume holds no `*.yml`, so a fresh container starts with the shipped action set. It never overwrites after that: an action edited in the web UI survives an image upgrade, and a changed shipped action reaches an existing deployment through the same editor (`/actions`), not by recreating the container.
 
+**Repository check and install-hooks commands.** The runner never hardcodes a repository-specific program or task-runner recipe (SPEC-3.3.32); it reads the audited repository's own check command (used by the verification gate, the base-branch comparison and the agent's prompt) and install-hooks command from the operator's environment. A `youtrack` action names its own variables with `native.youtrack.check_command_env` / `install_hooks_command_env` in its action YAML or the structured editor, falling back to `CLAUDE_RUN_CHECK_COMMAND` / `CLAUDE_RUN_INSTALL_HOOKS_COMMAND` on `claude-bot`'s `environment:` when the action names none. Neither variable has a default value: the shipped `compose.yml` sets none of the four, so **an existing deployment keeps its verification gate and git-hooks install only after the operator sets one of these**; with nothing set, the check step and the install-hooks step are both disabled, the agent's prompt omits the check-command step, and no verification gate command runs (SPEC-3.3.34). A value is one command line, split with POSIX shell-word rules and run directly with no shell, so `just pre-push` and `just install-hooks` (the values this project's own `claude-bot` deployment uses, since `just` is already part of the baked-in toolchain) work unchanged, as would `make check` or `npm test` on a target repo with a different task runner. A variable that is set but empty or unparsable stops the daemon at start, naming the variable and the action; a command that cannot start once the daemon is running (not found, not executable, invalid format), or a `*_env` key naming a variable that is unset, ends that attempt `Failed` with the PR left a draft, never a silent pass (SPEC-3.3.35). See `native.youtrack.check_command_env` in [`actions/SCHEMA.md`](../actions/SCHEMA.md) and [docs/finalize-flow.md](finalize-flow.md) for the gate's failure path.
+
 **No unix-socket API.** The image runs `serve --no-socket`, so the daemon binds only the TCP listener. That socket is the CLI's control plane, and this container has no CLI operator: the web UI and its `/api` routes are the whole interface, and they carry the same handlers (`/api/actions/<n>/trigger`, `/api/pause`, `/api/resume`, `/settings/<section>`). Binding it here would only leave a second copy of that control plane with no token gate on it, reachable by the `claude` agent the daemon spawns as the same user. `claude-run trigger` and `claude-run cancel` inside the container therefore fail, naming the reason rather than claiming no daemon is running; every other subcommand (`secret set`, `action list`, `status`) works as before because it goes to the database directly. Override `command: ["serve"]` in compose if a deployment really does want the socket.
 
 **Troubleshooting MCP server.** `claude-run mcp stdio` is a DB-direct subcommand like `status` or `action list`: it needs no daemon and works the same way inside this container. Point an MCP client at it with `docker compose exec --user appuser claude-bot claude-run mcp stdio`; see [docs/usage.md](usage.md#read-only-troubleshooting-mcp-server) for the tool list and an example client config. The same tools are reachable from outside the container over HTTP once `[mcp] enabled = true` is set; uncomment the `ports` mapping in `compose.yml` and the `[mcp]` block in `deploy/container-config.toml` (both ship commented, off by default), and see [docs/configuration.md](configuration.md#mcp-over-http) for `public_url`, the key files, and `docs/conventions/mcp.md` for the OAuth auth model.
@@ -193,6 +198,32 @@ bearer token for API clients stays optional and separate (`web.auth_token_ref`, 
 docker compose up --detach      # start the daemon from the published image
 docker compose logs --follow    # watch the scheduler
 ```
+
+## Rotating the secrets key
+
+A fresh instance generates a post-quantum `age` identity from the start; an instance carried forward from before that
+change keeps decrypting its existing secrets under the legacy X25519 identity until you rotate. The Secrets page
+(`/secrets`) shows a persistent notice while that legacy key is active, with the steps below built into it:
+
+1. Click **Generate replacement key**. The new key's secret value is shown exactly once, in the page response itself
+   (never written to a log or the database); copy it immediately, since a reload of the page never shows it again.
+2. Paste that same value into the **Complete rotation** form and submit it. The rotation refuses a value that does not
+   match the key just generated, so pasting the wrong line (or an old one from a previous attempt) is a safe no-op: the
+   legacy key stays active and nothing changes on disk or in the store.
+3. On success, every secret is decrypted under the old key, re-encrypted and verified under the new one, and the active
+   key marker switches, all as one step: encryption and decryption for every action from this point use the new key.
+   The new key file lands at `secrets.key`'s own directory, as `secrets-pq.key`; back it up the same way as the
+   original key (see **Secrets** above), since the container's config directory must persist across restarts for
+   either file to survive one.
+4. The page keeps a reminder that old ciphertext remains until you run the separate **Clear old ciphertext** action.
+   Nothing reads the old column once the switch above has happened, so this step is cleanup, not a requirement for the
+   new key to work. The old key FILE is never deleted by claude-run, by this step or any other; remove it by hand once
+   you are satisfied the rotation is correct. The reminder only ever appears after step 3's switch; a fresh instance
+   that has never rotated has no old ciphertext to clear, so it never shows.
+
+A forced failure partway through (a secret that fails to decrypt, re-encrypt, or verify under the new key) leaves the
+legacy key active and names the secret and the cause, both on the page and in the daemon's log, rather than switching
+to a partially-migrated state.
 
 ## Upgrading across edited migration files
 

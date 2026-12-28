@@ -216,7 +216,7 @@ mod tests {
     #[test]
     fn snippet_sees_job_binding() {
         // Use `sh` (guaranteed present, including in the minimal alpine/musl dev
-        // image used by `just pre-commit`) instead of `nu`, which is a host
+        // image used by CI's build job) instead of `nu`, which is a host
         // runtime dependency not installed in that image. For non-nu shells each
         // binding arrives as an env var holding the compact-JSON value, so the
         // snippet echoes `$job` and we assert on the serialized form.
