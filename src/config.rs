@@ -290,6 +290,13 @@ pub struct WebhookConfig {
     /// decides whether the detectors run. DB-backed (`config.webhook`), applied
     /// on the next event.
     pub queue_fix_issues: bool,
+    /// SPEC-4.4.44: whether triage creates any tracker issue. `false` creates
+    /// no issue of any bucket (`code_fix`, `auto_fix`, `human_action`) and
+    /// reopens none, while fingerprinting, the store match, the analysis pass,
+    /// open-PR routing and PR comments run as before. The switch for stopping
+    /// minting while automerge keeps running; default `true`. DB-backed
+    /// (`config.webhook`), applied on the next event.
+    pub mint_issues: bool,
     /// Branches whose failed runs are triaged, per repo pattern (`SPEC-4.4.39` through `SPEC-4.4.46`):
     /// exact `owner/repo`, `owner/*` or `*`, the most specific match winning.
     /// A failed run with no open PR on a branch outside the matching list is
@@ -337,6 +344,7 @@ impl Default for WebhookConfig {
             analysis_timeout_secs: 600,
             analysis_concurrency: 2,
             queue_fix_issues: false,
+            mint_issues: true,
             triage_branches: BTreeMap::from([(
                 "*".to_string(),
                 vec!["main".to_string(), "develop".to_string()],

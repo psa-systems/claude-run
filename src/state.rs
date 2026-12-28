@@ -804,27 +804,51 @@ pub async fn run_events_attach(
     Ok(())
 }
 
-/// CLAUDE-772: the newest `run_events` row for `action` whose `context` is
-/// `context`, as `(ts, message)`. Used to deduplicate a failure that repeats
-/// on every scheduler tick.
-pub async fn run_events_last_for_context(
+/// CLAUDE-772, CLAUDE-696: record one `run_events` row for `action`, unless a
+/// row with the same `context` and `message` was recorded within the last
+/// `window_secs`. Returns whether it wrote. For a condition that repeats on
+/// every tick or delivery (a run that cannot start, a pause holding merges),
+/// so it is visible on the action's Events card and `/logs` without flooding
+/// them. Timestamps are the `now_iso` RFC 3339 form, which sorts as text.
+pub async fn run_events_record_deduped(
     pool: &DbPool,
     action: &str,
     context: &str,
-) -> Result<Option<(String, String)>> {
-    let row = sqlx::query_as::<_, (String, String)>(sqlx::AssertSqlSafe(
+    level: &str,
+    message: &str,
+    window_secs: i64,
+) -> Result<bool> {
+    let since = (Utc::now() - chrono::Duration::seconds(window_secs))
+        .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    let recent: Option<i64> = sqlx::query_scalar(sqlx::AssertSqlSafe(
         crate::db::q(
             pool,
-            "SELECT ts, message FROM run_events WHERE action_name = ? AND context = ? \
-             ORDER BY ts DESC, id DESC LIMIT 1",
+            "SELECT id FROM run_events WHERE action_name = ? AND context = ? AND message = ? \
+             AND ts >= ? LIMIT 1",
         )
         .into_owned(),
     ))
     .bind(action)
     .bind(context)
+    .bind(message)
+    .bind(&since)
     .fetch_optional(pool)
     .await?;
-    Ok(row)
+    if recent.is_some() {
+        return Ok(false);
+    }
+    run_events_record(
+        pool,
+        action,
+        &now_iso(),
+        &[InputEvent {
+            level: level.to_string(),
+            context: Some(context.to_string()),
+            message: message.to_string(),
+        }],
+    )
+    .await?;
+    Ok(true)
 }
 
 /// The most recent input-phase events for an action, newest first,

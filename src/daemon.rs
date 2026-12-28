@@ -1635,30 +1635,16 @@ const PRE_RUN_DEDUP_SECS: i64 = 3600;
 /// old. A failure to record is logged and never replaces the original error.
 async fn record_pre_run_failure(pool: &DbPool, action: &str, err: &crate::error::Error) {
     let message = format!("run did not start: {err}");
-    let recent_duplicate = match state::run_events_last_for_context(pool, action, PRE_RUN_CONTEXT)
-        .await
+    if let Err(e) = state::run_events_record_deduped(
+        pool,
+        action,
+        PRE_RUN_CONTEXT,
+        "error",
+        &message,
+        PRE_RUN_DEDUP_SECS,
+    )
+    .await
     {
-        Ok(Some((ts, last))) => {
-            last == message
-                && chrono::DateTime::parse_from_rfc3339(&ts).is_ok_and(|at| {
-                    (Utc::now() - at.with_timezone(&Utc)).num_seconds() < PRE_RUN_DEDUP_SECS
-                })
-        }
-        Ok(None) => false,
-        Err(e) => {
-            warn!(action = %action, error = %e, "reading the last pre-run event failed; recording anyway");
-            false
-        }
-    };
-    if recent_duplicate {
-        return;
-    }
-    let event = state::InputEvent {
-        level: "error".to_string(),
-        context: Some(PRE_RUN_CONTEXT.to_string()),
-        message,
-    };
-    if let Err(e) = state::run_events_record(pool, action, &state::now_iso(), &[event]).await {
         warn!(action = %action, error = %e, "recording the pre-run failure failed");
     }
 }
