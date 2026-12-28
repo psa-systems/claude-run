@@ -27,7 +27,7 @@ Everything is done in the web UI; the deployment needs no change.
 
 ### Both secrets must exist
 
-The `secrets` block names both `storefront-blog-token` and `newsletter-api-token`, and an unknown secret name stops the run before anything is gathered ([actions/SCHEMA.md](../actions/SCHEMA.md#env-and-secrets-maps-optional-kind-scripted-only)). Store both, or delete the line of the target you do not use from `secrets`.
+The `secrets` block names both `storefront-blog-token` and `newsletter-api-token`, and an unknown secret name stops the run before anything is gathered, which shows on the action page's Events card and `/logs` as a `pre-run` error naming the secret, not as a failed run ([actions/SCHEMA.md](../actions/SCHEMA.md#env-and-secrets-maps-optional-kind-scripted-only)). Store both, or delete the line of the target you do not use from `secrets`.
 
 ### Settings
 
