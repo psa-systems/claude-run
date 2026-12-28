@@ -406,7 +406,11 @@ PR comment "/claude ..." -> webhook -> authorize -> claude session -> push withi
   a reconciler every 300 seconds and action-success webhooks drive the decision for recorded agent PRs. Finalize makes
   at most one status read, bounded by `automerge.finalize_status_timeout_secs` (default 10, `0` skips it), right after
   promoting a successful run's PR: a PR already green, not behind base and mergeable merges in the same tick; any other
-  answer, error or timeout leaves it at Code Review for the reconciler and webhooks. The legacy
+  answer, error or timeout leaves it at Code Review for the reconciler and webhooks. The reconciler, the merge-event
+  consumer and the success consumer belong to the synthetic action `automerge` (SPEC-3.5.1): they stop on global
+  pause or on `automerge`'s own pause, never on `webhook-triage`'s. A reconciler pass skipped by a pause logs at
+  `warn` and records a warning event on the pausing action, once per hour while it repeats unchanged, so a held merge
+  is visible; on resume the next pass re-checks every recorded open agent PR. The legacy
   `wait_seconds` / `check_interval_seconds` keys are deprecated and ignored (a load-time warning names them); loading
   still succeeds so an existing action file keeps working.
 
@@ -581,10 +585,14 @@ PR comment "/claude ..." -> webhook -> authorize -> claude session -> push withi
 
 - **SPEC-3.5.1**: Accepts Action-run deliveries (Forgejo `action_run_*`, GitHub `workflow_run`). Only a failure for an allow-listed
   repository is processed. A `success` or `recover` action goes to the automerge pipeline. A `pull_request` delivery
-  with action `closed` reconciles recorded agent PRs; other PR actions are acknowledged and dropped.
+  with action `closed` reconciles recorded agent PRs; other PR actions are acknowledged and dropped. Each delivery
+  belongs to one synthetic action, whose pause gates it (SPEC-4.4.8): a `success`/`recover` Action-run delivery and a
+  `pull_request` delivery belong to `automerge`; every other delivery, failure triage included, belongs to
+  `webhook-triage`. Pausing `webhook-triage` therefore stops triage and minting but never automerge.
 
 - **SPEC-3.5.2**: Processing: fetch the job logs (`fj actions logs`), redact secrets, fingerprint the failure (SPEC-3.5.14 through SPEC-3.5.18), match or store it
-  in `ci_failures`, then triage into a bucket (SPEC-3.5.8 through SPEC-3.5.13) and act:
+  in `ci_failures`, then triage into a bucket (SPEC-3.5.8 through SPEC-3.5.13) and act (an issue is created only while
+  `webhook.mint_issues` is true, SPEC-4.4.44):
   - `code_fix`: create a tracker issue; set the queued value only when `webhook.queue_fix_issues` is true.
   - `auto_fix`: set only by a deterministic detector (the `cargo-fmt` signature) when the failing branch has no open
     PR; skipped when `mint.detect_fixable.enabled` is false.
@@ -2015,8 +2023,10 @@ PR comment "/claude ..." -> webhook -> authorize -> claude session -> push withi
 6. **SPEC-4.4.7**: Accepted failure events: 202. Authenticated events that are not actionable: 200 and dropped.
 
 7. **SPEC-4.4.8**: Two gates run between replay (point 4) and event dispatch (point 5), both accept-and-drop (2xx) rather than reject:
-   a hit on global pause, the action's own pause, or a failed pause read; and a configured Claude login that needs
-   renewing. Both still record the delivery id as seen, since a retry could not help either way.
+   a hit on global pause, the pause of the synthetic action the event belongs to (SPEC-3.5.1), or a failed pause read;
+   and a configured Claude login that needs renewing. Both still record the delivery id as seen, since a retry could
+   not help either way. A delivery dropped by a pause is logged at `warn` naming its delivery id and event, and records
+   a warning event on the pausing action, once per hour while it repeats unchanged.
 
 8. **SPEC-4.4.9**: With peering enabled, a claim runs after the gates of point 7 and before event dispatch (point 5), and decides
    whether this instance processes the event (`SPEC-3.17.8`). A lost claim returns 200 and drops the delivery; a
@@ -2174,7 +2184,7 @@ PR comment "/claude ..." -> webhook -> authorize -> claude session -> push withi
   apply to this setting. A human-authored PR's failure never mints an issue, even when it is seen on a second branch:
   `SPEC-4.4.18` through `SPEC-4.4.26`'s promotion of a `pr_only` row to a minted issue does not apply.
 
-- **SPEC-4.4.44**: Two settings, named for what each does:
+- **SPEC-4.4.44**: Three settings, named for what each does:
   - `mint.detect_fixable` (`enabled`; Issue minting section) decides
     whether the deterministic detectors run. When true, a detector match is minted as `auto_fix` (`Auto-fix:` title,
     runner-spec body, no analysis). When false, no detector runs and the failure goes to the analysis pass and is
@@ -2182,7 +2192,13 @@ PR comment "/claude ..." -> webhook -> authorize -> claude session -> push withi
   - `webhook.queue_fix_issues` (Webhook sources section) decides whether a created
     `code_fix` or `auto_fix` issue gets `AI Agent` set to the queued value. When false, the issue is still created
     and `AI Agent` stays unset.
-    Neither setting decides whether an issue is created.
+  - `webhook.mint_issues` (Webhook sources section, default true) decides whether triage creates any tracker issue.
+    When false, no issue of any bucket is created (`code_fix`, `auto_fix`, `human_action`) and no existing issue is
+    reopened as a regression; fingerprinting, the store match, the analysis pass, open-PR routing (a failure on the
+    agent's own PR still re-queues its issue) and PR comments run as before, and the run's summary names the failure
+    it did not mint. It is the switch for stopping minting while automerge keeps running; pausing `webhook-triage`
+    also stops triage itself.
+    Only `webhook.mint_issues` decides whether an issue is created.
 
 - **SPEC-4.4.45**: A detector matches only when the log shows a failure the runner can fix mechanically; today that is the `cargo-fmt`
   signature. A failed workflow with no such signature, whatever its name, is not an `auto_fix`; it goes to the
