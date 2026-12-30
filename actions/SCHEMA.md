@@ -892,6 +892,8 @@ synthesized cancelled `$claude_result` (`ok: false`, `error: "run cancelled by o
 cleanup (resetting an external state field, etc.) happens. A cancelled job does not count an attempt, and jobs not yet
 started are skipped without running post.
 
+A `kind: youtrack` run can also cancel ONE job without cancelling the run (SPEC-3.7.6): `POST /runs/<id>/jobs/<key>/cancel`, the per-job Cancel button on the run page's "Jobs in this batch" table, or `claude-run cancel <id> --job <key>`. Each job holds its own child of the run's cancellation token, registered while the job is in the batch. A started job goes through the same teardown as above for that job alone; a job still waiting for its concurrency key or permit never starts and stays `Queued` with no attempt used. The siblings keep running, and the run finishes with the exit code it would otherwise have (`130` stays reserved for cancelling the whole run). Cancelling the run still cancels every job. A job that is not in the batch, or a run that is not in flight, is an idempotent no-op whose message names the reason; a per-job cancel of a scripted or `closed-issue-summary` run is refused with HTTP 400 naming the kind.
+
 This makes post the right place for end-of-job cleanup that must happen unconditionally - resetting an external state
 field, posting a status comment, releasing a soft lock, etc.
 
@@ -1345,7 +1347,7 @@ The index is self-healing: `scan_actions` prunes any `actions` row whose backing
 | 6    | Over budget: the daily budget (`daily_budget_usd`) was already spent when the run started, or the run reached its own ceiling (`run_budget_usd`) while working. |
 | 7    | Conflict: a mutating command was refused (e.g. `action delete` while a run for that action is in flight).                                                       |
 | 8    | Login required: the run stopped picking up new jobs because the Claude login needs renewing.                                                                    |
-| 130  | Run cancelled in flight (operator cancel via the API / web UI / CLI).                                                                                           |
+| 130  | Run cancelled in flight (operator cancel via the API / web UI / CLI). A per-job cancel leaves the run's exit code unchanged.                                    |
 
 Exit code 130 is recorded on the `runs` row, not returned by the `run` subcommand; the web UI and CLI render it as a
 distinct "canceled" badge. Exit code 1 is likewise recorded on the `runs` row of a run that stopped picking

@@ -8293,6 +8293,9 @@ struct RunDetailTpl {
     /// section (which would strip the controls needed to reset it).
     has_planned: bool,
     has_outcomes: bool,
+    /// SPEC-4.3.32, SPEC-3.7.6: the run is in flight in this daemon and takes a
+    /// per-job cancel, so each running or queued job row gets a Cancel button.
+    job_cancel: bool,
     /// SPEC-4.3.72: the run's recorded steps, shown as a closed disclosure.
     steps: Vec<crate::report::RunStep>,
 }
@@ -8754,6 +8757,9 @@ async fn run_detail(
     // and a no-outcome job never finished (filtered / capped / skipped / not
     // reached), so it must not keep the "running" badge.
     let run_active = run.ended_at.is_none();
+    // SPEC-3.7.6: only a run in flight in THIS daemon, of a kind that takes a
+    // per-job cancel, gets per-job Cancel buttons (a peer's run never does).
+    let job_cancel = run_active && s.api.runs.supports_job_cancel(run.id);
     let inflight: std::collections::HashSet<String> = state::run_inflight_keys(pool, run.id)
         .await
         .unwrap_or_default()
@@ -8868,6 +8874,7 @@ async fn run_detail(
         job_links,
         sort,
         has_planned,
+        job_cancel,
         has_outcomes,
         steps: crate::report::run_steps(pool, id).await?,
     };
@@ -10051,6 +10058,7 @@ mod tests {
             job_links,
             sort: super::RunDetailSort::default(),
             has_planned: false,
+            job_cancel: false,
             has_outcomes: true,
             steps: vec![],
         };
@@ -10280,6 +10288,7 @@ mod tests {
             sort: super::RunDetailSort::default(),
             has_planned: true,
             has_outcomes: true,
+            job_cancel: false,
             steps: vec![],
         };
         let html = tpl.render().expect("render run_detail");
@@ -10290,6 +10299,63 @@ mod tests {
             3,
             "every key should link out: {html}"
         );
+    }
+
+    /// SPEC-3.7.6, SPEC-4.3.32: an in-flight run that takes a per-job cancel
+    /// shows a Cancel button on each running or queued job, and none on a
+    /// finished one or when the run does not take a per-job cancel.
+    #[test]
+    fn run_detail_shows_per_job_cancel_only_for_live_jobs() {
+        use super::{PlannedJob, RunDetailTpl, RunRow};
+        use askama::Template;
+        let run = || RunRow {
+            id: 9,
+            action_name: "youtrack".to_string(),
+            started_at: "2026-08-08T00:00:00Z".to_string(),
+            ended_at: None,
+            exit_code: None,
+            jobs_processed: 0,
+            triggered_by: "schedule".to_string(),
+            current_job_key: None,
+            stage: None,
+            failed_jobs: 0,
+        };
+        let job = |key: &str, status: &str| PlannedJob {
+            key: key.to_string(),
+            href: None,
+            status: status.to_string(),
+            watch_attempt: None,
+        };
+        let render = |job_cancel: bool| {
+            RunDetailTpl {
+                version: "test",
+                run: run(),
+                outcomes: vec![],
+                planned_jobs: vec![
+                    job("PROJ-1", "running"),
+                    job("PROJ-2", "queued"),
+                    job("PROJ-3", "ok"),
+                ],
+                link_template: None,
+                job_links: std::collections::BTreeMap::new(),
+                sort: super::RunDetailSort::default(),
+                has_planned: true,
+                has_outcomes: false,
+                job_cancel,
+                steps: vec![],
+            }
+            .render()
+            .expect("render run_detail")
+        };
+        let html = render(true);
+        assert!(html.contains("/api/runs/9/jobs/PROJ-1/cancel"), "{html}");
+        assert!(html.contains("/api/runs/9/jobs/PROJ-2/cancel"), "{html}");
+        assert!(!html.contains("/api/runs/9/jobs/PROJ-3/cancel"), "{html}");
+        assert!(
+            html.contains("/api/runs/9/cancel"),
+            "the run Cancel stays: {html}"
+        );
+        assert!(!render(false).contains("/jobs/PROJ-1/cancel"));
     }
 
     // ---- run-detail sort/filter ---------------------------------------------
@@ -10369,6 +10435,7 @@ mod tests {
             job_links: std::collections::BTreeMap::new(),
             sort,
             has_planned: false,
+            job_cancel: false,
             has_outcomes: true,
             steps: vec![],
         };

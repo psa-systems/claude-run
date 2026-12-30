@@ -1646,8 +1646,8 @@ pub async fn inflight_jobs(
 ) -> Result<Vec<InflightJob>> {
     let sql = crate::db::q(
         pool,
-        "SELECT r.id, r.action_name, r.started_at, j.job_key FROM run_inflight_jobs j \
-         JOIN runs r ON r.id = j.run_id ORDER BY r.started_at",
+        "SELECT r.id, r.action_name, COALESCE(j.started_at, r.started_at), j.job_key \
+         FROM run_inflight_jobs j JOIN runs r ON r.id = j.run_id ORDER BY r.started_at",
     )
     .into_owned();
     let rows: Vec<(i64, String, String, String)> =
@@ -1655,7 +1655,9 @@ pub async fn inflight_jobs(
             .fetch_all(pool)
             .await?;
     let mut out = Vec::new();
-    for (run_id, action, run_started, job_key) in rows {
+    // SPEC-4.3.57: elapsed counts from the job's own start in the run; a row
+    // written before `started_at` existed falls back to the run's start.
+    for (run_id, action, job_started, job_key) in rows {
         let attempts = crate::state::attempts_get(pool, &action, &job_key).await?;
         let latest_sql = crate::db::q(
             pool,
@@ -1677,10 +1679,10 @@ pub async fn inflight_jobs(
                 None,
             ),
         };
-        let started = DateTime::parse_from_rfc3339(&run_started)
+        let started = DateTime::parse_from_rfc3339(&job_started)
             .map_err(|e| {
                 crate::error::Error::Other(anyhow::anyhow!(
-                    "run {run_id} has a bad started_at {run_started:?}: {e}"
+                    "job {job_key} of run {run_id} has a bad started_at {job_started:?}: {e}"
                 ))
             })?
             .with_timezone(&Utc);
@@ -2168,6 +2170,57 @@ mod tests {
         assert!(j.over_median, "{j:?}");
         assert!(j.at_risk, "250s is over 80% of a 300s timeout: {j:?}");
         assert_eq!(j.current_step, None, "no step written yet");
+    }
+
+    #[tokio::test]
+    async fn inflight_elapsed_counts_from_each_jobs_own_start() {
+        // SPEC-4.3.57: a job that joined the run late shows less elapsed time
+        // than a sibling that started with it; a row with no `started_at` (an
+        // older row) falls back to the run's start.
+        let pool = mem_pool().await;
+        let run = state::run_begin(&pool, "alpha", "schedule").await.unwrap();
+        for key in ["EARLY-1", "LATE-1", "OLD-1"] {
+            state::run_inflight_add(&pool, run, key, key).await.unwrap();
+        }
+        let run_started: String = sqlx::query_scalar(sqlx::AssertSqlSafe(
+            crate::db::q(&pool, "SELECT started_at FROM runs WHERE id = ?").into_owned(),
+        ))
+        .bind(run)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        let run_start = DateTime::parse_from_rfc3339(&run_started)
+            .unwrap()
+            .with_timezone(&Utc);
+        for (key, at) in [
+            ("EARLY-1", Some(run_start)),
+            ("LATE-1", Some(run_start + Duration::seconds(120))),
+            ("OLD-1", None),
+        ] {
+            sqlx::query(sqlx::AssertSqlSafe(
+                crate::db::q(
+                    &pool,
+                    "UPDATE run_inflight_jobs SET started_at = ? WHERE job_key = ?",
+                )
+                .into_owned(),
+            ))
+            .bind(at.map(|t| t.to_rfc3339()))
+            .bind(key)
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+        let now = run_start + Duration::seconds(300);
+        let jobs = inflight_jobs(&pool, now, &|_| None).await.unwrap();
+        let elapsed = |k: &str| {
+            jobs.iter()
+                .find(|j| j.job_key == k)
+                .map(|j| j.elapsed_secs)
+                .unwrap()
+        };
+        assert_eq!(elapsed("EARLY-1"), 300);
+        assert_eq!(elapsed("LATE-1"), 180);
+        assert_eq!(elapsed("OLD-1"), 300, "falls back to the run's start");
     }
 
     #[tokio::test]

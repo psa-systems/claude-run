@@ -324,10 +324,24 @@ impl Executor {
     /// returning one result per item in input order. A panicked task surfaces as
     /// an `Err` rather than aborting the whole run.
     pub async fn run(&self, items: Vec<(String, JobFuture)>) -> Vec<Result<bool>> {
+        let items = items
+            .into_iter()
+            .map(|(key, fut)| (key, self.cancel.clone(), fut))
+            .collect();
+        self.run_with_job_tokens(items).await
+    }
+
+    /// SPEC-3.7.6: as [`Self::run`], with each job's own cancellation token
+    /// (a child of the run's), so a job cancelled alone stops waiting for its
+    /// key or permit without touching its siblings. A run cancel still reaches
+    /// every job, because each child is cancelled with the run's token.
+    pub async fn run_with_job_tokens(
+        &self,
+        items: Vec<(String, CancellationToken, JobFuture)>,
+    ) -> Vec<Result<bool>> {
         let mut handles = Vec::with_capacity(items.len());
-        for (key, fut) in items {
+        for (key, cancel, fut) in items {
             let gate = self.gate.clone();
-            let cancel = self.cancel.clone();
             let limiter = self.limiter.clone();
             let action = self.action.clone();
             let max_parallel = self.max_parallel;
@@ -761,6 +775,81 @@ mod tests {
             assert!(matches!(results[0], Ok(false)), "{hold_global}");
             assert_eq!(ran.load(Ordering::SeqCst), 0, "{hold_global}");
         }
+    }
+
+    /// SPEC-3.7.6: a job cancelled through its own child token while it waits
+    /// for a permit stops without starting, and its siblings still run; the
+    /// run's token is untouched.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn job_token_cancel_skips_only_that_job() {
+        let limiter = Limiter::new(2);
+        let held = limiter.action("a", 1).acquire_owned().await.unwrap();
+        let run_cancel = CancellationToken::new();
+        let tokens: Vec<CancellationToken> = (0..3).map(|_| run_cancel.child_token()).collect();
+        let ran = Arc::new(AtomicUsize::new(0));
+        let items: Vec<(String, CancellationToken, JobFuture)> = tokens
+            .iter()
+            .enumerate()
+            .map(|(i, t)| {
+                let ran = ran.clone();
+                let fut: JobFuture = Box::pin(async move {
+                    ran.fetch_add(1, Ordering::SeqCst);
+                    Ok(true)
+                });
+                (format!("key-{i}"), t.clone(), fut)
+            })
+            .collect();
+        let exec = Executor {
+            action: "a".into(),
+            max_parallel: 1,
+            limiter,
+            gate: KeyGate::new(),
+            cancel: run_cancel.clone(),
+            pause: RunPause::never(),
+        };
+        let run = tokio::spawn(async move { exec.run_with_job_tokens(items).await });
+        // Every job is queued for the per-action permit the test holds.
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        tokens[1].cancel();
+        drop(held);
+        let results = tokio::time::timeout(Duration::from_secs(30), run)
+            .await
+            .expect("executor completed")
+            .unwrap();
+        assert!(matches!(results[0], Ok(true)), "{results:?}");
+        assert!(matches!(results[1], Ok(false)), "{results:?}");
+        assert!(matches!(results[2], Ok(true)), "{results:?}");
+        assert_eq!(ran.load(Ordering::SeqCst), 2);
+        assert!(!run_cancel.is_cancelled());
+    }
+
+    /// SPEC-3.7.6: the run's token still stops every job holding a child token.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn run_cancel_reaches_every_job_token() {
+        let run_cancel = CancellationToken::new();
+        let ran = Arc::new(AtomicUsize::new(0));
+        let items: Vec<(String, CancellationToken, JobFuture)> = (0..3)
+            .map(|i| {
+                let ran = ran.clone();
+                let fut: JobFuture = Box::pin(async move {
+                    ran.fetch_add(1, Ordering::SeqCst);
+                    Ok(true)
+                });
+                (format!("key-{i}"), run_cancel.child_token(), fut)
+            })
+            .collect();
+        run_cancel.cancel();
+        let exec = Executor {
+            action: "a".into(),
+            max_parallel: 2,
+            limiter: Limiter::new(2),
+            gate: KeyGate::new(),
+            cancel: run_cancel,
+            pause: RunPause::never(),
+        };
+        let results = exec.run_with_job_tokens(items).await;
+        assert!(results.iter().all(|r| matches!(r, Ok(false))));
+        assert_eq!(ran.load(Ordering::SeqCst), 0);
     }
 
     // The per-action cap holds across two OVERLAPPING runs (two

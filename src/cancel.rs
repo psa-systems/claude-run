@@ -22,6 +22,11 @@
 //! SPEC-3.7.1 through SPEC-3.7.3: process-wide cancellation tokens, no cross-process cancellation;
 //! SIGTERM then grace then SIGKILL on the whole process group; a synthesized
 //! cancelled `post` result; exit 130.
+//!
+//! SPEC-3.7.6: a run registered with [`RunRegistry::register_per_job`] also
+//! holds one child token per job in its batch ([`RunRegistry::register_job`]).
+//! Tripping a child stops only that job; tripping the run's token trips every
+//! child, because a child token is cancelled with its parent.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -36,7 +41,30 @@ pub use tokio_util::sync::CancellationToken;
 /// both the dispatcher (registers) and the API state (cancels).
 #[derive(Clone, Default)]
 pub struct RunRegistry {
-    inner: Arc<Mutex<HashMap<i64, CancellationToken>>>,
+    inner: Arc<Mutex<HashMap<i64, RunEntry>>>,
+}
+
+/// One in-flight run: its token, its action kind (named when a per-job cancel
+/// is refused), and, for a kind that supports per-job cancel, the child token
+/// of every job still in its batch.
+struct RunEntry {
+    token: CancellationToken,
+    kind: &'static str,
+    jobs: Option<HashMap<String, CancellationToken>>,
+}
+
+/// SPEC-3.7.6: the result of a per-job cancel request.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum JobCancel {
+    /// The job's token was tripped.
+    Cancelled,
+    /// No such run is in flight in this process.
+    RunNotInFlight,
+    /// The run is in flight but the job is not in its batch (it finished, or
+    /// it was never in the run).
+    NotInBatch,
+    /// The run's action kind does not support per-job cancel.
+    Unsupported { kind: &'static str },
 }
 
 impl RunRegistry {
@@ -45,11 +73,94 @@ impl RunRegistry {
     }
 
     /// Register a fresh token for `run_id` and return it. The run holds the
-    /// returned clone for the duration of the run.
-    pub fn register(&self, run_id: i64) -> CancellationToken {
+    /// returned clone for the duration of the run. `kind` is the action kind
+    /// (`ActionKind::as_str`); a run registered here refuses a per-job cancel.
+    pub fn register(&self, run_id: i64, kind: &'static str) -> CancellationToken {
+        self.insert(run_id, kind, None)
+    }
+
+    /// SPEC-3.7.6: as [`Self::register`], for a run whose jobs can each be
+    /// cancelled alone; every job then registers its own child token through
+    /// [`Self::register_job`].
+    pub fn register_per_job(&self, run_id: i64, kind: &'static str) -> CancellationToken {
+        self.insert(run_id, kind, Some(HashMap::new()))
+    }
+
+    fn insert(
+        &self,
+        run_id: i64,
+        kind: &'static str,
+        jobs: Option<HashMap<String, CancellationToken>>,
+    ) -> CancellationToken {
         let token = CancellationToken::new();
-        self.inner.lock().unwrap().insert(run_id, token.clone());
+        self.inner.lock().unwrap().insert(
+            run_id,
+            RunEntry {
+                token: token.clone(),
+                kind,
+                jobs,
+            },
+        );
         token
+    }
+
+    /// SPEC-3.7.6: the child token for job `key` of run `run_id`, registered
+    /// so [`Self::cancel_job`] can trip it. `parent` is the run's own token;
+    /// when the run is not registered here (the standalone `claude-run run`
+    /// path) the child is still derived from it but nothing can cancel it
+    /// alone.
+    pub fn register_job(
+        &self,
+        run_id: i64,
+        key: &str,
+        parent: &CancellationToken,
+    ) -> CancellationToken {
+        let child = parent.child_token();
+        if let Some(RunEntry {
+            jobs: Some(jobs), ..
+        }) = self.inner.lock().unwrap().get_mut(&run_id)
+        {
+            jobs.insert(key.to_string(), child.clone());
+        }
+        child
+    }
+
+    /// SPEC-3.7.6: drop job `key`'s token once it leaves the batch.
+    pub fn unregister_job(&self, run_id: i64, key: &str) {
+        if let Some(RunEntry {
+            jobs: Some(jobs), ..
+        }) = self.inner.lock().unwrap().get_mut(&run_id)
+        {
+            jobs.remove(key);
+        }
+    }
+
+    /// SPEC-3.7.6: whether run `run_id` is in flight in this process and takes
+    /// a per-job cancel, so the run page shows a per-job Cancel button.
+    pub fn supports_job_cancel(&self, run_id: i64) -> bool {
+        matches!(
+            self.inner.lock().unwrap().get(&run_id),
+            Some(RunEntry { jobs: Some(_), .. })
+        )
+    }
+
+    /// SPEC-3.7.6: trip job `key`'s token in run `run_id`, leaving the run's
+    /// own token and every sibling untouched.
+    pub fn cancel_job(&self, run_id: i64, key: &str) -> JobCancel {
+        let map = self.inner.lock().unwrap();
+        let Some(entry) = map.get(&run_id) else {
+            return JobCancel::RunNotInFlight;
+        };
+        let Some(jobs) = &entry.jobs else {
+            return JobCancel::Unsupported { kind: entry.kind };
+        };
+        match jobs.get(key) {
+            Some(token) => {
+                token.cancel();
+                JobCancel::Cancelled
+            }
+            None => JobCancel::NotInBatch,
+        }
     }
 
     /// Drop the token for `run_id`. Called when the run finishes (any path).
@@ -63,8 +174,8 @@ impl RunRegistry {
     /// process) - the caller treats `false` as an idempotent no-op.
     pub fn cancel(&self, run_id: i64) -> bool {
         match self.inner.lock().unwrap().get(&run_id) {
-            Some(token) => {
-                token.cancel();
+            Some(entry) => {
+                entry.token.cancel();
                 true
             }
             None => false,
@@ -82,8 +193,8 @@ impl RunRegistry {
     /// itself here on the way out.
     pub fn cancel_all(&self) -> Vec<i64> {
         let map = self.inner.lock().unwrap();
-        for token in map.values() {
-            token.cancel();
+        for entry in map.values() {
+            entry.token.cancel();
         }
         map.keys().copied().collect()
     }
@@ -116,6 +227,22 @@ impl Drop for RegistryGuard<'_> {
     }
 }
 
+/// SPEC-3.7.6: unregisters one job's token on drop, so a job that finishes,
+/// errors, or is dropped unpolled leaves the batch.
+pub struct JobRegistryGuard {
+    pub registry: Option<RunRegistry>,
+    pub run_id: i64,
+    pub key: String,
+}
+
+impl Drop for JobRegistryGuard {
+    fn drop(&mut self) {
+        if let Some(r) = &self.registry {
+            r.unregister_job(self.run_id, &self.key);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -129,7 +256,7 @@ mod tests {
     #[test]
     fn register_then_cancel_trips_token() {
         let reg = RunRegistry::new();
-        let token = reg.register(7);
+        let token = reg.register(7, "scripted");
         assert!(!token.is_cancelled());
         assert!(reg.cancel(7));
         assert!(token.is_cancelled());
@@ -138,7 +265,7 @@ mod tests {
     #[test]
     fn unregister_drops_the_token() {
         let reg = RunRegistry::new();
-        let _ = reg.register(9);
+        let _ = reg.register(9, "scripted");
         reg.unregister(9);
         // No longer in flight, so cancel is a no-op.
         assert!(!reg.cancel(9));
@@ -147,8 +274,8 @@ mod tests {
     #[test]
     fn cancel_all_trips_every_token_and_returns_ids() {
         let reg = RunRegistry::new();
-        let a = reg.register(1);
-        let b = reg.register(2);
+        let a = reg.register(1, "scripted");
+        let b = reg.register(2, "scripted");
         assert!(!reg.is_empty());
         let mut ids = reg.cancel_all();
         ids.sort_unstable();
@@ -165,7 +292,7 @@ mod tests {
         let reg = RunRegistry::new();
         assert!(reg.is_empty());
         assert!(reg.cancel_all().is_empty());
-        let _ = reg.register(5);
+        let _ = reg.register(5, "scripted");
         assert!(!reg.is_empty());
         reg.unregister(5);
         assert!(reg.is_empty());
@@ -174,7 +301,7 @@ mod tests {
     #[test]
     fn guard_unregisters_on_drop() {
         let reg = RunRegistry::new();
-        let _token = reg.register(3);
+        let _token = reg.register(3, "scripted");
         {
             let _guard = RegistryGuard {
                 registry: Some(&reg),
@@ -182,5 +309,52 @@ mod tests {
             };
         }
         assert!(!reg.cancel(3));
+    }
+
+    #[test]
+    fn cancel_job_trips_only_that_job() {
+        let reg = RunRegistry::new();
+        let run = reg.register_per_job(11, "youtrack");
+        let a = reg.register_job(11, "PROJ-1", &run);
+        let b = reg.register_job(11, "PROJ-2", &run);
+        assert_eq!(reg.cancel_job(11, "PROJ-1"), JobCancel::Cancelled);
+        assert!(a.is_cancelled());
+        assert!(!b.is_cancelled());
+        assert!(!run.is_cancelled());
+    }
+
+    #[test]
+    fn run_cancel_still_trips_every_job() {
+        let reg = RunRegistry::new();
+        let run = reg.register_per_job(12, "youtrack");
+        let a = reg.register_job(12, "PROJ-1", &run);
+        let b = reg.register_job(12, "PROJ-2", &run);
+        assert!(reg.cancel(12));
+        assert!(a.is_cancelled());
+        assert!(b.is_cancelled());
+    }
+
+    #[test]
+    fn cancel_job_names_why_nothing_was_cancelled() {
+        let reg = RunRegistry::new();
+        assert_eq!(reg.cancel_job(13, "PROJ-1"), JobCancel::RunNotInFlight);
+        let run = reg.register_per_job(13, "youtrack");
+        assert!(reg.supports_job_cancel(13));
+        assert_eq!(reg.cancel_job(13, "PROJ-9"), JobCancel::NotInBatch);
+        let _job = reg.register_job(13, "PROJ-1", &run);
+        {
+            let _guard = JobRegistryGuard {
+                registry: Some(reg.clone()),
+                run_id: 13,
+                key: "PROJ-1".to_string(),
+            };
+        }
+        assert_eq!(reg.cancel_job(13, "PROJ-1"), JobCancel::NotInBatch);
+        let _ = reg.register(14, "scripted");
+        assert!(!reg.supports_job_cancel(14));
+        assert_eq!(
+            reg.cancel_job(14, "PROJ-1"),
+            JobCancel::Unsupported { kind: "scripted" }
+        );
     }
 }

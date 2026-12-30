@@ -16,6 +16,7 @@
 //! | POST | `/actions/<name>/attempts/<key>/reset` | clear one key's attempt counter |
 //! | POST | `/actions/<name>/delete` | delete an action (file + index + control state) |
 //! | POST | `/runs/<id>/cancel` | cancel an in-flight run |
+//! | POST | `/runs/<id>/jobs/<key>/cancel` | cancel one job of an in-flight youtrack run (SPEC-3.7.6) |
 //! | POST | `/pause` | global pause |
 //! | POST | `/resume` | global resume |
 //! | GET | `/report/{summary,daily,weekly,by-weekday,by-hour}` | historical aggregations |
@@ -119,6 +120,7 @@ pub fn router(state: AppState) -> Router {
         .route("/actions/{name}/attempts/{key}/reset", post(reset_attempts))
         .route("/actions/{name}/delete", post(delete_action))
         .route("/runs/{id}/cancel", post(cancel_run))
+        .route("/runs/{id}/jobs/{key}/cancel", post(cancel_job))
         .route("/pause", post(global_pause_handler))
         .route("/resume", post(global_resume_handler))
         // JSON settings round-trip, one section per request. Mounted
@@ -549,6 +551,35 @@ async fn cancel_run(
     }
 }
 
+/// SPEC-3.7.6: `POST /runs/{id}/jobs/{key}/cancel`.
+///
+/// Cancel one job of an in-flight `youtrack` run, leaving its siblings and the
+/// run itself running. A job that is not in the run's batch, or a run that is
+/// not in flight, is an idempotent no-op answered `ok: true` with the reason; a
+/// run of another action kind is refused with 400 naming the kind.
+async fn cancel_job(
+    State(s): State<Arc<AppState>>,
+    AxumPath((id, key)): AxumPath<(i64, String)>,
+) -> Result<Json<AckResponse>, AppError> {
+    use crate::cancel::JobCancel;
+    let message = match s.runs.cancel_job(id, &key) {
+        JobCancel::Cancelled => format!("cancelling job {key} of run #{id}"),
+        JobCancel::RunNotInFlight => format!("run #{id} is not in flight; nothing to cancel"),
+        JobCancel::NotInBatch => {
+            format!("job {key} is not in the batch of run #{id} (finished or never in it); nothing to cancel")
+        }
+        JobCancel::Unsupported { kind } => {
+            return Err(AppError {
+                status: StatusCode::BAD_REQUEST,
+                message: format!(
+                    "run #{id} is a `{kind}` run; per-job cancel covers `youtrack` runs only, cancel the whole run instead"
+                ),
+            });
+        }
+    };
+    Ok(Json(AckResponse { ok: true, message }))
+}
+
 /// SPEC-4.2.1 through SPEC-4.2.2: the dual-encoding pause reason.
 ///
 /// The optional pause reason, from either encoding. The CLI and
@@ -924,6 +955,56 @@ mod tests {
             paths: crate::config::Paths::resolve().unwrap(),
         });
         (state, rx)
+    }
+
+    /// SPEC-3.7.6: `POST /runs/{id}/jobs/{key}/cancel` trips only that job,
+    /// names why nothing happened for a job outside the batch or a run not in
+    /// flight, and refuses a run of another kind with 400 naming it. The
+    /// route is reached through the router so the path shape is covered too.
+    #[tokio::test]
+    async fn cancel_job_trips_one_job_and_explains_every_no_op() {
+        use tower::ServiceExt;
+        let s = app_state().await;
+        let run = s.runs.register_per_job(21, "youtrack");
+        let one = s.runs.register_job(21, "PROJ-1", &run);
+        let two = s.runs.register_job(21, "PROJ-2", &run);
+        let _ = s.runs.register(22, "scripted");
+        let app = router((*s).clone());
+        let post = |uri: &str| {
+            axum::http::Request::builder()
+                .method("POST")
+                .uri(uri)
+                .body(axum::body::Body::empty())
+                .unwrap()
+        };
+        let call = |uri: &'static str| {
+            let app = app.clone();
+            async move {
+                let resp = app.oneshot(post(uri)).await.unwrap();
+                let status = resp.status();
+                let body = axum::body::to_bytes(resp.into_body(), 1 << 16)
+                    .await
+                    .unwrap();
+                (status, String::from_utf8(body.to_vec()).unwrap())
+            }
+        };
+        let (st, body) = call("/runs/21/jobs/PROJ-1/cancel").await;
+        assert_eq!(st, StatusCode::OK, "{body}");
+        assert!(body.contains("cancelling job PROJ-1 of run #21"), "{body}");
+        assert!(one.is_cancelled());
+        assert!(!two.is_cancelled() && !run.is_cancelled());
+
+        let (st, body) = call("/runs/21/jobs/PROJ-9/cancel").await;
+        assert_eq!(st, StatusCode::OK, "{body}");
+        assert!(body.contains("not in the batch"), "{body}");
+
+        let (st, body) = call("/runs/99/jobs/PROJ-1/cancel").await;
+        assert_eq!(st, StatusCode::OK, "{body}");
+        assert!(body.contains("not in flight"), "{body}");
+
+        let (st, body) = call("/runs/22/jobs/PROJ-1/cancel").await;
+        assert_eq!(st, StatusCode::BAD_REQUEST, "{body}");
+        assert!(body.contains("`scripted` run"), "{body}");
     }
 
     /// SPEC-3.17.5: `api::router` is the unix-socket router too, and the
