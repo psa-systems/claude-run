@@ -770,7 +770,7 @@ secrets:
   SITE_API_TOKEN: site-api-token # the NAME of a secret on the Secrets page, never its value
 ```
 
-`secrets` are decrypted when the run starts. An unknown name stops the run there, naming it, before any job is gathered or attempt counted. Since no run row exists yet, the failure is recorded as an `error` event with context `pre-run` (on the action page's Events card and `/logs`), once per hour while it repeats unchanged; a failing `input.command` is recorded the same way (CLAUDE-772). Values reach the snippet process as environment variables only: not the YAML, not the snippet or binding files, and not the `claude` child. A secret value printed by a snippet comes back as `[REDACTED]`, on stdout (so also a prompt or `input` JSON) and stderr. Anyone who can edit an action can run code as the runner, so this protects the value from logs and from the agent, not from an action's author.
+`secrets` are decrypted when the run starts. An unknown name stops the run there, naming it, before any job is gathered or attempt counted. Since no run row exists yet, the failure is recorded as an `error` event with context `pre-run` (on the action page's Events card and `/logs`), once per hour while it repeats unchanged; a failing `input.command` is recorded the same way. Values reach the snippet process as environment variables only: not the YAML, not the snippet or binding files, and not the `claude` child. A secret value printed by a snippet comes back as `[REDACTED]`, on stdout (so also a prompt or `input` JSON) and stderr. Anyone who can edit an action can run code as the runner, so this protects the value from logs and from the agent, not from an action's author.
 
 ### `input.command` (nu snippet, required for `kind: scripted`)
 

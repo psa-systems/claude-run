@@ -51,7 +51,7 @@ pub(crate) fn default_audit_prompt() -> String {
         "F1. Name the per-target issue: <ORIGIN> is the issue key in {{key}}'s summary, and {{key}} carries a `relates to` link to it. Run `yt issue inspect <ORIGIN>` and take the target from its description (its run instructions are kept under `## Run instructions`): the project findings are filed into, the report code, the repositories to audit, the report path, the ledgers, and the date. If <ORIGIN> is missing, is not a per-target issue (Type `{{audit_target_type}}`), or does not name a report path that exists in this checkout, take the blocker path below.",
         "F2. Clone the target repository READ-ONLY to a path OUTSIDE {{workdir}}, under the same rules as P1.",
         "F3. Read <ORIGIN>'s report at its report path, and the target's coverage ledger (`_coverage.md` and `_coverage/`) and `_deferred.md`. Then re-verify every hit listed under `## Review findings` in {{key}}'s description against the clone, re-opening each cited `file:line`. Drop a hit you cannot substantiate and state the dropped count; drop one the report already covers. Those listed hits are a SAMPLE, not the list: the review posts at most four hits from a sweep of the whole repository. So for each defect class they show, state its invariant, grep the WHOLE target repository for the shape of code it governs, and treat every uncovered hit the sweep finds exactly like a listed one; the same applies to the hits in any newer review comment on {{key}}. Dedup and group what survives per `prompts/_filing.md` (an open issue that already covers a hit gets one comment carrying the new evidence instead of a new issue), and select at most 20 finding issues, the rest to `_deferred.md`.",
-        "F4. Write BEFORE filing anything: append one finding block per finding you are about to file to <ORIGIN>'s existing report, keeping its earlier findings unchanged, and update its `## Result` block to count them. Write no coverage file and do not edit `_coverage.md`: the per-target run already recorded this target and date (CLAUDE-743). That report on disk is what F6 files from.",
+        "F4. Write BEFORE filing anything: append one finding block per finding you are about to file to <ORIGIN>'s existing report, keeping its earlier findings unchanged, and update its `## Result` block to count them. Write no coverage file and do not edit `_coverage.md`: the per-target run already recorded this target and date. That report on disk is what F6 files from.",
         "F5. Immediately before filing, re-run `yt issue inspect {{key}}` and compare its description and links against what S1 showed; reconcile or take the blocker path exactly as P5 says.",
         "F6. File the findings exactly as P6 says (report on disk, first citation re-opened, the filing log at `/tmp/audit-filing-{{key}}.tsv`, the compaction resume rule, `AI Agent = Queued` LAST, the closing batch query), with two differences: link each issue `subtask of` <ORIGIN>, not {{key}}, and link it `relates` to {{key}}. Then append the new rows to the report's `## Filed` table.",
         "F7. Tracker write-back: rewrite the description of {{key}} so it leads with its own `## Result` block (hits verified, dropped, filed with keys, commented on, deferred), keeping the original description below it under `## Run instructions (completed <YYYY-MM-DD>)`. Write nothing on <ORIGIN> and nothing on any parent or anchor issue.",
@@ -290,7 +290,7 @@ mod tests {
         assert!(step.contains("list it as parked, by key"), "{step}");
     }
 
-    /// CLAUDE-743: the review posts at most four hits from a whole-repo
+    /// The review posts at most four hits from a whole-repo
     /// sweep, so a run that fixes only the posted ones is failed again for the
     /// next four. Both the per-target and the follow-up shape run that sweep
     /// themselves before writing.
@@ -308,7 +308,7 @@ mod tests {
         assert!(f3.contains("grep the WHOLE target repository"), "{f3}");
     }
 
-    /// CLAUDE-743: a review follow-up run extends only the original report;
+    /// A review follow-up run extends only the original report;
     /// it writes no coverage file, and a per-target run writes its own file
     /// under `_coverage/` instead of appending to the shared `_coverage.md`,
     /// which every open audit PR for the same target would conflict on.
