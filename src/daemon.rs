@@ -262,6 +262,13 @@ impl Daemon {
         // The runner owns its age key: generate one when the store is empty, move
         // an older one out of the data dir, and refuse to invent a replacement
         // when ciphertext already exists (see `secrets::ensure_key`).
+        // SPEC-7.1.9: an X25519 key or a secret with no post-quantum
+        // ciphertext stops start; unlike the errors below, nothing in the web
+        // UI can repair it, so serving on would only hide it.
+        if let Err(e) = crate::secrets::refuse_x25519(&pool).await {
+            tracing::error!(error = %e, "refusing to start: X25519 secrets key support was removed in 0.46.0");
+            return Err(e);
+        }
         match crate::secrets::ensure_key(&pool).await {
             Ok(path) => info!(path = %path.display(), "secrets key ready"),
             // Not fatal: the daemon still serves, and every credential path
