@@ -136,6 +136,7 @@
     "formaction",
     "formmethod",
     "forwardable",
+    "framenavigated",
     "fseventsd",
     "Fworkspace",
     "getenv",
