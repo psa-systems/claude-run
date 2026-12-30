@@ -153,11 +153,12 @@ PR comment "/claude ..." -> webhook -> authorize -> claude session -> push withi
 - **SPEC-3.1.5**: Schedule: `kind: interval` (`humantime` duration, e.g. `30m`), `kind: cron` (5-field or 6-field expression), or
   `kind: manual` (only `trigger` fires it).
 
-- **SPEC-3.1.6**: Per-action `limits`: `max_attempts_per_key` (default 3), `max_runs_per_day` (20), `claude_timeout_seconds` (600),
-  `daily_budget_usd` (5.00), `run_budget_usd`, `budget_warn_fraction`, `max_issues_per_run`, `review_timeout_seconds`
-  (1800). `concurrency` has `max_parallel` and a `key` list; two jobs sharing a concurrency key never overlap, across
-  scheduled runs and manual triggers. `concurrency.max_ci_in_flight_per_repo` (default 3, `0` disables) caps the runner
-  PRs on one repo with CI pending (`SPEC-3.3.1` through `SPEC-3.3.26`). The key is the literal joined value of those fields, not prefixed by the
+- **SPEC-3.1.6**: Per-action `limits`: `max_attempts_per_key` (default 3), `max_runs_per_day` (20),
+  `claude_timeout_seconds` (600), `daily_budget_usd` (5.00), `run_budget_usd`, `budget_warn_fraction`,
+  `max_issues_per_run`, `review_timeout_seconds` (1800), `step_timeout_seconds` (600, `SPEC-3.2.13`). `concurrency` has
+  `max_parallel` and a `key` list; two jobs sharing a concurrency key never overlap, across scheduled runs and manual
+  triggers. `concurrency.max_ci_in_flight_per_repo` (default 3, `0` disables) caps the runner PRs on one repo with CI
+  pending (`SPEC-3.3.1` through `SPEC-3.3.26`). The key is the literal joined value of those fields, not prefixed by the
   action name, and is held in one process-wide gate: two jobs from _different_ actions that resolve to the same key
   value also never overlap, not only two jobs of the same action.
 
@@ -302,14 +303,19 @@ PR comment "/claude ..." -> webhook -> authorize -> claude session -> push withi
 
 #### Snippet execution
 
-- **SPEC-3.2.13**: Each `filter` / `pre` / `prompt` / `post` step, and a native kind's own snippets, run as a separate interpreter
-  process rather than in-process. For the `nu` interpreter (the default), bindings (`$job`, `$workdir`,
+- **SPEC-3.2.13**: Each `filter` / `pre` / `prompt` / `post` step, and a native kind's own snippets, run as a separate
+  interpreter process rather than in-process. For the `nu` interpreter (the default), bindings (`$job`, `$workdir`,
   `$claude_result`, ...) are each written to a sibling JSON tempfile and loaded by a generated `let`-binding prelude,
   avoiding any quoting issue from embedding a value directly in the script source; for any other declared interpreter,
   each binding is instead exposed as an environment variable holding its compact-JSON value. An action's `env` and
   `secrets` blocks (3.1) are set on the snippet's own process only, never on the `claude` child, and every secret value
   is replaced with a fixed placeholder in both the snippet's stdout and stderr before either is logged, returned, or
-  folded into a later prompt, so a script that prints a secret cannot leak it.
+  folded into a later prompt, so a script that prints a secret cannot leak it. Each such process, `input.command`
+  included, runs in its own process group under the action's `limits.step_timeout_seconds` (default 600), counted per
+  step. A step that reaches its limit, or that a cancel reaches while it runs (`SPEC-3.7.2`), has its whole process
+  group sent SIGTERM and, after the grace period of `SPEC-3.7.2`, SIGKILL, and fails with an error naming the step, the
+  limit or the cancel, and the last 20 lines of its secret-scrubbed output. The `post` step that a cancel causes to run
+  is not ended by that cancel; it is bounded only by its own limit. A step that ends within its limit behaves as before.
 
 ### 3.3 YouTrack action (`kind: youtrack`)
 
@@ -726,12 +732,12 @@ PR comment "/claude ..." -> webhook -> authorize -> claude session -> push withi
   (1) when a global pause tripped it, `exit::LOGIN_REQUIRED` (8) when only the login-required axis did; an operator
   cancel (130) wins over both, and a global pause wins over a login-required trip when both hold during the same run.
 
-- **SPEC-3.7.2**: `cancel` stops an in-flight run by id through the daemon: it trips a per-run cancellation token held in a
-  process-wide registry (no cross-process cancellation; only a run inside the same daemon process can be cancelled).
-  Tripping it, in order: the in-flight `claude` child is sent SIGTERM then, after a grace period, SIGKILL to its whole
-  process group (3.2); the job still in flight runs its `post` phase with a synthesized cancelled result; the run loop
-  stops dispatching further jobs, and a job still waiting for a concurrency permit stops without waiting for one, and
-  finalizes with exit code 130.
+- **SPEC-3.7.2**: `cancel` stops an in-flight run by id through the daemon: it trips a per-run cancellation token held
+  in a process-wide registry (no cross-process cancellation; only a run inside the same daemon process can be
+  cancelled). Tripping it, in order: the in-flight `claude` child, or a running script step (`SPEC-3.2.13`), is sent
+  SIGTERM then, after a grace period, SIGKILL to its whole process group (3.2); the job still in flight runs its `post`
+  phase with a synthesized cancelled result; the run loop stops dispatching further jobs, and a job still waiting for a
+  concurrency permit stops without waiting for one, and finalizes with exit code 130.
 
 - **SPEC-3.7.3**: Readiness has two not-ready kinds: `no_credential` and `login_required`. A credential counts, in this order: an
   agent-config-dir `.credentials.json` file (the host login, or one a container `/setup` sign-in wrote), a stored
