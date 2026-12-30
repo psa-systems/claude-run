@@ -755,6 +755,17 @@ PR comment "/claude ..." -> webhook -> authorize -> claude session -> push withi
   `loggedIn: true` never clears it, because the probe does not validate an externally supplied key. A trip with source
   `login` clears as before, on a verified sign-in (`SPEC-7.5.5`) or a probe reporting `loggedIn: true`.
 
+- **SPEC-3.7.6**: A run of a `youtrack` action can cancel one of its jobs without cancelling the run. Each job holds its
+  own cancellation token, a child of the run's token, registered by run id and job key while the job is in the run's
+  batch. Tripping a job's token stops only that job: a job that has started goes through the steps of SPEC-3.7.2 for
+  that job alone (its `claude` child is terminated, its `post` phase runs with a synthesized cancelled result, and no
+  attempt is counted); a job still waiting for a concurrency permit stops without starting and leaves the issue's field
+  at its queued value, with no attempt used. The run keeps dispatching its other jobs and finishes with the exit code it
+  would otherwise have, and the cancelled job's outcome records the cancel. Cancelling the run still cancels every job.
+  A per-job cancel of a job that is not in the run's batch (it finished, it was never in the run, or the run is not in
+  flight) is a no-op whose response names the reason; a per-job cancel of a run of any other action kind is refused,
+  naming the kind. A per-job cancel, like a run cancel, stops only a job of this instance (SPEC-3.17.22).
+
 ### 3.8 Garbage collection and retention
 
 - **SPEC-3.8.1**: All sweeps are DB-backed settings, enabled by default flags in each section, and run at serve start and hourly.
@@ -1452,7 +1463,7 @@ PR comment "/claude ..." -> webhook -> authorize -> claude session -> push withi
   | `stop`                                                                                            | SIGTERM the daemon; no-op when not running; never force-kills                |
   | `restart [--no-socket] [--detach]`                                                                | Stop then serve                                                              |
   | `trigger <action>`                                                                                | Ask the daemon to run an action now                                          |
-  | `cancel <run_id>`                                                                                 | Cancel an in-flight run (needs a daemon)                                     |
+  | `cancel <run_id> [--job <key>]`                                                                   | Cancel an in-flight run, or with `--job` one job of it (needs a daemon)      |
   | `pause [action] [--reason]`, `resume [action]`                                                    | Global or per-action pause                                                   |
   | `status`                                                                                          | Print daemon status JSON                                                     |
   | `action list`, `action show <name>`, `action delete <name>`, `action reset-attempts <name> <key>` | Action management                                                            |
@@ -1497,6 +1508,7 @@ PR comment "/claude ..." -> webhook -> authorize -> claude session -> push withi
   | `POST /actions/{name}/attempts/{key}/reset`                                                                                    | Clear an attempt counter (404 when none)                                                                                                                                                  |
   | `POST /actions/{name}/delete`                                                                                                  | Delete (403 synthetic, 409 when a run is in flight)                                                                                                                                       |
   | `POST /runs/{id}/cancel`                                                                                                       | Cancel a run                                                                                                                                                                              |
+  | `POST /runs/{id}/jobs/{key}/cancel`                                                                                            | Cancel one job of a run (SPEC-3.7.6)                                                                                                                                                      |
   | `POST /pause`, `POST /resume`                                                                                                  | Global pause                                                                                                                                                                              |
   | `GET`/`PUT /settings/{section}`                                                                                                | Settings sections `mint`, `webhook`, `webhook_comment`, `log_filter`, `workdir_gc`, `stream_log_gc`, `preferences`, `concurrency`, `db_retention`, `docker_gc`, `claude`, `auth`, `peers` |
   | `GET /report/summary`, `/report/daily`, `/report/weekly`, `/report/by-weekday`, `/report/by-hour`                              | Aggregations; query `range` (`30d`, `90d`, other values mean all time), `action` and, with peering enabled, `instance` (`all`, `local` or a peer name; `SPEC-3.17.11`)                    |
@@ -1704,9 +1716,10 @@ PR comment "/claude ..." -> webhook -> authorize -> claude session -> push withi
 
 #### Run detail, job stream and live SSE
 
-- **SPEC-4.3.32**: `/runs/{id}` 404s an unknown run id, otherwise lists its jobs sortable by key, outcome, duration and cost, each
-  linked through the action's configured `link_template` (falling back to a bare issue-key heuristic when none is
-  set) so a job key that looks like a tracker issue becomes a clickable link.
+- **SPEC-4.3.32**: `/runs/{id}` 404s an unknown run id, otherwise lists its jobs sortable by key, outcome, duration and
+  cost, each linked through the action's configured `link_template` (falling back to a bare issue-key heuristic when
+  none is set) so a job key that looks like a tracker issue becomes a clickable link. While the run is in flight, each
+  job of a `youtrack` run that is still in its batch has a Cancel button that cancels that job alone (SPEC-3.7.6).
 
 - **SPEC-4.3.33**: `/runs/{id}/jobs/{key}/attempt/{attempt}` resolves the attempt's on-disk stream-log path and renders it with the
   run's blocker signature, if any, rendered through the same link-template resolution.
@@ -1823,10 +1836,12 @@ PR comment "/claude ..." -> webhook -> authorize -> claude session -> push withi
 
 #### Dashboard: in flight and CI failures
 
-- **SPEC-4.3.57**: **In flight.** The dashboard shows the number of jobs in flight (`run_inflight_jobs`) and a row per job with its
-  action, issue key, stage, current step, elapsed time, and the median elapsed time of the last 20 completed
-  attempts of the same action and stage. A job over that median is highlighted, and a job over the session timeout
-  fraction `0.8` is highlighted as at risk. With fewer than 3 completed attempts the median reads "no history".
+- **SPEC-4.3.57**: **In flight.** The dashboard shows the number of jobs in flight (`run_inflight_jobs`) and a row per
+  job with its action, issue key, stage, current step, elapsed time measured from the job's own start in the run (when
+  its `run_inflight_jobs` row was written, which is when it got its concurrency permit) rather than from the run's
+  start, and the median elapsed time of the last 20 completed attempts of the same action and stage. A job over that
+  median is highlighted, and a job over the session timeout fraction `0.8` is highlighted as at risk. With fewer than 3
+  completed attempts the median reads "no history".
 
 - **SPEC-4.3.58**: **Recent averages.** A graph of mean attempt duration by action over the last 7 days, and the time-by-kind stacked
   bar (`SPEC-4.3.48` through `SPEC-4.3.56`) for the same window, drawn from the same `report::` series as `/reports`.
