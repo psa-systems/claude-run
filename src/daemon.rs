@@ -1804,7 +1804,7 @@ pub async fn run_action_inner(
     // Register a cancellation token for this run and ensure it is
     // unregistered on every exit path (including the `?` early returns below).
     let cancel = match registry {
-        Some(r) => r.register(run_id),
+        Some(r) => r.register(run_id, crate::action::ActionKind::Scripted.as_str()),
         None => CancellationToken::new(),
     };
     let _registry_guard = RegistryGuard { registry, run_id };

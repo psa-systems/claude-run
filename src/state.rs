@@ -545,6 +545,9 @@ pub async fn run_stage_set(pool: &DbPool, run_id: i64, stage: Option<&str>) -> R
 /// can drop gathered jobs whose concurrency key (project / repo) is already in
 /// flight, not just those whose issue id is. For a path with one job per key
 /// (webhook) the concurrency key equals `key`. SPEC-3.1.1 through SPEC-3.1.12 (concurrency keys).
+///
+/// SPEC-4.3.57: also stamps `started_at`, the job's own start in the run, which
+/// the dashboard measures elapsed time from.
 pub async fn run_inflight_add(
     pool: &DbPool,
     run_id: i64,
@@ -554,14 +557,15 @@ pub async fn run_inflight_add(
     sqlx::query(sqlx::AssertSqlSafe(
         crate::db::q(
             pool,
-            "INSERT INTO run_inflight_jobs (run_id, job_key, concurrency_key) VALUES (?, ?, ?) \
-         ON CONFLICT DO NOTHING",
+            "INSERT INTO run_inflight_jobs (run_id, job_key, concurrency_key, started_at) \
+             VALUES (?, ?, ?, ?) ON CONFLICT DO NOTHING",
         )
         .into_owned(),
     ))
     .bind(run_id)
     .bind(key)
     .bind(concurrency_key)
+    .bind(now_iso())
     .execute(pool)
     .await?;
     Ok(())

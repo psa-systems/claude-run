@@ -330,7 +330,7 @@ async fn run_youtrack(ctx: NativeContext<'_>) -> Result<()> {
     // Register a cancellation token and ensure it is unregistered on
     // every exit path (including the `?` early returns below).
     let cancel = match ctx.registry {
-        Some(r) => r.register(run_id),
+        Some(r) => r.register_per_job(run_id, crate::action::ActionKind::Youtrack.as_str()),
         None => CancellationToken::new(),
     };
     let _registry_guard = RegistryGuard {
@@ -381,7 +381,8 @@ async fn run_youtrack(ctx: NativeContext<'_>) -> Result<()> {
     let src_owned = src.clone();
     let gh_owned = gh.clone();
 
-    let mut items: Vec<(String, crate::concurrency::JobFuture)> = Vec::with_capacity(jobs.len());
+    let mut items: Vec<(String, CancellationToken, crate::concurrency::JobFuture)> =
+        Vec::with_capacity(jobs.len());
     for job in jobs.into_iter() {
         let gate_key = concurrency_key(&key_fields, &job);
         let inflight_ckey = gate_key.clone();
@@ -394,12 +395,24 @@ async fn run_youtrack(ctx: NativeContext<'_>) -> Result<()> {
         let cred_base = cred_base.clone();
         let src = src_owned.clone();
         let gh = gh_owned.clone();
-        let job_cancel = cancel.clone();
+        // SPEC-3.7.6: the job's own child of the run token, registered while
+        // the job is in the batch; the run token still trips it.
+        let job_cancel = match ctx.registry {
+            Some(r) => r.register_job(run_id, &job.key, &cancel),
+            None => cancel.child_token(),
+        };
+        let job_registry_guard = crate::cancel::JobRegistryGuard {
+            registry: ctx.registry.cloned(),
+            run_id,
+            key: job.key.clone(),
+        };
+        let executor_cancel = job_cancel.clone();
         let job_pause = run_pause.clone();
         let job_audit = audit.clone();
         let job_spend = ctx.spend.clone();
         let job_peers = ctx.peers.clone();
         let fut: crate::concurrency::JobFuture = Box::pin(async move {
+            let _job_registry_guard = job_registry_guard;
             let action = &loaded.action;
             // Best-effort cap/budget check before launch; bounded
             // overshoot of at most `max_parallel - 1`.
@@ -539,7 +552,7 @@ async fn run_youtrack(ctx: NativeContext<'_>) -> Result<()> {
             }
             Ok::<bool, crate::error::Error>(true)
         });
-        items.push((gate_key, fut));
+        items.push((gate_key, executor_cancel, fut));
     }
 
     let exec = Executor {
@@ -550,7 +563,7 @@ async fn run_youtrack(ctx: NativeContext<'_>) -> Result<()> {
         cancel: cancel.clone(),
         pause: run_pause.clone(),
     };
-    let results = exec.run(items).await;
+    let results = exec.run_with_job_tokens(items).await;
     let mut processed: u32 = 0;
     let mut first_err: Option<crate::error::Error> = None;
     for r in results {
@@ -10460,6 +10473,21 @@ mod tests {
         cap: u32,
         cancelled: bool,
     ) -> (ProcessedJob, FakeTracker) {
+        let cancel = CancellationToken::new();
+        if cancelled {
+            cancel.cancel();
+        }
+        run_gated_process_job_with(pool, forge, cap, &cancel).await
+    }
+
+    /// [`run_gated_process_job`] with the caller's own token, so a test can
+    /// hand `process_job` a job's child token (SPEC-3.7.6).
+    async fn run_gated_process_job_with(
+        pool: &DbPool,
+        forge: &CliBackend,
+        cap: u32,
+        cancel: &CancellationToken,
+    ) -> (ProcessedJob, FakeTracker) {
         let tmp = tempfile::tempdir().unwrap();
         let claude = ClaudeInvoker::new(Some("/nonexistent/claude-stub-should-never-run.sh"));
         let tracker = FakeTracker::new("Queued");
@@ -10485,10 +10513,6 @@ mod tests {
             max_issues_per_run: 25,
             review_timeout: Duration::from_secs(1800),
         };
-        let cancel = CancellationToken::new();
-        if cancelled {
-            cancel.cancel();
-        }
         let spend = crate::usage::RunSpend::new("t", limits.run_budget(), None);
         let pause = crate::pause::PauseGate::new(pool.clone()).for_action_run("yt");
         let outcome = process_job(
@@ -10500,7 +10524,7 @@ mod tests {
             forge,
             &s,
             &limits,
-            &cancel,
+            cancel,
             &pause,
             &spend,
             &job(),
@@ -10512,6 +10536,30 @@ mod tests {
         .await
         .unwrap();
         (outcome, tracker)
+    }
+
+    /// SPEC-3.7.6: a job whose own child token is cancelled stops before
+    /// Working and stays Queued with no attempt, while the run's token stays
+    /// live for its siblings.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn process_job_honours_a_cancelled_job_token_without_the_run_token() {
+        let pool = mem_pool().await;
+        let forge = ci_forge(&[]);
+        let run = CancellationToken::new();
+        let job_token = run.child_token();
+        job_token.cancel();
+        let (outcome, tracker) = run_gated_process_job_with(&pool, &forge, 3, &job_token).await;
+        assert!(
+            matches!(&outcome, ProcessedJob::Filtered { .. }),
+            "got {outcome:?}"
+        );
+        assert_eq!(tracker.field(), "Queued");
+        assert!(tracker.comments.lock().unwrap().is_empty());
+        assert!(!run.is_cancelled(), "the run token is untouched");
+        assert_eq!(
+            state::attempts_get(&pool, "yt", &job().key).await.unwrap(),
+            0
+        );
     }
 
     /// A pickup for a repo at its CI cap leaves the issue Queued,

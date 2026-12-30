@@ -140,6 +140,16 @@
               {% else %}
                 <span class="dim">-</span>
               {% endif %}
+              {# SPEC-3.7.6: cancel this job alone; its siblings keep running. #}
+              {% if job_cancel && (p.status == "running" || p.status == "queued") %}
+                <form hx-post="/api/runs/{{ run.id }}/jobs/{{ p.key|urlencode }}/cancel"
+                      hx-swap="none"
+                      hx-disabled-elt="find button"
+                      hx-on::after-request="htmx.trigger('body', 'refreshNow')"
+                      style="display:inline; margin-left: 8px;">
+                  <button class="btn" aria-label="Cancel job {{ p.key }}">Cancel</button>
+                </form>
+              {% endif %}
             </td>
           </tr>
         {% endfor %}
