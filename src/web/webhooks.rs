@@ -87,14 +87,14 @@ pub const WEBHOOK_MINT_ACTION: &str = "webhook-triage";
 /// SPEC-3.5.1, SPEC-3.3.14: the synthetic action that owns automerge: the
 /// `pull_request` merge-event consumer, the `success`/`recover` Action-run
 /// consumer and the reconciler. Its own pause (plus global pause) gates them;
-/// `webhook-triage`'s pause never does (CLAUDE-696).
+/// `webhook-triage`'s pause never does (SPEC-3.3.14, SPEC-3.5.1).
 pub const AUTOMERGE_ACTION: &str = "automerge";
 
-/// CLAUDE-696: the `run_events` context of a warning that a pause is holding
+/// SPEC-3.3.14, SPEC-4.4.8: the `run_events` context of a warning that a pause is holding
 /// back a synthetic action's work.
 pub(crate) const PAUSE_HOLD_CONTEXT: &str = "paused";
 
-/// CLAUDE-696: an identical pause warning is recorded at most once per hour.
+/// SPEC-3.3.14, SPEC-4.4.8: an identical pause warning is recorded at most once per hour.
 const PAUSE_HOLD_DEDUP_SECS: i64 = 3600;
 
 /// SPEC-4.4.8, SPEC-3.3.14: record that a pause is holding back `action`'s
@@ -13373,7 +13373,7 @@ mod tests {
             assert_eq!(r2.status(), StatusCode::CONFLICT);
         }
 
-        /// CLAUDE-696: a `pull_request` delivery belongs to `automerge`
+        /// SPEC-3.5.1: a `pull_request` delivery belongs to `automerge`
         /// (SPEC-3.5.1), so pausing `automerge` accepts and drops it.
         #[tokio::test]
         async fn pull_request_event_paused_automerge_accepts_and_drops() {
@@ -13396,7 +13396,7 @@ mod tests {
             assert!(pr_rx.try_recv().is_err());
         }
 
-        /// CLAUDE-696: pausing `webhook-triage` no longer drops a
+        /// SPEC-3.5.1: pausing `webhook-triage` no longer drops a
         /// `pull_request` delivery; it reaches the merge-event consumer.
         #[tokio::test]
         async fn pull_request_event_still_dispatches_while_webhook_triage_paused() {
@@ -15740,7 +15740,7 @@ mod tests {
             assert_eq!(row_state(&pool).await, "open");
         }
 
-        /// CLAUDE-696: pausing `automerge` holds the reconciler, which makes
+        /// SPEC-3.3.14: pausing `automerge` holds the reconciler, which makes
         /// no forge call and records one warning event on `automerge` naming
         /// the skip, so the held merge is visible.
         #[tokio::test]
@@ -15786,7 +15786,7 @@ mod tests {
             );
         }
 
-        /// CLAUDE-696: pausing `webhook-triage` (to stop triage and minting)
+        /// SPEC-3.3.14: pausing `webhook-triage` (to stop triage and minting)
         /// no longer holds the reconciler: a green, mergeable agent PR still
         /// merges. Before the change this made no forge call at all.
         #[tokio::test]

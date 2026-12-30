@@ -12663,7 +12663,7 @@ mod tests {
         );
     }
 
-    /// CLAUDE-743: the post-success review posts at most four hits from a
+    /// The post-success review posts at most four hits from a
     /// whole-repo sweep; both coding prompts make the agent run that sweep
     /// before its final commit and read a posted FAIL as a sample on resume,
     /// so a review failure does not drip four hits per retry.

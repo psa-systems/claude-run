@@ -804,7 +804,7 @@ pub async fn run_events_attach(
     Ok(())
 }
 
-/// CLAUDE-772, CLAUDE-696: record one `run_events` row for `action`, unless a
+/// SPEC-3.3.14, SPEC-4.4.8: record one `run_events` row for `action`, unless a
 /// row with the same `context` and `message` was recorded within the last
 /// `window_secs`. Returns whether it wrote. For a condition that repeats on
 /// every tick or delivery (a run that cannot start, a pause holding merges),

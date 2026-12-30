@@ -1620,15 +1620,15 @@ impl Dispatcher {
     }
 }
 
-/// CLAUDE-772: the `run_events` context of a failure before a run row exists.
+/// The `run_events` context of a failure before a run row exists.
 pub(crate) const PRE_RUN_CONTEXT: &str = "pre-run";
 
-/// CLAUDE-772: how long an identical pre-run failure is recorded only once.
+/// How long an identical pre-run failure is recorded only once.
 /// A due action retries on every scheduler tick (SPEC-2.2.1), so without this
 /// a persistent failure would write a row a minute.
 const PRE_RUN_DEDUP_SECS: i64 = 3600;
 
-/// CLAUDE-772: record a failure that stopped a run before `run_begin` (an
+/// Record a failure that stopped a run before `run_begin` (an
 /// unknown secret, a failing `input.command`) as one `error` `run_events`
 /// row, which the action page's Events card and `/logs` show. Skipped when the
 /// action's last pre-run row carries the same message and is under an hour
@@ -1733,7 +1733,7 @@ pub async fn run_action_inner(
     // The action's `env` and `secrets`. An unknown secret stops
     // the run here, before a job is gathered or an attempt counted. No run
     // row exists yet, so the failure is recorded as a `run_events` row
-    // (CLAUDE-772) or it would show nowhere but the daemon log.
+    // or it would show nowhere but the daemon log.
     let snippet = match snippet.for_action(&loaded.action, pool).await {
         Ok(Some(scoped)) => Arc::new(scoped),
         Ok(None) => snippet,
@@ -3737,7 +3737,7 @@ mod tests {
     /// blanket `OK`, so a standalone `claude-run run` that was refused exits
     /// non-zero with the code `actions/SCHEMA.md` documents. Both refusals are
     /// checked for every kind, native included.
-    /// CLAUDE-772 fixture: run a scripted action through `run_action_inner`
+    /// Fixture: run a scripted action through `run_action_inner`
     /// against `pool`, returning its error text (these runs never start).
     async fn run_scripted_expecting_error(
         raw: &str,
@@ -3783,7 +3783,7 @@ mod tests {
         .unwrap()
     }
 
-    /// CLAUDE-772: an action naming a secret the store does not hold fails
+    /// An action naming a secret the store does not hold fails
     /// before `run_begin`. That failure is recorded once as an `error`
     /// `pre-run` event naming the secret (what the action page and `/logs`
     /// show), a repeat within the hour adds nothing, and no run row is made.
@@ -3822,7 +3822,7 @@ mod tests {
         );
     }
 
-    /// CLAUDE-772: a failing `input.command` is recorded the same way.
+    /// A failing `input.command` is recorded the same way.
     #[tokio::test]
     async fn a_failing_input_command_is_recorded_as_a_pre_run_event() {
         let tmp = tempfile::tempdir().unwrap();
@@ -3842,7 +3842,7 @@ mod tests {
         assert_eq!(run_count(&pool, "broken").await, 0);
     }
 
-    /// CLAUDE-772: the dedup holds only for the same message within the
+    /// The dedup holds only for the same message within the
     /// hour; an older one, or a different message, records again.
     #[tokio::test]
     async fn a_pre_run_failure_records_again_after_an_hour_or_on_a_new_message() {
