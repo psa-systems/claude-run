@@ -228,6 +228,8 @@
 
   {% call m::review_block(form.limit_review_timeout_seconds) %}
 
+  {% call m::step_timeout_block(form.limit_step_timeout_seconds) %}
+
   {% call m::concurrency_block(form.concurrency_max_parallel, form.concurrency_key, form.concurrency_max_ci_in_flight_per_repo) %}
 
 </div>

@@ -1663,6 +1663,30 @@ post:
         );
     }
 
+    /// SPEC-3.2.13: `limits.step_timeout_seconds: 0` is rejected at load,
+    /// since it would end every script step the moment it started; any
+    /// positive value loads.
+    #[test]
+    fn validate_str_rejects_zero_step_timeout() {
+        let body = "input:\n  command: \"[]\"\nprompt: hi\n";
+        let err = validate_str(
+            &format!("name: t\nlimits:\n  step_timeout_seconds: 0\n{body}"),
+            "<candidate>",
+        )
+        .unwrap_err();
+        assert!(
+            matches!(&err, Error::ActionInvalidField { field, .. }
+                if field == "limits.step_timeout_seconds"),
+            "got {err:?}"
+        );
+        let ok = validate_str(
+            &format!("name: t\nlimits:\n  step_timeout_seconds: 5\n{body}"),
+            "<candidate>",
+        )
+        .unwrap();
+        assert_eq!(ok.action.limits.step_timeout_seconds, Some(5));
+    }
+
     /// An action that omits `limits.review_timeout_seconds` entirely loads
     /// fine; the default lives in `RunnerDefaults::review_timeout_seconds`,
     /// not here.
@@ -3653,7 +3677,8 @@ pub struct OutputBlock {
 /// SPEC-3.1.1 through SPEC-3.1.12: "Per-action `limits`: `max_attempts_per_key` (default 3),
 /// `max_runs_per_day` (20), `claude_timeout_seconds` (600),
 /// `daily_budget_usd` (5.00), `run_budget_usd`, `budget_warn_fraction`,
-/// `max_issues_per_run`, `review_timeout_seconds` (1800)."
+/// `max_issues_per_run`, `review_timeout_seconds` (1800), `step_timeout_seconds`
+/// (600)."
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Limits {
@@ -3684,6 +3709,11 @@ pub struct Limits {
     /// only. Unset falls back to [`crate::job::RunnerDefaults::review_timeout_seconds`]
     /// (1800); `Some(0)` is rejected at load (see `validate_native`).
     pub review_timeout_seconds: Option<u32>,
+    /// SPEC-3.1.6, SPEC-3.2.13: the limit each script step runs under
+    /// (`input.command`, `filter`, `pre`, `prompt`, `post`), counted per step.
+    /// Unset is [`crate::snippet::DEFAULT_STEP_TIMEOUT_SECS`] (600); `Some(0)`
+    /// is rejected at load, since it would end every step at once.
+    pub step_timeout_seconds: Option<u32>,
 }
 
 /// SPEC-3.1.1 through SPEC-3.1.12: "`concurrency` has `max_parallel` and a `key` list; two jobs
@@ -3908,6 +3938,15 @@ pub fn validate_str(raw: &str, label: &str) -> Result<LoadedAction> {
         validate_scripted(&action, label)?;
     }
     validate_action_env(&action, label)?;
+    // SPEC-3.2.13: `0` would end every script step the moment it started.
+    if action.limits.step_timeout_seconds == Some(0) {
+        return Err(Error::ActionInvalidField {
+            name: action.name.clone(),
+            field: "limits.step_timeout_seconds".to_string(),
+            reason: "must be at least 1 second".to_string(),
+            path: label.to_string(),
+        });
+    }
 
     let mut hasher = Sha256::new();
     hasher.update(raw.as_bytes());

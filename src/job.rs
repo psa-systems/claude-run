@@ -35,7 +35,7 @@ use crate::cancel::CancellationToken;
 use crate::claude::{ClaudeInvoker, ClaudeResult};
 use crate::config::Paths;
 use crate::error::{Error, Result};
-use crate::snippet::{snippet_dir_for, Bindings, SnippetRunner};
+use crate::snippet::{snippet_dir_for, Bindings, SnippetRunner, StepLimit};
 use crate::state;
 use crate::workdir;
 
@@ -262,12 +262,15 @@ pub async fn gather_jobs(
             exit_code: crate::exit::CONFIG_ERROR,
             stderr: "scripted action missing input.command".into(),
         })?;
+    // SPEC-3.2.13: the gather runs before the run exists, so only its limit
+    // ends it.
     let outcome = ctx_snippet.run(
         input.command.code(),
         &Bindings::new(),
         &snippet_dir,
         "input",
         input.command.shell(),
+        StepLimit::of(&action.action),
     )?;
     if !outcome.ok {
         return Err(Error::SnippetFailed {
@@ -334,6 +337,9 @@ pub async fn process_job(ctx: &JobContext<'_>, job: &Value, idx: usize) -> Resul
     bindings.insert("job", job.clone());
     bindings.insert("workdir", Value::String(workdir_path.display().to_string()));
 
+    // SPEC-3.2.13: every step but `post` is also ended by a cancel.
+    let step_limit = StepLimit::of(action).with_cancel(&ctx.cancel);
+
     // ---- filter ----
     if let Some(filter) = action.filter.as_ref() {
         let r = ctx.snippet.run(
@@ -342,7 +348,17 @@ pub async fn process_job(ctx: &JobContext<'_>, job: &Value, idx: usize) -> Resul
             &snippet_dir,
             "filter",
             filter.shell(),
+            step_limit,
         )?;
+        // SPEC-3.2.13: a filter the runner ended is a failure naming the
+        // step, not a quiet "filtered out".
+        if r.stopped.is_some() {
+            return Err(Error::SnippetFailed {
+                phase: "filter".into(),
+                exit_code: r.exit_code,
+                stderr: r.stderr,
+            });
+        }
         if !r.ok {
             info!(action = %action.name, key = %key, stderr = %r.stderr, "job filtered out");
             return Ok(ProcessedJob::Filtered { key });
@@ -360,6 +376,7 @@ pub async fn process_job(ctx: &JobContext<'_>, job: &Value, idx: usize) -> Resul
             &snippet_dir,
             &format!("pre-{i}"),
             step.shell(),
+            step_limit,
         )?;
         if !r.ok {
             warn!(action = %action.name, key = %key, step = i, exit_code = r.exit_code, stderr = %r.stderr, "pre step failed (post still runs)");
@@ -401,6 +418,7 @@ pub async fn process_job(ctx: &JobContext<'_>, job: &Value, idx: usize) -> Resul
             &snippet_dir,
             "prompt",
             prompt_script.shell(),
+            step_limit,
         )?;
         if !prompt_r.ok {
             warn!(action = %action.name, key = %key, exit_code = prompt_r.exit_code, "prompt snippet failed (post still runs)");
@@ -550,6 +568,9 @@ pub async fn process_job(ctx: &JobContext<'_>, job: &Value, idx: usize) -> Resul
             &snippet_dir,
             &format!("post-{i}"),
             step.shell(),
+            // SPEC-3.2.13: the `post` a cancel causes to run is bounded only by
+            // its own limit, never ended by that cancel.
+            StepLimit::of(action),
         )?;
         if !r.ok {
             warn!(action = %action.name, key = %key, step = i, exit_code = r.exit_code, stderr = %r.stderr, "post step failed");

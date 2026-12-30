@@ -3999,6 +3999,131 @@ mod tests {
         );
     }
 
+    /// The job outcome rows of action `t`, oldest first.
+    async fn t_outcomes(pool: &DbPool) -> Vec<(bool, String)> {
+        let rows: Vec<(i64, String)> = sqlx::query_as(sqlx::AssertSqlSafe(
+            crate::db::q(
+                pool,
+                "SELECT CAST(ok AS BIGINT), COALESCE(summary, '') FROM job_outcomes \
+                 WHERE action_name = 't' ORDER BY id",
+            )
+            .into_owned(),
+        ))
+        .fetch_all(pool)
+        .await
+        .unwrap();
+        rows.into_iter().map(|(ok, s)| (ok != 0, s)).collect()
+    }
+
+    /// SPEC-3.2.13: a `pre` step past `limits.step_timeout_seconds` is ended,
+    /// the job fails with a message naming the step and the limit, `post`
+    /// still runs, and the job slot is free afterwards.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_pre_step_past_its_limit_fails_the_job_and_post_still_runs() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = paths_with_runtime(tmp.path());
+        let pool = crate::db::open_sqlite(&paths.state_db()).await.unwrap();
+        let post_marker = tmp.path().join("post-ran");
+        let raw = format!(
+            "name: t\nlimits:\n  step_timeout_seconds: 1\ninput:\n  command:\n    run: printf '[{{}}]'\n    shell: sh\npre:\n  - run: sleep 300\n    shell: sh\nprompt:\n  run: echo hi\n  shell: sh\npost:\n  - run: touch '{}'\n    shell: sh\n",
+            post_marker.display()
+        );
+        let loaded = crate::action::validate_str(&raw, "<test>").unwrap();
+        let started = std::time::Instant::now();
+        run_action_inner(
+            &loaded,
+            &paths,
+            &pool,
+            Arc::new(SnippetRunner::new(None)),
+            Arc::new(ClaudeInvoker::new(Some("/nonexistent/claude-never-runs"))),
+            "test",
+            None,
+            &KeyGate::new(),
+            &Limiter::new(1),
+            &crate::pause::PauseGate::never(),
+            &GatherGate::new(),
+            None,
+        )
+        .await
+        .unwrap();
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(30),
+            "{:?}",
+            started.elapsed()
+        );
+        assert!(
+            post_marker.exists(),
+            "post still runs after a stopped pre step"
+        );
+        let outcomes = t_outcomes(&pool).await;
+        assert_eq!(outcomes.len(), 1, "{outcomes:?}");
+        assert!(!outcomes[0].0, "{outcomes:?}");
+        assert!(outcomes[0].1.contains("step `pre-0`"), "{outcomes:?}");
+        assert!(outcomes[0].1.contains("limit of 1s"), "{outcomes:?}");
+        let inflight: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(
+            crate::db::q(&pool, "SELECT COUNT(*) FROM run_inflight_jobs").into_owned(),
+        ))
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(inflight, 0, "the job slot is free afterwards");
+    }
+
+    /// SPEC-3.2.13, SPEC-3.7.2: a cancel ends a running `pre` step, and the
+    /// `post` that cancel causes to run is not ended by it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_cancel_ends_a_running_pre_step_but_not_the_post_it_triggers() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = paths_with_runtime(tmp.path());
+        let pool = crate::db::open_sqlite(&paths.state_db()).await.unwrap();
+        let post_marker = tmp.path().join("post-ran");
+        // `post` takes a second, so a cancel that reached it would stop it
+        // before the marker is written.
+        let raw = format!(
+            "name: t\ninput:\n  command:\n    run: printf '[{{}}]'\n    shell: sh\npre:\n  - run: sleep 300\n    shell: sh\nprompt:\n  run: echo hi\n  shell: sh\npost:\n  - run: sleep 1; touch '{}'\n    shell: sh\n",
+            post_marker.display()
+        );
+        let loaded = crate::action::validate_str(&raw, "<test>").unwrap();
+        let registry = RunRegistry::new();
+        let canceller = registry.clone();
+        tokio::spawn(async move {
+            // Wait until the run registered and its pre step is running.
+            for _ in 0..200 {
+                if !canceller.cancel_all().is_empty() {
+                    return;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+        });
+        let started = std::time::Instant::now();
+        let exit_code = run_action_inner(
+            &loaded,
+            &paths,
+            &pool,
+            Arc::new(SnippetRunner::new(None)),
+            Arc::new(ClaudeInvoker::new(Some("/nonexistent/claude-never-runs"))),
+            "test",
+            Some(&registry),
+            &KeyGate::new(),
+            &Limiter::new(1),
+            &crate::pause::PauseGate::never(),
+            &GatherGate::new(),
+            None,
+        )
+        .await
+        .unwrap();
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(30),
+            "{:?}",
+            started.elapsed()
+        );
+        assert_eq!(exit_code, crate::exit::CANCELLED);
+        assert!(
+            post_marker.exists(),
+            "the post a cancel triggers is not ended by it"
+        );
+    }
+
     /// SPEC-3.14.5: a scripted action's attempt (the other half of
     /// `ActionKind`, alongside `youtrack`) must get step data too, not only
     /// the native `youtrack` handler's attempts. Runs a real scripted job

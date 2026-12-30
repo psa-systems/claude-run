@@ -63,6 +63,7 @@ pub(super) const COMMON_KEYS: &[(&str, &str)] = &[
         "limits.review_timeout_seconds",
         "limit_review_timeout_seconds",
     ),
+    ("limits.step_timeout_seconds", "limit_step_timeout_seconds"),
     ("concurrency.max_parallel", "concurrency_max_parallel"),
     ("concurrency.key", "concurrency_key"),
     (
@@ -361,6 +362,7 @@ pub struct CommonForm {
     pub limit_max_issues_per_run: String,
     /// Timeout for the post-success review session; zero is rejected.
     pub limit_review_timeout_seconds: String,
+    pub limit_step_timeout_seconds: String,
     pub concurrency_max_parallel: String,
     /// Comma-separated job-field names composing the concurrency key.
     pub concurrency_key: String,
@@ -404,6 +406,7 @@ impl CommonForm {
             limit_budget_warn_fraction: p.get("limit_budget_warn_fraction"),
             limit_max_issues_per_run: p.get("limit_max_issues_per_run"),
             limit_review_timeout_seconds: p.get("limit_review_timeout_seconds"),
+            limit_step_timeout_seconds: p.get("limit_step_timeout_seconds"),
             concurrency_max_parallel: p.get("concurrency_max_parallel"),
             concurrency_key: p.get("concurrency_key"),
             concurrency_max_ci_in_flight_per_repo: p.get("concurrency_max_ci_in_flight_per_repo"),
@@ -456,6 +459,7 @@ impl CommonForm {
             limit_budget_warn_fraction: f(a.limits.budget_warn_fraction),
             limit_max_issues_per_run: n(a.limits.max_issues_per_run),
             limit_review_timeout_seconds: n(a.limits.review_timeout_seconds),
+            limit_step_timeout_seconds: n(a.limits.step_timeout_seconds),
             concurrency_max_parallel: a.concurrency.max_parallel.to_string(),
             concurrency_key: a.concurrency.key.join(", "),
             concurrency_max_ci_in_flight_per_repo: a
@@ -541,6 +545,13 @@ fn apply_common(map: &mut serde_yaml::Mapping, c: &CommonForm) -> Result<(), Str
             &c.limit_review_timeout_seconds,
         )? {
             Some(0) => return Err("Review timeout (seconds) must be at least 1".to_string()),
+            v => v,
+        },
+        step_timeout_seconds: match parse_opt_u32(
+            "Step timeout (seconds)",
+            &c.limit_step_timeout_seconds,
+        )? {
+            Some(0) => return Err("Step timeout (seconds) must be at least 1".to_string()),
             v => v,
         },
     };
