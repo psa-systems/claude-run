@@ -201,29 +201,27 @@ docker compose logs --follow    # watch the scheduler
 
 ## Rotating the secrets key
 
-A fresh instance generates a post-quantum `age` identity from the start; an instance carried forward from before that
-change keeps decrypting its existing secrets under the legacy X25519 identity until you rotate. The Secrets page
-(`/secrets`) shows a persistent notice while that legacy key is active, with the steps below built into it:
+claude-run 0.46.0 removed X25519 secrets keys. A fresh instance has always generated a post-quantum `age` identity, so
+this section only matters for an instance carried forward from before that change. If 0.46.0 or later refuses to
+start with an error that the secrets key is an X25519 identity, or that secrets are stored only under the old key, do
+this:
 
-1. Click **Generate replacement key**. The new key's secret value is shown exactly once, in the page response itself
-   (never written to a log or the database); copy it immediately, since a reload of the page never shows it again.
-2. Paste that same value into the **Complete rotation** form and submit it. The rotation refuses a value that does not
-   match the key just generated, so pasting the wrong line (or an old one from a previous attempt) is a safe no-op: the
-   legacy key stays active and nothing changes on disk or in the store.
-3. On success, every secret is decrypted under the old key, re-encrypted and verified under the new one, and the active
-   key marker switches, all as one step: encryption and decryption for every action from this point use the new key.
-   The new key file lands at `secrets.key`'s own directory, as `secrets-pq.key`; back it up the same way as the
-   original key (see **Secrets** above), since the container's config directory must persist across restarts for
-   either file to survive one.
-4. The page keeps a reminder that old ciphertext remains until you run the separate **Clear old ciphertext** action.
-   Nothing reads the old column once the switch above has happened, so this step is cleanup, not a requirement for the
-   new key to work. The old key FILE is never deleted by claude-run, by this step or any other; remove it by hand once
-   you are satisfied the rotation is correct. The reminder only ever appears after step 3's switch; a fresh instance
-   that has never rotated has no old ciphertext to clear, so it never shows.
+1. Go back to the latest 0.45.x release and start it. Its Secrets page (`/secrets`) shows a notice while the X25519
+   key is active.
+2. Click **Generate replacement key**. The new key's secret value is shown exactly once, in the page response itself
+   (never written to a log or the database); copy it immediately, since a reload never shows it again.
+3. Paste that same value into the **Complete rotation** form and submit it. A value that does not match the key just
+   generated is refused and changes nothing. On success, every secret is re-encrypted and verified under the new key,
+   and the new key lands beside `secrets.key` as `secrets-pq.key`. Back it up the same way as the original key (see
+   **Secrets** above).
+4. Upgrade to 0.46.0 or later. It starts normally once every secret has post-quantum ciphertext.
 
-A forced failure partway through (a secret that fails to decrypt, re-encrypt, or verify under the new key) leaves the
-legacy key active and names the secret and the cause, both on the page and in the daemon's log, rather than switching
-to a partially-migrated state.
+If the error says no secret is stored, skip all of that: delete the key file it names and start again, and a
+post-quantum key is generated in its place.
+
+After the upgrade, the Secrets page keeps a **Clear old ciphertext** action while any secret still carries its old
+X25519 copy. claude-run never reads that copy, so clearing it is cleanup. The old key file is never read or deleted by
+claude-run; the page names its path, and you may remove it by hand.
 
 ## Upgrading across edited migration files
 
