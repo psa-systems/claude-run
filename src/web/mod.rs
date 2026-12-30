@@ -863,7 +863,7 @@ async fn enriched_actions(
             synthetic_action_view(pool, webhooks::WEBHOOK_MINT_ACTION, providers.clone()).await?,
         );
         // SPEC-3.5.1, SPEC-3.3.14: automerge rides the same listener but has
-        // its own pause, so it gets its own row and Pause button (CLAUDE-696).
+        // its own pause, so it gets its own row and Pause button.
         out.push(synthetic_action_view(pool, webhooks::AUTOMERGE_ACTION, providers).await?);
     }
     // The same treatment for the `/claude` comment listener, so both
