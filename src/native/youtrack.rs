@@ -15465,11 +15465,11 @@ mod tests {
                 ),
         );
         let backend = CliBackend::new(runner.clone()).with_git_retry_waits([Duration::ZERO; 3]);
-        let res = with_check_command_env(&script_str, || {
+        let res = with_check_command(&script_str, |source| {
             finalize(
                 &backend,
                 &backend,
-                &src(),
+                source,
                 &job(),
                 dir.path(),
                 &ok_result(),
@@ -15622,11 +15622,11 @@ mod tests {
                 seen.push((s.kind.as_str().to_string(), commented));
             }
         };
-        let res = with_check_command_env(&script_str, || {
+        let res = with_check_command(&script_str, |source| {
             finalize_with_steps(
                 &backend,
                 &backend,
-                &src(),
+                source,
                 &job(),
                 dir.path(),
                 &ok_result(),
@@ -15769,11 +15769,11 @@ mod tests {
                 ),
         );
         let backend = CliBackend::new(runner.clone()).with_git_retry_waits([Duration::ZERO; 3]);
-        let res = with_check_command_env(&script_str, || {
+        let res = with_check_command(&script_str, |source| {
             finalize(
                 &backend,
                 &backend,
-                &src(),
+                source,
                 &job(),
                 dir.path(),
                 &ok_result(),
@@ -16439,19 +16439,58 @@ mod tests {
         );
     }
 
-    /// SPEC-3.3.37: run `f` with `CLAUDE_RUN_CHECK_COMMAND` set to `cmd`, so a
-    /// test exercises the real `resolve_check_command` env lookup against a
-    /// stub script instead of a task runner. Serialized against other env
-    /// mutators via `path_env_lock` and restored afterward.
-    fn with_check_command_env<T>(cmd: &str, f: impl FnOnce() -> T) -> T {
-        let _guard = crate::testutil::path_env_lock();
-        let prev = std::env::var("CLAUDE_RUN_CHECK_COMMAND").ok();
-        std::env::set_var("CLAUDE_RUN_CHECK_COMMAND", cmd);
-        let result = f();
-        match prev {
-            Some(v) => std::env::set_var("CLAUDE_RUN_CHECK_COMMAND", v),
-            None => std::env::remove_var("CLAUDE_RUN_CHECK_COMMAND"),
+    /// No test may set the shared default check-command variable: the
+    /// finalize tests read it without a lock, and any one that ran while it was
+    /// set ran another test's script as its gate (see [`with_check_command`]).
+    /// Scans the crate's sources; the needle is built so this test does not
+    /// match itself.
+    #[test]
+    fn no_test_sets_the_shared_default_check_command_variable() {
+        let needle = format!("set_var(\"{}\"", crate::action::CHECK_COMMAND_DEFAULT_ENV);
+        let mut offenders = Vec::new();
+        let mut dirs = vec![std::path::PathBuf::from(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/src"
+        ))];
+        while let Some(dir) = dirs.pop() {
+            for entry in std::fs::read_dir(&dir).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    dirs.push(path);
+                } else if path.extension().is_some_and(|e| e == "rs")
+                    && std::fs::read_to_string(&path).unwrap().contains(&needle)
+                {
+                    offenders.push(path.display().to_string());
+                }
+            }
         }
+        assert!(
+            offenders.is_empty(),
+            "use with_check_command instead of setting the shared variable: {offenders:?}"
+        );
+    }
+
+    /// SPEC-3.3.37: run `f` with a source whose check command is `cmd`, so a
+    /// test exercises the real `resolve_check_command` env lookup against a
+    /// stub script instead of a task runner.
+    ///
+    /// The command goes in a variable named for this call only, which the
+    /// source's `check_command_env` points at. It must never be the shared
+    /// default `CLAUDE_RUN_CHECK_COMMAND`: every other finalize test reads
+    /// that one without a lock, and one that ran while it was set would run
+    /// this test's script as its own gate and finalize as Failed.
+    fn with_check_command<T>(cmd: &str, f: impl FnOnce(&YoutrackSource) -> T) -> T {
+        static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let var = format!(
+            "CLAUDE_RUN_TEST_CHECK_COMMAND_{}",
+            SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        );
+        let mut source = src();
+        source.check_command_env = Some(var.clone());
+        let _guard = crate::testutil::path_env_lock();
+        std::env::set_var(&var, cmd);
+        let result = f(&source);
+        std::env::remove_var(&var);
         result
     }
 

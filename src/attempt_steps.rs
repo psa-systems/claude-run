@@ -341,6 +341,24 @@ fn span_registry() -> &'static SpanRegistry {
     R.get_or_init(Default::default)
 }
 
+/// The registry key for job `key`. In production that is the job key: one
+/// process never runs two jobs for the same issue at once. Every stash is
+/// drained by the same synchronous `finalize` call that made it, on the same
+/// thread. Tests break the first assumption, since nearly every finalize test
+/// uses the same job key and libtest runs them in parallel; one test could
+/// drain another's spans. So in test builds the key also names the thread,
+/// which libtest gives each test to itself.
+fn registry_key(key: &str) -> String {
+    #[cfg(test)]
+    {
+        format!("{key}@{:?}", std::thread::current().id())
+    }
+    #[cfg(not(test))]
+    {
+        key.to_string()
+    }
+}
+
 /// Stash finished steps under the job key. Only the final-push conflict
 /// resolver uses this: it runs inside a provider call with no `finalize` sink
 /// or recorder in reach, so the caller of that call drains it with
@@ -349,7 +367,7 @@ pub fn stash_step_spans(key: &str, spans: Vec<StepSpan>) {
     span_registry()
         .lock()
         .unwrap_or_else(|p| p.into_inner())
-        .entry(key.to_string())
+        .entry(registry_key(key))
         .or_default()
         .extend(spans);
 }
@@ -361,7 +379,7 @@ pub fn drain_stashed_spans(key: &str, steps: StepSink<'_>) -> Option<DateTime<Ut
     let spans = span_registry()
         .lock()
         .unwrap_or_else(|p| p.into_inner())
-        .remove(key)
+        .remove(&registry_key(key))
         .unwrap_or_default();
     let latest = spans.iter().map(|s| s.end).max();
     if !spans.is_empty() {
@@ -1409,6 +1427,34 @@ mod tests {
     /// SPEC-3.14.4: a `conflict_resolution` span stashed by the
     /// resolver and the gate span after it reach the sink in order, and the
     /// latest end is returned so the caller's next step starts after them.
+    /// Spans another test stashed under the same job key, on its own
+    /// thread, are never drained by this one (see [`registry_key`]): the
+    /// cross-test leak that made finalize tests sharing `MX-16` flaky.
+    #[test]
+    fn spans_stashed_on_another_thread_are_not_drained_here() {
+        let span = StepSpan {
+            kind: StepKind::Gate,
+            label: "gate".to_string(),
+            start: at(0),
+            end: at(1),
+            ok: true,
+            detail: None,
+        };
+        let other = span.clone();
+        std::thread::spawn(move || stash_step_spans("T-SHARED", vec![other]))
+            .join()
+            .unwrap();
+        let drained = std::cell::RefCell::new(Vec::new());
+        assert_eq!(
+            drain_stashed_spans("T-SHARED", &|s| drained.borrow_mut().extend(s)),
+            None
+        );
+        assert!(drained.borrow().is_empty());
+        stash_step_spans("T-SHARED", vec![span]);
+        assert!(drain_stashed_spans("T-SHARED", &|s| drained.borrow_mut().extend(s)).is_some());
+        assert_eq!(drained.borrow().len(), 1);
+    }
+
     #[test]
     fn stashed_conflict_resolution_and_gate_spans_drain_in_order() {
         let span = |kind, label: &str, start, end| StepSpan {
