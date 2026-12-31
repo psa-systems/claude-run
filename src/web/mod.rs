@@ -4227,6 +4227,9 @@ struct YoutrackEditForm {
     /// Timeout for the post-success review session. Blank
     /// falls back to the runner default (1800s); zero is rejected.
     limit_review_timeout_seconds: String,
+    /// SPEC-3.1.6: each script step's limit. Blank falls back to 600s; zero
+    /// is rejected.
+    limit_step_timeout_seconds: String,
     /// Per-run parallelism cap (number-as-text, like the `limit_*` fields).
     concurrency_max_parallel: String,
     /// Per-repo cap on runner PRs with CI pending; `0` disables.
@@ -4502,6 +4505,7 @@ fn action_to_youtrack_form(a: &Action) -> Option<YoutrackEditForm> {
         limit_budget_warn_fraction: f(a.limits.budget_warn_fraction),
         limit_max_issues_per_run: n(a.limits.max_issues_per_run),
         limit_review_timeout_seconds: n(a.limits.review_timeout_seconds),
+        limit_step_timeout_seconds: n(a.limits.step_timeout_seconds),
         concurrency_max_parallel: a.concurrency.max_parallel.to_string(),
         concurrency_max_ci_in_flight_per_repo: a.concurrency.max_ci_in_flight_per_repo.to_string(),
         concurrency_key: a.concurrency.key.join(", "),
@@ -4844,6 +4848,13 @@ fn youtrack_form_to_yaml(
             &form.limit_review_timeout_seconds,
         )? {
             Some(0) => return Err("Review timeout (seconds) must be at least 1".to_string()),
+            v => v,
+        },
+        step_timeout_seconds: match pu32(
+            "Step timeout (seconds)",
+            &form.limit_step_timeout_seconds,
+        )? {
+            Some(0) => return Err("Step timeout (seconds) must be at least 1".to_string()),
             v => v,
         },
     };

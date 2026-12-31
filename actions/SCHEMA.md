@@ -84,6 +84,7 @@ limits: # optional per-action overrides of the built-in defaults
   max_runs_per_day: 20
   claude_timeout_seconds: 600
   review_timeout_seconds: 1800
+  step_timeout_seconds: 600 # each script step (input.command, filter, pre, prompt, post)
   daily_budget_usd: 5.00
   run_budget_usd: 5.00 # spend ceiling for ONE run; unset = daily_budget_usd
   budget_warn_fraction: 0.8 # warn once at this fraction of run_budget_usd
@@ -989,6 +990,7 @@ Per-action overrides for the runner-wide defaults. Any subset of:
 | `max_runs_per_day`       | `20`                             |
 | `claude_timeout_seconds` | `600`                            |
 | `review_timeout_seconds` | `1800`                           |
+| `step_timeout_seconds`   | `600`                            |
 | `daily_budget_usd`       | `5.00`                           |
 | `run_budget_usd`         | the effective `daily_budget_usd` |
 | `budget_warn_fraction`   | `0.80`                           |
@@ -1365,6 +1367,16 @@ the same run.
 `input.command`, `filter`, `pre`, `prompt`, and `post` snippets run with the interpreter declared by the field's `shell`
 (see [Script fields: `run` / `shell`](#script-fields-run--shell)), defaulting to Nushell. The runner writes the code to
 a file and executes `<interpreter> <file>`.
+
+Each step runs in its own process group under `limits.step_timeout_seconds` (default `600`, rejected at load if set to
+`0`), counted per step (SPEC-3.2.13). A step that reaches its limit, or that a cancel reaches while it runs, has its whole
+group sent SIGTERM and, after a short grace period, SIGKILL, the same teardown the `claude` child gets. It then fails
+with exit code `124` (the limit) or `130` (a cancel) and an error that names the step, the cause, and the last 20 lines of
+its secret-scrubbed stdout and stderr. A stopped `pre` or `prompt` step fails the job and `post` still runs; a stopped
+`filter` fails the job instead of counting as filtered out; a stopped `input.command` fails the run's gather. The `post`
+step a cancel causes to run is never ended by that cancel, only by its own limit. A step that exits but leaves a
+background process holding its output open is still bounded by the limit. A step that ends within its limit behaves as
+before.
 
 Bindings available to snippets (the `$`-prefixed nu names below; under a non-nu `shell` the same names are environment
 variables holding compact JSON):

@@ -1048,6 +1048,10 @@ mod tests {
                 tmp.path(),
                 "t",
                 Some("bash"),
+                crate::snippet::StepLimit {
+                    timeout: std::time::Duration::from_secs(60),
+                    cancel: None,
+                },
             )
             .unwrap();
         assert_eq!(out.stdout.trim(), "here 9 [REDACTED]");
