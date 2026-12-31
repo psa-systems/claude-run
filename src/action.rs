@@ -2772,6 +2772,88 @@ native:
         ]
     }
 
+    /// Run the example's real `pre` step against a page served locally, with
+    /// `$job` and `$workdir` bound as the runner binds them, and return the
+    /// saved `post.html` (or the step's stderr when it fails).
+    fn run_blog_newsletter_pre(page: String) -> std::result::Result<String, String> {
+        let action = validate_str(BLOG_NEWSLETTER, "t").unwrap().action;
+        let pre = action.pre[0].code().to_string();
+        let dir = tempfile::tempdir().unwrap();
+        let url = serve_feed(std::sync::Arc::new(std::sync::Mutex::new(page)));
+        let job = dir.path().join("job.json");
+        std::fs::write(&job, serde_json::json!({ "link": url }).to_string()).unwrap();
+        let script = dir.path().join("pre.nu");
+        std::fs::write(
+            &script,
+            format!(
+                "let job = (open --raw '{}' | from json)\nlet workdir = '{}'\n{pre}",
+                job.display(),
+                dir.path().display()
+            ),
+        )
+        .unwrap();
+        let out = std::process::Command::new("nu")
+            .arg(&script)
+            .envs(blog_newsletter_env(
+                "https://blog.test/feed.xml",
+                "https://news.test",
+            ))
+            .output()
+            .unwrap();
+        if !out.status.success() {
+            return Err(String::from_utf8_lossy(&out.stderr).into_owned());
+        }
+        Ok(std::fs::read_to_string(dir.path().join("post.html")).unwrap())
+    }
+
+    /// A page with every tag the `pre` step drops, plus `filler` bytes of
+    /// plain article text in the middle.
+    fn newsletter_page(filler: usize) -> String {
+        format!(
+            "<html><head><style>p {{ color: red }}</style><script src=\"a.js\"></script>\
+             <SCRIPT type=\"module\">let x = '</div>';</SCRIPT></head><body>\
+             <!-- a\ncomment --><article><p>Keep this.</p>{}\
+             <svg viewBox=\"0 0 1 1\"><path d=\"M0\"/></svg>\
+             <noscript>no js</noscript><template><p>t</p></template>\
+             <p>Scripted words stay.</p></article></body></html>",
+            "a".repeat(filler)
+        )
+    }
+
+    /// A post page of 4 MB passes the `pre` step with its scripts, styles,
+    /// svg, noscript, template and comments removed (one back-referencing
+    /// expression used to stop nu with `BacktrackLimitExceeded` from about
+    /// 900 KB), and a small page gives the same result as before.
+    #[test]
+    fn blog_newsletter_pre_strips_tags_from_small_and_4_mb_pages() {
+        if !nu_available() {
+            return;
+        }
+        let small = run_blog_newsletter_pre(newsletter_page(10)).unwrap();
+        assert_eq!(
+            small,
+            format!(
+                "<html><head></head><body><article><p>Keep this.</p>{}\
+                 <p>Scripted words stay.</p></article></body></html>",
+                "a".repeat(10)
+            )
+        );
+        let large = run_blog_newsletter_pre(newsletter_page(4 * 1024 * 1024))
+            .unwrap_or_else(|e| panic!("a 4 MB page must pass the pre step: {e}"));
+        for gone in [
+            "<script",
+            "<SCRIPT",
+            "<style",
+            "<svg",
+            "<noscript",
+            "<template",
+            "<!--",
+        ] {
+            assert!(!large.contains(gone), "{gone} survived");
+        }
+        assert!(large.contains("<p>Keep this.</p>") && large.contains("Scripted words stay."));
+    }
+
     /// The first run only seeds the seen file; later runs yield each new guid
     /// once, oldest first, and a guid the post step recorded never comes back.
     /// Runs the real `input.command` through `nu`.
