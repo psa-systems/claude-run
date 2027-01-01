@@ -2798,6 +2798,55 @@ impl Forge for CliBackend {
         Ok(response.pull_requests)
     }
 
+    fn pr_detail(&self, host: &str, repo: &str, pr_number: u64) -> Result<super::ForgePrDetail> {
+        let num = pr_number.to_string();
+        let args = [
+            "--host", host, "pr", "view", &num, "--repo", repo, "--json",
+        ];
+        let out = self.run_fj_read(None, &args, &self.fj_envs())?;
+        let stdout = Self::checked(&self.fj, out, &args)?;
+        #[derive(Deserialize)]
+        struct View {
+            number: u64,
+            #[serde(default)]
+            title: String,
+            #[serde(default)]
+            body: String,
+            #[serde(default)]
+            state: String,
+            #[serde(default)]
+            merged: bool,
+            // The actual branch name; `head_ref` in this command's JSON is the
+            // synthetic `refs/pull/<n>/head` ref, not a branch.
+            #[serde(default)]
+            head_branch: Option<String>,
+            #[serde(default)]
+            base_ref: String,
+            #[serde(default)]
+            html_url: String,
+        }
+        let view: View = Self::parse_json(&self.fj, "fj pr view --json", &stdout)?;
+        Ok(super::ForgePrDetail {
+            number: view.number,
+            title: view.title,
+            body: view.body,
+            state: view.state.to_lowercase(),
+            merged: view.merged,
+            head_ref: view.head_branch.unwrap_or_default(),
+            base_ref: view.base_ref,
+            html_url: view.html_url,
+        })
+    }
+
+    fn pr_diff(&self, host: &str, repo: &str, pr_number: u64) -> Result<String> {
+        let num = pr_number.to_string();
+        let args = [
+            "--host", host, "pr", "view", &num, "--repo", repo, "diff",
+        ];
+        let out = self.run_fj_read(None, &args, &self.fj_envs())?;
+        Self::checked(&self.fj, out, &args)
+    }
+
     fn pr_ci_state(&self, host: &str, repo: &str, pr_number: u64) -> Result<String> {
         // Combined CI status is one field of the full status snapshot.
         Ok(self.pr_status(host, repo, pr_number)?.state)
