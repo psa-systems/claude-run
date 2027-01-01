@@ -7042,6 +7042,93 @@ mod tests {
         assert_eq!(prs[0].draft, Some(true));
     }
 
+    /// `pr view`'s JSON reports the real branch name in `head_branch`, not
+    /// in `head_ref` (the synthetic `refs/pull/<n>/head`); `pr_detail` must
+    /// read the former into `ForgePrDetail.head_ref`.
+    #[test]
+    fn pr_detail_maps_head_branch_to_head_ref_and_lowercases_state() {
+        let json = r#"{"number":7,"title":"Add feature","body":"desc","state":"CLOSED","merged":true,"head_ref":"refs/pull/7/head","head_branch":"feature","base_ref":"main","html_url":"https://dev.example.org/contoso/claude-run/pulls/7"}"#;
+        let b = backend(StubRunner::new().ok(
+            "fj",
+            &[
+                "--host",
+                "dev.example.org",
+                "pr",
+                "view",
+                "7",
+                "--repo",
+                "contoso/claude-run",
+                "--json",
+            ],
+            json,
+        ));
+        let detail = b
+            .pr_detail("dev.example.org", "contoso/claude-run", 7)
+            .unwrap();
+        assert_eq!(detail.number, 7);
+        assert_eq!(detail.title, "Add feature");
+        assert_eq!(detail.body, "desc");
+        assert_eq!(detail.state, "closed");
+        assert!(detail.merged);
+        assert_eq!(detail.head_ref, "feature");
+        assert_eq!(detail.base_ref, "main");
+        assert_eq!(
+            detail.html_url,
+            "https://dev.example.org/contoso/claude-run/pulls/7"
+        );
+    }
+
+    /// A PR closed without merging reports `merged: false` and an
+    /// unmerged state; `head_branch` absent (the branch was deleted) maps to
+    /// an empty `head_ref`, not a missing field error.
+    #[test]
+    fn pr_detail_handles_an_unmerged_close_with_no_head_branch() {
+        let json = r#"{"number":9,"title":"Drop it","body":"","state":"closed","merged":false,"base_ref":"main","html_url":"https://dev.example.org/contoso/claude-run/pulls/9"}"#;
+        let b = backend(StubRunner::new().ok(
+            "fj",
+            &[
+                "--host",
+                "dev.example.org",
+                "pr",
+                "view",
+                "9",
+                "--repo",
+                "contoso/claude-run",
+                "--json",
+            ],
+            json,
+        ));
+        let detail = b
+            .pr_detail("dev.example.org", "contoso/claude-run", 9)
+            .unwrap();
+        assert!(!detail.merged);
+        assert_eq!(detail.state, "closed");
+        assert_eq!(detail.head_ref, "");
+    }
+
+    #[test]
+    fn pr_diff_returns_the_raw_diff_text() {
+        let diff = "diff --git a/f b/f\n+added\n";
+        let b = backend(StubRunner::new().ok(
+            "fj",
+            &[
+                "--host",
+                "dev.example.org",
+                "pr",
+                "view",
+                "7",
+                "--repo",
+                "contoso/claude-run",
+                "diff",
+            ],
+            diff,
+        ));
+        let out = b
+            .pr_diff("dev.example.org", "contoso/claude-run", 7)
+            .unwrap();
+        assert_eq!(out, diff);
+    }
+
     #[test]
     fn default_fj_read_retry_waits_are_0s_2s_5s() {
         assert_eq!(

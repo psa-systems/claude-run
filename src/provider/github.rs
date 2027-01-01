@@ -4270,6 +4270,55 @@ mod tests {
     }
 
     #[test]
+    fn pr_detail_parses_gh_json_and_lowercases_state() {
+        let json = r#"{"number":7,"title":"Add feature","body":"desc","state":"MERGED","merged":true,"headRefName":"feature","baseRefName":"main","url":"https://github.com/octo/widget/pull/7"}"#;
+        let runner = Arc::new(StubRunner::new().ok(
+            "gh",
+            &[
+                "pr",
+                "view",
+                "7",
+                "--repo",
+                "octo/widget",
+                "--json",
+                "number,title,body,state,merged,headRefName,baseRefName,url",
+            ],
+            json,
+        ));
+        let forge = GithubForge::new(
+            runner,
+            "https://api.githubcopilot.com/mcp/".into(),
+            Some("ghp_secret".into()),
+        );
+        let detail = forge.pr_detail("github.com", "octo/widget", 7).unwrap();
+        assert_eq!(detail.number, 7);
+        assert_eq!(detail.title, "Add feature");
+        assert_eq!(detail.body, "desc");
+        assert_eq!(detail.state, "merged");
+        assert!(detail.merged);
+        assert_eq!(detail.head_ref, "feature");
+        assert_eq!(detail.base_ref, "main");
+        assert_eq!(detail.html_url, "https://github.com/octo/widget/pull/7");
+    }
+
+    #[test]
+    fn pr_diff_returns_the_raw_diff_text() {
+        let diff = "diff --git a/f b/f\n+added\n";
+        let runner = Arc::new(StubRunner::new().ok(
+            "gh",
+            &["pr", "diff", "7", "--repo", "octo/widget"],
+            diff,
+        ));
+        let forge = GithubForge::new(
+            runner,
+            "https://api.githubcopilot.com/mcp/".into(),
+            Some("ghp_secret".into()),
+        );
+        let out = forge.pr_diff("github.com", "octo/widget", 7).unwrap();
+        assert_eq!(out, diff);
+    }
+
+    #[test]
     fn list_open_prs_passes_the_token_as_gh_token() {
         let runner = Arc::new(StubRunner::new().ok("gh", &list_open_prs_args("octo/widget"), "[]"));
         let forge = GithubForge::new(
