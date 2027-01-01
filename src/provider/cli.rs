@@ -2800,9 +2800,7 @@ impl Forge for CliBackend {
 
     fn pr_detail(&self, host: &str, repo: &str, pr_number: u64) -> Result<super::ForgePrDetail> {
         let num = pr_number.to_string();
-        let args = [
-            "--host", host, "pr", "view", &num, "--repo", repo, "--json",
-        ];
+        let args = ["--host", host, "pr", "view", &num, "--repo", repo, "--json"];
         let out = self.run_fj_read(None, &args, &self.fj_envs())?;
         let stdout = Self::checked(&self.fj, out, &args)?;
         #[derive(Deserialize)]
@@ -2840,9 +2838,7 @@ impl Forge for CliBackend {
 
     fn pr_diff(&self, host: &str, repo: &str, pr_number: u64) -> Result<String> {
         let num = pr_number.to_string();
-        let args = [
-            "--host", host, "pr", "view", &num, "--repo", repo, "diff",
-        ];
+        let args = ["--host", host, "pr", "view", &num, "--repo", repo, "diff"];
         let out = self.run_fj_read(None, &args, &self.fj_envs())?;
         Self::checked(&self.fj, out, &args)
     }

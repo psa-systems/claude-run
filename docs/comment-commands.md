@@ -4,9 +4,12 @@
 
 A second inbound listener turns a `/claude <instruction>` comment on a Forgejo thread into work. The endpoint is
 `POST /webhooks/forgejo/comment/<source>`, served alongside (and independently of) the CI-failure webhook above. It has
-two routes, chosen by whether the comment's thread is a pull request:
+three routes, chosen by whether the comment's thread is a pull request and, for a pull request, whether it is still
+open:
 
-- **Pull request:** a bounded Claude run against that PR's head branch, pushed back to the branch.
+- **Open pull request:** a bounded Claude run against that PR's head branch, pushed back to the branch.
+- **Closed or merged pull request:** a read-only, bounded Claude run against the PR's BASE branch (the head branch may
+  no longer exist); it never commits, pushes, or opens a PR, and may only create tracker issues.
 - **Plain issue:** an issue has no head branch to clone or push, so nothing runs here. The command mints a
   YouTrack issue carrying the instruction and a link back to the Forgejo issue, queued for the agent.
 
@@ -76,6 +79,27 @@ clone, or whose measured diff exceeds the source's `max_files` / `max_lines`, is
 pushed. A failure anywhere in the gate (for example an unreadable checkout) is reported as a failure, never as "no
 changes". Within the caps the runner pushes the branch. A PR comment is posted on EVERY outcome path: pushed, push
 failed, no changes, unresolved conflicts, too big, agent error, and measurement error.
+
+**Execution on a closed or merged pull request** (`SPEC-3.6.8`) never refuses the command for the PR's state: merged
+and unmerged closes are both served. The run shallow-clones the PR's BASE branch, never its head branch (which may
+no longer exist once the PR is closed), and reads the PR's diff once. Claude receives the human's instruction
+verbatim, exactly as the open-PR route writes it (`SPEC-4.4.35`), plus a second, clearly marked DATA block carrying
+the PR's title, description, diff, and merged-or-not state; that block is never read as an instruction, whatever text
+it contains. The prompt forbids editing, staging, committing, or running `git add` / `git commit` / `git push`: a
+request that needs a file change to satisfy is answered `**No.**` naming that reason, never attempted. The only write
+the agent may make is a YouTrack issue create, restricted to the SAME project a plain-issue command on that
+repository would mint into (`SPEC-4.4.36`'s routing: the `[mint]` `repo_project_map` override, then the VCS-integration
+inverse map, then `fallback_project`), linked back to the PR the same way an open-PR-adjacent create is
+(`SPEC-3.3.5`: `relates to` / `depends on` / `is required for`, never a subtask). The agent may set neither `State`
+nor the `AI Agent` field on an issue it creates; after the session ends the runner validates each claimed key (it
+exists, it is in the allowed project, and its description or comments carry a back link to the PR) before setting
+`State` to `[mint].target_state` and then `[mint].ai_agent_field` to `[mint].queued_value`, in that order, the same
+two-step sequencing the plain-issue mint uses. The reply names every key the run actually queued, or states that none
+was created; a key that failed validation or whose queue write failed is named as a failure in the reply and is never
+read as success. Every other comment-command rule (authorization, dedupe, caps, the one-job-per-thread gate, reply
+format) applies unchanged. A SYNTHETIC command (the runner's own automerge conflict-auto-resolve dispatch) on a
+closed PR is the one exception to "always served": it runs no `claude` session, posts no reply, and is logged at
+`info`, since a closed PR has nothing left for that dispatch to resolve.
 
 **Execution on a plain issue** clones nothing, starts no agent session, and pushes nothing. It resolves
 the repo's YouTrack project through the SAME routing the CI-failure mint uses (the `[mint]` `repo_project_map`
