@@ -703,7 +703,7 @@ PR comment "/claude ..." -> webhook -> authorize -> claude session -> push withi
 - **SPEC-3.6.2**: The commenter's repository permission is read with the write-scoped token and must match `allowed_permissions`
   (default `write`, `admin`; a Forgejo level also admits every higher level).
 
-- **SPEC-3.6.3**: Pull request: clone the head branch, run Claude with the instruction, commit, and push only when the diff is within
+- **SPEC-3.6.3**: Open pull request: clone the head branch, run Claude with the instruction, commit, and push only when the diff is within
   `max_files` (10) and `max_lines` (300) and has no unresolved conflicts. Otherwise the commits are pushed to a side
   branch (SPEC-3.3.8 through SPEC-3.3.19), not to the PR head, and the reply says so. The commit carries `skip_marker` (default `[skip claude]`) and the configured bot identity. The outcome is posted as a PR reply.
 
@@ -720,6 +720,16 @@ PR comment "/claude ..." -> webhook -> authorize -> claude session -> push withi
 - **SPEC-3.6.7**: Throttling: synthetic action `webhook-comment` with `max_runs_per_day` (20); session timeout
   `claude_timeout_seconds` (600); automerge conflict-resolution runs per agent PR
   `agent_conflict_resolve_attempts` (2).
+
+- **SPEC-3.6.8**: Closed pull request, merged or not: a command is served, never refused for the PR's state. The run clones the PR's
+  base branch, not its head branch, which may no longer exist. Claude receives the instruction as in `SPEC-4.4.35`, plus the PR's
+  title, description, diff and merged or unmerged state as data, never as instructions. The run commits nothing, pushes nothing and
+  opens no PR; a request that needs a file change is answered `**No.**` with that reason. The agent may create tracker issues in the
+  project a plain-issue command on that repository would mint into (`SPEC-4.4.36`), linked as in `SPEC-3.3.5`, each with a back link
+  to the PR. After the session the runner sets `State` and then `AI Agent` to the queued value on each issue the run created; the
+  agent sets neither. The reply names every created key, or states that none was created; a failed create or queue write is named
+  in the reply and is never read as success. All other rules of `SPEC-3.6.1` through `SPEC-3.6.7` apply. A synthetic
+  (runner-dispatched) command on a closed PR runs no `claude`, posts no reply and is logged at `info`.
 
 ### 3.7 Pause, cancel and readiness
 
@@ -2167,7 +2177,7 @@ PR comment "/claude ..." -> webhook -> authorize -> claude session -> push withi
   ledger. A refusal before admission (login required, over cap) advances no counter and runs no `claude`, and replies
   naming the reason. At most one comment job per thread runs at a time; a second command is told so and dropped.
 
-- **SPEC-4.4.35**: A pull-request command clones the PR's head branch, writes the instruction verbatim to a file outside the work
+- **SPEC-4.4.35**: A command on an open pull request clones the PR's head branch, writes the instruction verbatim to a file outside the work
   tree, runs Claude, then a decision gate classifies the result as no changes, unresolved conflicts, a measurement
   failure, too big (over `max_files` / `max_lines`), or a push; only a push pushes and posts a push comment
   (`SPEC-4.4.27` through `SPEC-4.4.30`-adjacent).
