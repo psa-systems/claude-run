@@ -5,7 +5,7 @@
 # the CLAUDE.md guard, the secrets scan and spelling. A pull request whose base is
 # `main` and a push to `main` add the build, the unit tests on SQLite and
 # PostgreSQL and a not-pushed image compile. No other branch starts a workflow
-# (SPEC-11.3.2). Image publication is `build-image.yml`, not a check (SPEC-11.3.5).
+# (SPEC-11.3.2). Image publication is `build-oci-image.yml`, not a check (SPEC-11.3.5).
 #
 # Mirrors the local `just check` recipe (the `claude-md` job is its
 # `check-claude-md` step). This stays a standalone workflow rather
@@ -325,7 +325,7 @@ jobs:
 
   image:
     # Full checks only (SPEC-11.3.4): compiles the builder stage and pushes
-    # nothing; publication is build-image.yml. `classify-diff` decides the skip
+    # nothing; publication is build-oci-image.yml. `classify-diff` decides the skip
     # (SPEC-11.3.7), via the `changes` job.
     # SPEC-11.2.6, PSTD-1.1.9: also skipped for a `specification` head branch.
     # PSTD-1.1.14: also skipped on a title/label-only re-run.
