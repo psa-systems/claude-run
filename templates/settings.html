@@ -49,7 +49,7 @@
   again here. Saving applies to the next invocation, with no restart.</span>
 
   {% if let Some(e) = auth.error %}
-  <div class="card" style="border-color: var(--bad); margin: 12px 0;">{{ crate::web::shell::icon("failure")|safe }} 
+  <div class="card error-card" role="alert" style="border-color: var(--bad); margin: 12px 0;">{{ crate::web::shell::icon("failure")|safe }}
     <strong style="color: var(--bad);">Not saved:</strong> {{ e }}
   </div>
   {% endif %}
@@ -82,7 +82,7 @@
       <li>Copy the code it shows and paste it here.</li>
     </ol>
     {% if let Some(e) = auth.login_error %}
-    <div class="card" style="border-color: var(--bad); margin: 8px 0;">{{ crate::web::shell::icon("failure")|safe }} 
+    <div class="card error-card" role="alert" style="border-color: var(--bad); margin: 8px 0;">{{ crate::web::shell::icon("failure")|safe }}
       <strong style="color: var(--bad);">{{ e }}</strong>
     </div>
     {% endif %}
@@ -100,7 +100,7 @@
   this page: you get an authorization link, approve it, and paste the code back). Or store an API
   key instead, which is the right credential for API-billed deployments.</span>
   {% if let Some(e) = auth.login_error %}
-  <div class="card" style="border-color: var(--bad); margin: 8px 0;">{{ crate::web::shell::icon("failure")|safe }} 
+  <div class="card error-card" role="alert" style="border-color: var(--bad); margin: 8px 0;">{{ crate::web::shell::icon("failure")|safe }}
     <strong style="color: var(--bad);">{{ e }}</strong>
   </div>
   {% endif %}
@@ -194,7 +194,7 @@
 <div class="card yt-form" style="margin-bottom: 16px;" id="section-email">
   <h3>Email (SMTP) <span class="badge neutral">{{ crate::web::shell::badge_icon("neutral")|safe }}apply: restart</span></h3>
   {% if let Some(e) = email.error %}
-  <div class="card" style="border-color: var(--bad); margin-bottom: 12px;">{{ crate::web::shell::icon("failure")|safe }} 
+  <div class="card error-card" role="alert" style="border-color: var(--bad); margin-bottom: 12px;">{{ crate::web::shell::icon("failure")|safe }}
     <strong style="color: var(--bad);">Test email failed:</strong>
     <pre class="stream" style="max-height: 160px; margin: 8px 0 0;">{{ e }}</pre>
   </div>
@@ -251,7 +251,7 @@
 <div class="card" style="margin-bottom: 16px;" id="section-{{ sec.path }}">
   <h3>{{ sec.title }} <span class="badge neutral">{{ crate::web::shell::badge_icon("neutral")|safe }}apply: {{ sec.apply_badge }}</span></h3>
   {% if let Some(e) = sec.error %}
-  <div class="card" style="border-color: var(--bad); margin-bottom: 12px;">{{ crate::web::shell::icon("failure")|safe }} 
+  <div class="card error-card" role="alert" style="border-color: var(--bad); margin-bottom: 12px;">{{ crate::web::shell::icon("failure")|safe }}
     <strong style="color: var(--bad);">Rejected (nothing saved):</strong>
     <pre class="stream" style="max-height: 160px; margin: 8px 0 0;">{{ e }}</pre>
   </div>
