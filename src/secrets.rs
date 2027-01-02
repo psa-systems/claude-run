@@ -2,8 +2,8 @@
 //!
 //! Actions reference a credential by name (`token_ref`) instead of carrying a
 //! raw token in their YAML. The named secret lives encrypted at rest in the
-//! `secrets` table; the symmetric key is an `age` identity (post-quantum, or
-//! legacy X25519 for a key file predating this change) read from a FILE whose
+//! `secrets` table; the symmetric key is a post-quantum `age` identity
+//! (SPEC-7.1.1; X25519 is refused since 0.46.0, SPEC-7.1.9) read from a FILE whose
 //! path comes from `CLAUDE_RUN_SECRETS_KEY_FILE` (never stored in the DB
 //! beside the ciphertext). A reference is resolved to a decrypted token only
 //! at run time, and the plaintext is materialized into per-job credential files
@@ -26,7 +26,7 @@ use crate::action::{ForgejoTarget, GithubTarget, YoutrackSource};
 use crate::error::{Error, Result};
 use crate::state;
 
-/// Env var naming the file that holds the `age` X25519 secret key.
+/// Env var naming the file that holds the post-quantum `age` secret key.
 pub const KEY_FILE_ENV: &str = "CLAUDE_RUN_SECRETS_KEY_FILE";
 
 /// Test-only serialization of the process-global [`KEY_FILE_ENV`] var. `cargo
@@ -45,30 +45,26 @@ pub async fn key_file_env_lock() -> tokio::sync::MutexGuard<'static, ()> {
 /// `AGE-SECRET-KEY-` since the latter is itself a prefix of this one.
 const PQ_KEY_PREFIX: &str = "AGE-SECRET-KEY-PQ-";
 
-/// File name of the post-quantum key written by a rotation (SPEC-7.1.10),
-/// sibling to the active key file.
+/// File name of the post-quantum key a rotation before 0.46.0 wrote beside
+/// the original key file; when present it is the active key (SPEC-7.1.8).
 pub const PQ_KEY_FILE: &str = "secrets-pq.key";
 
-/// The two identity types a key file may hold. Post-quantum (SPEC-7.1.2) is
-/// what a fresh store generates; X25519 is kept readable so an existing key
-/// file never stops decrypting what it already stored (SPEC-7.1.1, SPEC-7.1.6).
-enum KeyIdentity {
-    Pq(age::pq::Identity),
-    X25519(age::x25519::Identity),
-}
+/// Where the X25519 removal error sends an operator (SPEC-7.1.9).
+const ROTATION_DOCS: &str = "docs/self-hosting.md (\"Rotating the secrets key\")";
 
-/// The symmetric secrets key: an `age` identity loaded from a key file,
-/// either post-quantum or (for a key file predating this change) X25519.
+/// The symmetric secrets key: a post-quantum `age` identity loaded from a key
+/// file (SPEC-7.1.1).
 pub struct SecretsKey {
-    identity: KeyIdentity,
+    identity: age::pq::Identity,
 }
 
 impl SecretsKey {
-    /// Load the key from `path`. The file holds an `age` secret key line,
-    /// either `AGE-SECRET-KEY-PQ-...` or (legacy) `AGE-SECRET-KEY-...`; blank
-    /// lines and `#` comments are ignored, so a file written by `age-keygen`
-    /// works as-is. Fails closed when the file is missing, unreadable, or
-    /// carries no parseable key line.
+    /// Load the key from `path`. The file holds an `AGE-SECRET-KEY-PQ-...`
+    /// line; blank lines and `#` comments are ignored, so a file written by
+    /// `age-keygen` works as-is. Fails closed when the file is missing,
+    /// unreadable, carries no parseable key line, or holds an X25519 identity
+    /// (SPEC-7.1.9; [`ensure_key`] turns that last case into the start error
+    /// naming the secrets that depend on it).
     // SPEC-7.1.1 through SPEC-7.1.5: key file resolution and fail-closed loading.
     pub fn load_from_file(path: &Path) -> Result<Self> {
         let raw = std::fs::read_to_string(path)
@@ -80,26 +76,20 @@ impl SecretsKey {
             ))
         })?;
         warn_if_readable_by_others(path);
-        let identity =
-            if line.starts_with(PQ_KEY_PREFIX) {
-                KeyIdentity::Pq(age::pq::Identity::from_str(&line).map_err(|e| {
-                    Error::Secret(format!("parsing key file {}: {e}", path.display()))
-                })?)
-            } else {
-                KeyIdentity::X25519(age::x25519::Identity::from_str(&line).map_err(|e| {
-                    Error::Secret(format!("parsing key file {}: {e}", path.display()))
-                })?)
-            };
+        if !line.starts_with(PQ_KEY_PREFIX) {
+            return Err(Error::Secret(format!(
+                "the secrets key {} is an X25519 identity, which claude-run no longer supports \
+                 since 0.46.0; rotate it to a post-quantum key on a 0.45.x release first, see {ROTATION_DOCS}",
+                path.display()
+            )));
+        }
+        let identity = age::pq::Identity::from_str(&line)
+            .map_err(|e| Error::Secret(format!("parsing key file {}: {e}", path.display())))?;
         Ok(Self { identity })
     }
 
-    /// True when the loaded key is the legacy X25519 identity (SPEC-7.1.6).
-    pub fn is_x25519(&self) -> bool {
-        matches!(self.identity, KeyIdentity::X25519(_))
-    }
-
     /// Read the key at [`active_key_file_path`]: a `secrets-pq.key` sibling
-    /// when a rotation (SPEC-7.1.10) has switched to one, else [`key_file_path`].
+    /// when a rotation before 0.46.0 switched to one, else [`key_file_path`].
     /// One behaviour: the file is there or this fails. Creating it is
     /// [`ensure_key`]'s job, which runs at serve start and before the CLI
     /// stores anything.
@@ -110,21 +100,15 @@ impl SecretsKey {
     }
 
     /// Encrypt `plaintext` to this key's recipient, returning the age ciphertext.
-    // SPEC-7.1.1 through SPEC-7.1.5: age encryption under the loaded identity, either type.
+    // SPEC-7.1.1 through SPEC-7.1.5: age encryption under the loaded post-quantum identity.
     pub fn encrypt(&self, plaintext: &str) -> Result<Vec<u8>> {
-        match &self.identity {
-            KeyIdentity::Pq(id) => encrypt_to_recipient(&id.to_public(), plaintext),
-            KeyIdentity::X25519(id) => encrypt_x25519(id, plaintext),
-        }
+        encrypt_to_recipient(&self.identity.to_public(), plaintext)
     }
 
     /// Decrypt an age `ciphertext` produced by [`SecretsKey::encrypt`].
-    // SPEC-7.1.1 through SPEC-7.1.5: age decryption under the loaded identity, either type.
+    // SPEC-7.1.1 through SPEC-7.1.5: age decryption under the loaded post-quantum identity.
     pub fn decrypt(&self, ciphertext: &[u8]) -> Result<String> {
-        let identity: &dyn age::Identity = match &self.identity {
-            KeyIdentity::Pq(id) => id,
-            KeyIdentity::X25519(id) => id,
-        };
+        let identity: &dyn age::Identity = &self.identity;
         let decryptor = age::Decryptor::new(ciphertext)
             .map_err(|e| Error::Secret(format!("decrypt init: {e}")))?;
         let mut reader = decryptor
@@ -138,9 +122,7 @@ impl SecretsKey {
     }
 }
 
-/// Encrypt `plaintext` to `recipient`, returning the age ciphertext. Shared by
-/// both identity types; the X25519 path's deprecated `Recipient` is confined
-/// to [`encrypt_x25519`] below.
+/// Encrypt `plaintext` to `recipient`, returning the age ciphertext.
 fn encrypt_to_recipient(recipient: &dyn age::Recipient, plaintext: &str) -> Result<Vec<u8>> {
     let encryptor = age::Encryptor::with_recipients(std::iter::once(recipient))
         .map_err(|e| Error::Secret(format!("encrypt init: {e}")))?;
@@ -155,15 +137,6 @@ fn encrypt_to_recipient(recipient: &dyn age::Recipient, plaintext: &str) -> Resu
         .finish()
         .map_err(|e| Error::Secret(format!("encrypt finish: {e}")))?;
     Ok(out)
-}
-
-/// Legacy X25519 encrypt path. `age::x25519::Recipient` is deprecated since
-/// `age` 0.13.0 in favor of `age::pq::Recipient`; kept only so an instance
-/// still active on an X25519 key (SPEC-7.1.6) keeps encrypting under it until
-/// the sibling issue tracking X25519 removal takes this path out entirely.
-#[allow(deprecated)]
-fn encrypt_x25519(id: &age::x25519::Identity, plaintext: &str) -> Result<Vec<u8>> {
-    encrypt_to_recipient(&id.to_public(), plaintext)
 }
 
 /// Resolve the key file path from the environment, fail-closed when unset.
@@ -193,10 +166,9 @@ pub fn key_file_path() -> Result<PathBuf> {
 }
 
 /// The key file actually in effect: a [`PQ_KEY_FILE`] sibling next to
-/// [`key_file_path`] when a rotation (SPEC-7.1.10) has written one, else
-/// [`key_file_path`] itself. Every encryption and decryption after a
-/// successful rotation goes through this path (SPEC-7.1.8); the old key file
-/// is left in place but unread once the switch has happened.
+/// [`key_file_path`] when a rotation before 0.46.0 wrote one, else
+/// [`key_file_path`] itself. The old key file is left in place but never read
+/// (SPEC-7.1.8).
 pub fn active_key_file_path() -> Result<PathBuf> {
     let base = key_file_path()?;
     let pq_sibling = base.with_file_name(PQ_KEY_FILE);
@@ -232,7 +204,7 @@ fn legacy_key_file_path() -> Result<PathBuf> {
 pub async fn ensure_key(pool: &DbPool) -> Result<PathBuf> {
     let path = key_file_path()?;
     if path.exists() {
-        warn_if_x25519(&active_key_file_path()?);
+        refuse_x25519(pool).await?;
         return Ok(path);
     }
 
@@ -256,7 +228,7 @@ pub async fn ensure_key(pool: &DbPool) -> Result<PathBuf> {
             "moved the secrets key out of the data dir; it is configuration, not data, and must \
              not sit beside the ciphertext it decrypts"
         );
-        warn_if_x25519(&active_key_file_path()?);
+        refuse_x25519(pool).await?;
         return Ok(path);
     }
 
@@ -333,21 +305,58 @@ fn warn_if_readable_by_others(path: &Path) {
     }
 }
 
-/// Log a `warn` naming `path` when the key file it points at is the legacy
-/// X25519 identity, so an operator still on it sees the deprecation at every
-/// start. A load failure here is not re-reported; the caller already loaded
-/// (or is about to load) the same file and will surface any real problem.
-// SPEC-7.1.6: an X25519 active key logs a warn at every start naming the key file.
-fn warn_if_x25519(path: &Path) {
-    if let Ok(key) = SecretsKey::load_from_file(path) {
-        if key.is_x25519() {
-            tracing::warn!(
-                path = %path.display(),
-                "the secrets key is the legacy X25519 identity, which is deprecated; rotate to a \
-                 post-quantum key"
-            );
+/// SPEC-7.1.9: the 0.46.0 start check. Fails when the active key file holds
+/// an X25519 identity, naming the file (and, with an empty store, saying to
+/// delete it so a post-quantum key is generated), and when any secret has no
+/// post-quantum ciphertext, naming every such secret. Both point at the
+/// rotation steps a 0.45.x release performs.
+///
+/// `serve` calls this before [`ensure_key`] and stops on an error, since
+/// nothing in the UI can repair such a store any more; [`ensure_key`] calls it
+/// too, for the CLI. A missing key file is not this check's concern
+/// (SPEC-7.1.4 covers it).
+pub async fn refuse_x25519(pool: &DbPool) -> Result<()> {
+    let active = active_key_file_path()?;
+    let legacy_only = state::secret_names_without_pq(pool).await?;
+    let is_x25519 = match std::fs::read_to_string(&active) {
+        Ok(raw) => extract_key(&raw).is_some_and(|line| !line.starts_with(PQ_KEY_PREFIX)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+        Err(e) => {
+            return Err(Error::Secret(format!(
+                "reading key file {}: {e}",
+                active.display()
+            )))
         }
+    };
+    if is_x25519 && state::secret_list(pool).await?.is_empty() {
+        return Err(Error::Secret(format!(
+            "the secrets key {} is an X25519 identity, which claude-run no longer supports since \
+             0.46.0. No secret is stored, so delete that file and start again: a post-quantum \
+             key is generated in its place",
+            active.display()
+        )));
     }
+    if is_x25519 || !legacy_only.is_empty() {
+        let mut msg = String::from("claude-run 0.46.0 no longer supports X25519 secrets keys.");
+        if is_x25519 {
+            msg.push_str(&format!(
+                " The active key file {} is an X25519 identity.",
+                active.display()
+            ));
+        }
+        if !legacy_only.is_empty() {
+            msg.push_str(&format!(
+                " {} secret(s) are stored only under the old key: {}.",
+                legacy_only.len(),
+                legacy_only.join(", ")
+            ));
+        }
+        msg.push_str(&format!(
+            " Rotate to a post-quantum key on a 0.45.x release before upgrading; see {ROTATION_DOCS}."
+        ));
+        return Err(Error::Secret(msg));
+    }
+    Ok(())
 }
 
 /// Create a new age identity at `path` with `0600` permissions, creating the
@@ -361,11 +370,8 @@ fn generate_key_file(path: &Path) -> Result<()> {
 
 /// Write `identity` to `path` with `0600` permissions, creating the parent
 /// directory. Fails rather than overwrites when the file already exists, so a
-/// race between two callers (or a repeated rotation attempt) cannot destroy a
-/// key mid-flight. Shared by the initial key generation and the SPEC-7.1.10
-/// rotation, which writes the new identity to [`PQ_KEY_FILE`] under this same
-/// never-overwrite rule.
-// SPEC-7.1.2, SPEC-7.1.10: new key files are mode 0600 and never overwrite an existing key.
+/// race between two callers cannot destroy a key mid-flight.
+// SPEC-7.1.2: new key files are mode 0600 and never overwrite an existing key.
 fn write_key_file(path: &Path, identity: &age::pq::Identity) -> Result<()> {
     use std::io::Write as _;
     if let Some(parent) = path.parent() {
@@ -399,102 +405,6 @@ fn write_key_file(path: &Path, identity: &age::pq::Identity) -> Result<()> {
         ))
     })?;
     Ok(())
-}
-
-/// Generate a fresh post-quantum identity for a pending rotation (SPEC-7.1.7).
-/// Returns `(secret key line, public recipient line)`. Neither is persisted
-/// here: the caller shows the secret key once, with no-store, and keeps only
-/// the recipient as pending state so a later submission can be checked
-/// against it.
-pub fn generate_pending_pq_identity() -> (String, String) {
-    let identity = age::pq::Identity::generate();
-    let recipient = identity.to_public().to_string();
-    let secret = identity.to_string().expose_secret().to_string();
-    (secret, recipient)
-}
-
-/// Perform the SPEC-7.1.10 rotation transaction: check that `submitted`
-/// parses as a post-quantum identity whose public recipient matches
-/// `pending_recipient`, write it to [`PQ_KEY_FILE`] next to the active key
-/// file (never overwriting), then decrypt every stored secret under the old
-/// key, re-encrypt and verify it under the new key, and only once every
-/// secret verifies, switch the active key marker, all in one transaction. Any
-/// failure returns before the key file is treated as active and before any
-/// row is written, so the old key stays active; the error names the secret
-/// and the cause when one is in play. Returns the new key file's path on
-/// success.
-// SPEC-7.1.10: refuse a mismatched key, write-without-overwrite, re-encrypt and verify every
-// secret, then switch the active key in one transaction; a forced failure leaves the old key
-// active and names the secret and cause.
-pub async fn rotate_to_pq(
-    pool: &DbPool,
-    pending_recipient: &str,
-    submitted: &str,
-) -> Result<PathBuf> {
-    let line = extract_key(submitted).ok_or_else(|| {
-        Error::Secret("no AGE-SECRET-KEY- value in the submitted key".to_string())
-    })?;
-    if !line.starts_with(PQ_KEY_PREFIX) {
-        return Err(Error::Secret(
-            "the submitted key is not the post-quantum key generated for this rotation".to_string(),
-        ));
-    }
-    let identity = age::pq::Identity::from_str(&line)
-        .map_err(|e| Error::Secret(format!("parsing the submitted key: {e}")))?;
-    if identity.to_public().to_string() != pending_recipient {
-        return Err(Error::Secret(
-            "the submitted key does not match the key generated for this rotation; generate a \
-             new key and submit that one back"
-                .to_string(),
-        ));
-    }
-
-    let old_path = key_file_path()?;
-    let old_key = SecretsKey::load_from_file(&old_path)?;
-    let new_path = old_path.with_file_name(PQ_KEY_FILE);
-    let new_key = SecretsKey {
-        identity: KeyIdentity::Pq(identity.clone()),
-    };
-
-    let legacy_column = crate::settings::SecretsActiveKey::X25519.column();
-    let rows = state::secret_list_with_ciphertext(pool, legacy_column).await?;
-    let mut new_ciphertexts = Vec::with_capacity(rows.len());
-    for (name, ciphertext) in &rows {
-        let plaintext = old_key.decrypt(ciphertext).map_err(|e| {
-            Error::Secret(format!(
-                "rotating secret `{name}`: decrypting under the old key: {e}"
-            ))
-        })?;
-        let new_ciphertext = new_key.encrypt(&plaintext).map_err(|e| {
-            Error::Secret(format!(
-                "rotating secret `{name}`: encrypting under the new key: {e}"
-            ))
-        })?;
-        let verified = new_key.decrypt(&new_ciphertext).map_err(|e| {
-            Error::Secret(format!(
-                "rotating secret `{name}`: verifying under the new key: {e}"
-            ))
-        })?;
-        if verified != plaintext {
-            return Err(Error::Secret(format!(
-                "rotating secret `{name}`: verification under the new key did not match"
-            )));
-        }
-        new_ciphertexts.push((name.clone(), new_ciphertext));
-    }
-
-    // Only now, with every secret re-encrypted and verified under the new
-    // key, write the key file and switch the DB marker. Writing any earlier
-    // would leave a valid-looking `secrets-pq.key` on disk after a forced
-    // failure, which `active_key_file_path` would then treat as active even
-    // though the DB was never switched (SPEC-7.1.10: a forced failure leaves
-    // the old key active).
-    write_key_file(&new_path, &identity)?;
-    state::secret_rotation_commit(pool, &new_ciphertexts)
-        .await
-        .map_err(|e| Error::Secret(format!("switching the active secrets key: {e}")))?;
-
-    Ok(new_path)
 }
 
 /// Decrypt the secret named `name`, bumping its `last_used_at`. Errors when the
@@ -840,17 +750,14 @@ mod tests {
         path
     }
 
-    /// Write a fresh legacy X25519 identity to a key file and return its path.
-    /// Only the tests that prove the legacy read path still works use this;
-    /// every other fixture uses [`write_key`] (post-quantum). Generated, never
-    /// a committed literal, so no secret-shaped string sits in the repo.
-    // `Identity::generate` is deprecated since `age` 0.13.0; the legacy path under test needs it.
-    #[allow(deprecated)]
-    fn write_x25519_key(dir: &Path) -> PathBuf {
-        let identity = age::x25519::Identity::generate();
-        let path = dir.join("key.txt");
-        std::fs::write(&path, identity.to_string().expose_secret()).unwrap();
-        path
+    /// A key file shaped like an X25519 identity (`AGE-SECRET-KEY-1...`, no
+    /// `PQ-`). Not a real key: the 0.46.0 refusal reads only the prefix, so no
+    /// X25519 code and no secret-shaped literal is needed (SPEC-7.1.9).
+    fn write_x25519_shaped_key(path: &Path) {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).unwrap();
+        }
+        std::fs::write(path, "AGE-SECRET-KEY-1QQQQQQQQQQ\n").unwrap();
     }
 
     /// The key is found wherever it sits on its line, so a SOPS-decrypted
@@ -904,22 +811,145 @@ mod tests {
         let pool = mem_pool().await;
 
         let path = ensure_key(&pool).await.unwrap();
-        let key = SecretsKey::load_from_file(&path).unwrap();
-        assert!(!key.is_x25519(), "a fresh store must generate a PQ key");
+        let raw = std::fs::read_to_string(&path).unwrap();
+        assert!(
+            raw.contains(PQ_KEY_PREFIX),
+            "a fresh store must generate a PQ key"
+        );
+        SecretsKey::load_from_file(&path).unwrap();
         clear_temp_dirs();
     }
 
-    /// An existing X25519 key file keeps loading and decrypting stored
-    /// secrets unchanged (SPEC-7.1.1, SPEC-7.1.6).
+    /// SPEC-7.1.9: an X25519 key file no longer loads; the error names the
+    /// file and the rotation docs.
     #[test]
-    fn a_legacy_x25519_key_file_still_loads_and_decrypts() {
+    fn an_x25519_key_file_is_refused() {
         let tmp = tempfile::tempdir().unwrap();
-        let path = write_x25519_key(tmp.path());
+        let path = tmp.path().join("key.txt");
+        write_x25519_shaped_key(&path);
+        let err = SecretsKey::load_from_file(&path)
+            .err()
+            .expect("X25519 is refused")
+            .to_string();
+        assert!(err.contains(&path.display().to_string()), "{err}");
+        assert!(
+            err.contains("X25519") && err.contains("docs/self-hosting.md"),
+            "{err}"
+        );
+    }
 
-        let key = SecretsKey::load_from_file(&path).unwrap();
-        assert!(key.is_x25519());
-        let ciphertext = key.encrypt("legacy-secret-value").unwrap();
-        assert_eq!(key.decrypt(&ciphertext).unwrap(), "legacy-secret-value");
+    /// SPEC-7.1.9: an X25519 active key with an empty store fails start and
+    /// says to delete the file so a post-quantum key is generated.
+    #[tokio::test]
+    async fn start_with_an_x25519_key_and_no_secrets_says_delete_the_file() {
+        let _guard = key_file_env_lock().await;
+        let tmp = tempfile::tempdir().unwrap();
+        use_temp_dirs(tmp.path());
+        let pool = mem_pool().await;
+        let path = key_file_path().unwrap();
+        write_x25519_shaped_key(&path);
+        let err = ensure_key(&pool)
+            .await
+            .expect_err("start fails")
+            .to_string();
+        assert!(err.contains(&path.display().to_string()), "{err}");
+        assert!(err.contains("delete that file"), "{err}");
+        clear_temp_dirs();
+    }
+
+    /// SPEC-7.1.9: an X25519 active key with stored secrets fails start,
+    /// naming the file and every secret stored only under it.
+    #[tokio::test]
+    async fn start_with_an_x25519_key_names_the_file_and_every_legacy_only_secret() {
+        let _guard = key_file_env_lock().await;
+        let tmp = tempfile::tempdir().unwrap();
+        use_temp_dirs(tmp.path());
+        let pool = mem_pool().await;
+        let path = key_file_path().unwrap();
+        write_x25519_shaped_key(&path);
+        for name in ["yt-prod", "fj-bot"] {
+            insert_legacy_only(&pool, name).await;
+        }
+        let err = ensure_key(&pool)
+            .await
+            .expect_err("start fails")
+            .to_string();
+        assert!(err.contains(&path.display().to_string()), "{err}");
+        assert!(err.contains("fj-bot, yt-prod"), "{err}");
+        assert!(
+            err.contains("0.45.x") && err.contains("docs/self-hosting.md"),
+            "{err}"
+        );
+        clear_temp_dirs();
+    }
+
+    /// SPEC-7.1.9: a post-quantum key with a secret that has no post-quantum
+    /// ciphertext still fails start, naming that secret.
+    #[tokio::test]
+    async fn start_names_a_secret_with_no_post_quantum_ciphertext() {
+        let _guard = key_file_env_lock().await;
+        let tmp = tempfile::tempdir().unwrap();
+        use_temp_dirs(tmp.path());
+        let pool = mem_pool().await;
+        ensure_key(&pool).await.unwrap();
+        insert_legacy_only(&pool, "stale-token").await;
+        let err = ensure_key(&pool)
+            .await
+            .expect_err("start fails")
+            .to_string();
+        assert!(err.contains("stale-token"), "{err}");
+        assert!(!err.contains("is an X25519 identity"), "{err}");
+        clear_temp_dirs();
+    }
+
+    /// SPEC-7.1.9: a fully rotated store (the post-quantum key active as
+    /// `secrets-pq.key`, old ciphertext still beside the new) starts normally.
+    #[tokio::test]
+    async fn a_fully_rotated_store_starts_normally() {
+        let _guard = key_file_env_lock().await;
+        let tmp = tempfile::tempdir().unwrap();
+        use_temp_dirs(tmp.path());
+        let pool = mem_pool().await;
+        let old = key_file_path().unwrap();
+        write_x25519_shaped_key(&old);
+        generate_key_file(&old.with_file_name(PQ_KEY_FILE)).unwrap();
+        let key = SecretsKey::load().unwrap();
+        state::secret_create(&pool, "yt-prod", &key.encrypt("perm:value").unwrap())
+            .await
+            .unwrap();
+        sqlx::query(sqlx::AssertSqlSafe(
+            crate::db::q(&pool, "UPDATE secrets SET ciphertext = ? WHERE name = ?").into_owned(),
+        ))
+        .bind(b"old x25519 ciphertext".to_vec())
+        .bind("yt-prod")
+        .execute(&pool)
+        .await
+        .unwrap();
+        ensure_key(&pool)
+            .await
+            .expect("a fully rotated store starts");
+        assert_eq!(
+            resolve_secret(&pool, &key, "yt-prod").await.unwrap(),
+            "perm:value"
+        );
+        clear_temp_dirs();
+    }
+
+    /// A row as an legacy_only pre-0.46.0 store holds it: old ciphertext only.
+    async fn insert_legacy_only(pool: &DbPool, name: &str) {
+        sqlx::query(sqlx::AssertSqlSafe(
+            crate::db::q(
+                pool,
+                "INSERT INTO secrets (name, ciphertext, created_at) VALUES (?, ?, ?)",
+            )
+            .into_owned(),
+        ))
+        .bind(name)
+        .bind(b"old x25519 ciphertext".to_vec())
+        .bind("2026-01-01T00:00:00Z")
+        .execute(pool)
+        .await
+        .unwrap();
     }
 
     /// The auto-generated key is a usable identity, owner-only, and carries the
@@ -1018,6 +1048,10 @@ mod tests {
                 tmp.path(),
                 "t",
                 Some("bash"),
+                crate::snippet::StepLimit {
+                    timeout: std::time::Duration::from_secs(60),
+                    cancel: None,
+                },
             )
             .unwrap();
         assert_eq!(out.stdout.trim(), "here 9 [REDACTED]");

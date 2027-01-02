@@ -7,6 +7,7 @@ A YAML-driven runner for Claude Code: poll a source (YouTrack issues, Forgejo or
 - **Actions** are YAML files under `$CLAUDE_RUN_CONFIG_DIR/actions/`. A scripted action runs nu snippets for its input, filter, pre and post steps; a native action (`youtrack`, `closed-issue-summary`) is a Rust handler that owns the whole run. The schema is [`actions/SCHEMA.md`](actions/SCHEMA.md).
 - **Guard rails**: per-run and per-day spend ceilings, attempt caps, a global pause honored at every entry point, and audited, capped tracker writes.
 - **Public repos**: a native `youtrack` action picks its privacy settings from the target repo's visibility, read from the forge at the start of every run (Forgejo or GitHub). In a public repo, the default keeps every bare tracker key (`PROJ-123`) out of branch names, commit messages, and the pull request title and body; a hit aborts the run and parks the issue Needs Review instead of publishing it. See `native.youtrack.privacy` in `actions/SCHEMA.md`.
+- **Repository commands**: the runner never hardcodes a repository-specific program name. A `youtrack` action's check and install-hooks commands come from two environment variables it names (`native.youtrack.check_command_env` / `install_hooks_command_env`), falling back to `CLAUDE_RUN_CHECK_COMMAND` / `CLAUDE_RUN_INSTALL_HOOKS_COMMAND` when unnamed; a command with no variable set is disabled. See `native.youtrack.check_command_env` in `actions/SCHEMA.md`.
 - **State** lives in SQLite by default, or PostgreSQL when the operator sets one.
 
 ## Install

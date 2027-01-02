@@ -31,6 +31,8 @@ claude-run resume
 
 # Cancel an in-flight run by id (needs a running daemon; the run lives in the daemon's process table).
 claude-run cancel 42
+# Cancel one job of a youtrack run; its other jobs keep running.
+claude-run cancel 42 --job PROJ-123
 
 # Action management.
 claude-run action list

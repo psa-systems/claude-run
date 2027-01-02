@@ -2798,6 +2798,51 @@ impl Forge for CliBackend {
         Ok(response.pull_requests)
     }
 
+    fn pr_detail(&self, host: &str, repo: &str, pr_number: u64) -> Result<super::ForgePrDetail> {
+        let num = pr_number.to_string();
+        let args = ["--host", host, "pr", "view", &num, "--repo", repo, "--json"];
+        let out = self.run_fj_read(None, &args, &self.fj_envs())?;
+        let stdout = Self::checked(&self.fj, out, &args)?;
+        #[derive(Deserialize)]
+        struct View {
+            number: u64,
+            #[serde(default)]
+            title: String,
+            #[serde(default)]
+            body: String,
+            #[serde(default)]
+            state: String,
+            #[serde(default)]
+            merged: bool,
+            // The actual branch name; `head_ref` in this command's JSON is the
+            // synthetic `refs/pull/<n>/head` ref, not a branch.
+            #[serde(default)]
+            head_branch: Option<String>,
+            #[serde(default)]
+            base_ref: String,
+            #[serde(default)]
+            html_url: String,
+        }
+        let view: View = Self::parse_json(&self.fj, "fj pr view --json", &stdout)?;
+        Ok(super::ForgePrDetail {
+            number: view.number,
+            title: view.title,
+            body: view.body,
+            state: view.state.to_lowercase(),
+            merged: view.merged,
+            head_ref: view.head_branch.unwrap_or_default(),
+            base_ref: view.base_ref,
+            html_url: view.html_url,
+        })
+    }
+
+    fn pr_diff(&self, host: &str, repo: &str, pr_number: u64) -> Result<String> {
+        let num = pr_number.to_string();
+        let args = ["--host", host, "pr", "view", &num, "--repo", repo, "diff"];
+        let out = self.run_fj_read(None, &args, &self.fj_envs())?;
+        Self::checked(&self.fj, out, &args)
+    }
+
     fn pr_ci_state(&self, host: &str, repo: &str, pr_number: u64) -> Result<String> {
         // Combined CI status is one field of the full status snapshot.
         Ok(self.pr_status(host, repo, pr_number)?.state)
@@ -5541,9 +5586,10 @@ mod tests {
         let wd = tempfile::tempdir().unwrap();
         let keys_dir = tempfile::tempdir().unwrap();
         let keys = keys_dir.path().join("keys.json");
+        let token = crate::testutil::random_secret();
         std::fs::write(
             &keys,
-            r#"{"hosts":{"dev.a8n.run":{"token":"super-secret-token"}}}"#,
+            format!(r#"{{"hosts":{{"forge.example.org":{{"token":"{token}"}}}}}}"#),
         )
         .unwrap();
 
@@ -5557,7 +5603,7 @@ mod tests {
             .ok(
                 "git",
                 &["remote", "get-url", "origin"],
-                "https://dev.a8n.run/contoso/claude-run.git",
+                "https://forge.example.org/contoso/claude-run.git",
             )
             .ok("git", &["rev-parse", "feat/x"], "abc123")
             .ok(
@@ -5606,7 +5652,7 @@ mod tests {
             "fj",
             &[
                 "--host",
-                "dev.a8n.run",
+                "forge.example.org",
                 "pr",
                 "create",
                 "feat(x): do the thing",
@@ -5616,17 +5662,17 @@ mod tests {
                 "feat/x",
                 "--json",
             ],
-            r#"{"number":77,"html_url":"https://dev.a8n.run/n/c/pulls/77"}"#,
+            r#"{"number":77,"html_url":"https://forge.example.org/n/c/pulls/77"}"#,
         );
         let runner = Arc::new(runner);
         let b = CliBackend::new(runner.clone()).with_keys_path(&keys);
-        b.create_pr(wd.path(), "dev.a8n.run", PrStrategy::Branch)
+        b.create_pr(wd.path(), "forge.example.org", PrStrategy::Branch)
             .unwrap();
 
         let calls = runner.calls.lock().unwrap();
         for call in calls.iter() {
             assert!(
-                !call.contains("super-secret-token"),
+                !call.contains(&token),
                 "the token must never appear in argv: {call}"
             );
         }
@@ -5659,7 +5705,7 @@ mod tests {
         for (_, env) in git_envs_with_cred {
             assert!(
                 env.iter()
-                    .any(|(k, v)| k == "CLAUDE_RUN_GIT_PASSWORD" && v == "super-secret-token"),
+                    .any(|(k, v)| k == "CLAUDE_RUN_GIT_PASSWORD" && *v == token),
                 "the token must be carried in the child's env, not argv: {env:?}"
             );
         }
@@ -6992,6 +7038,93 @@ mod tests {
         assert_eq!(prs[0].draft, Some(true));
     }
 
+    /// `pr view`'s JSON reports the real branch name in `head_branch`, not
+    /// in `head_ref` (the synthetic `refs/pull/<n>/head`); `pr_detail` must
+    /// read the former into `ForgePrDetail.head_ref`.
+    #[test]
+    fn pr_detail_maps_head_branch_to_head_ref_and_lowercases_state() {
+        let json = r#"{"number":7,"title":"Add feature","body":"desc","state":"CLOSED","merged":true,"head_ref":"refs/pull/7/head","head_branch":"feature","base_ref":"main","html_url":"https://dev.example.org/contoso/claude-run/pulls/7"}"#;
+        let b = backend(StubRunner::new().ok(
+            "fj",
+            &[
+                "--host",
+                "dev.example.org",
+                "pr",
+                "view",
+                "7",
+                "--repo",
+                "contoso/claude-run",
+                "--json",
+            ],
+            json,
+        ));
+        let detail = b
+            .pr_detail("dev.example.org", "contoso/claude-run", 7)
+            .unwrap();
+        assert_eq!(detail.number, 7);
+        assert_eq!(detail.title, "Add feature");
+        assert_eq!(detail.body, "desc");
+        assert_eq!(detail.state, "closed");
+        assert!(detail.merged);
+        assert_eq!(detail.head_ref, "feature");
+        assert_eq!(detail.base_ref, "main");
+        assert_eq!(
+            detail.html_url,
+            "https://dev.example.org/contoso/claude-run/pulls/7"
+        );
+    }
+
+    /// A PR closed without merging reports `merged: false` and an
+    /// unmerged state; `head_branch` absent (the branch was deleted) maps to
+    /// an empty `head_ref`, not a missing field error.
+    #[test]
+    fn pr_detail_handles_an_unmerged_close_with_no_head_branch() {
+        let json = r#"{"number":9,"title":"Drop it","body":"","state":"closed","merged":false,"base_ref":"main","html_url":"https://dev.example.org/contoso/claude-run/pulls/9"}"#;
+        let b = backend(StubRunner::new().ok(
+            "fj",
+            &[
+                "--host",
+                "dev.example.org",
+                "pr",
+                "view",
+                "9",
+                "--repo",
+                "contoso/claude-run",
+                "--json",
+            ],
+            json,
+        ));
+        let detail = b
+            .pr_detail("dev.example.org", "contoso/claude-run", 9)
+            .unwrap();
+        assert!(!detail.merged);
+        assert_eq!(detail.state, "closed");
+        assert_eq!(detail.head_ref, "");
+    }
+
+    #[test]
+    fn pr_diff_returns_the_raw_diff_text() {
+        let diff = "diff --git a/f b/f\n+added\n";
+        let b = backend(StubRunner::new().ok(
+            "fj",
+            &[
+                "--host",
+                "dev.example.org",
+                "pr",
+                "view",
+                "7",
+                "--repo",
+                "contoso/claude-run",
+                "diff",
+            ],
+            diff,
+        ));
+        let out = b
+            .pr_diff("dev.example.org", "contoso/claude-run", 7)
+            .unwrap();
+        assert_eq!(out, diff);
+    }
+
     #[test]
     fn default_fj_read_retry_waits_are_0s_2s_5s() {
         assert_eq!(
@@ -7618,7 +7751,8 @@ mod tests {
     /// A credential a hook echoes on stdout never reaches the failure text.
     #[test]
     fn push_branch_redacts_the_token_url_secret_from_the_stdout_tail() {
-        let token_url = "https://bot:s3cretTokenValue99@example.invalid/o/r.git";
+        let token = crate::testutil::random_secret();
+        let token_url = format!("https://bot:{token}@example.invalid/o/r.git");
         let args = [
             "push",
             "--no-verify",
@@ -7632,16 +7766,16 @@ mod tests {
             "git",
             &full,
             1,
-            "hook saw s3cretTokenValue99 in its environment\nfailures:\n    a::b\n",
+            &format!("hook saw {token} in its environment\nfailures:\n    a::b\n"),
             "error: failed to push some refs",
         ));
         let b = CliBackend::new(runner).with_git_retry_waits(NO_WAIT);
         let err = b
-            .push_branch(Path::new("/tmp/wd"), "feature", Some(token_url))
+            .push_branch(Path::new("/tmp/wd"), "feature", Some(token_url.as_str()))
             .unwrap_err()
             .to_string();
         assert!(err.contains("a::b"), "{err}");
-        assert!(!err.contains("s3cretTokenValue99"), "{err}");
+        assert!(!err.contains(&token), "{err}");
     }
 
     #[test]

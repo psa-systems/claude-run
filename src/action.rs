@@ -275,12 +275,26 @@ pub struct YoutrackSource {
     /// `.claude-run-needs-review`.
     #[serde(skip_serializing_if = "Tags::is_default")]
     pub tags: Tags,
-    /// Install the repo's own git hooks (`just install-hooks`) on the fresh
-    /// clone during `run_pre`. Enabled by default; `false` skips the install
-    /// so the agent's commits are only checked by the `SPEC-3.3.20` through `SPEC-3.3.25`
-    /// verification gate and CI, which still run unconditionally.
+    /// Install the repo's own git hooks, via the configured install-hooks
+    /// command (`SPEC-3.3.33`), on the fresh clone during `run_pre`. Enabled
+    /// by default; `false` skips the install so the agent's commits are only
+    /// checked by the `SPEC-3.3.20` through `SPEC-3.3.25` verification gate
+    /// and CI, which still run unconditionally.
     #[serde(skip_serializing_if = "is_true")]
     pub install_hooks: bool,
+    /// SPEC-3.3.33: name of the environment variable holding the repository's
+    /// check command, used by the verification gate (`SPEC-3.3.20` through `SPEC-3.3.25`), the
+    /// base-branch comparison (`SPEC-3.3.22`) and the prompt. When unset the runner
+    /// reads `CLAUDE_RUN_CHECK_COMMAND` instead. Neither has a default value;
+    /// a command with no variable set is disabled (`SPEC-3.3.34`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub check_command_env: Option<String>,
+    /// SPEC-3.3.33: name of the environment variable holding the repository's
+    /// install-hooks command (`SPEC-3.3.4`). When unset the runner reads
+    /// `CLAUDE_RUN_INSTALL_HOOKS_COMMAND` instead. Neither has a default
+    /// value; a command with no variable set is disabled (`SPEC-3.3.34`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub install_hooks_command_env: Option<String>,
     /// SPEC-3.3.6: what a run may write into the target repository's public text,
     /// per repository visibility (`privacy.forge.repo.{public,private}`).
     #[serde(skip_serializing_if = "Privacy::is_default")]
@@ -311,6 +325,8 @@ impl Default for YoutrackSource {
             dependencies: Dependencies::default(),
             tags: Tags::default(),
             install_hooks: true,
+            check_command_env: None,
+            install_hooks_command_env: None,
             privacy: Privacy::default(),
             repo_visibility: RepoVisibility::default(),
         }
@@ -324,7 +340,159 @@ fn is_true(b: &bool) -> bool {
     *b
 }
 
+/// SPEC-3.3.33: the environment variable the check command is read from when
+/// `check_command_env` is unset.
+pub const CHECK_COMMAND_DEFAULT_ENV: &str = "CLAUDE_RUN_CHECK_COMMAND";
+
+/// SPEC-3.3.33: the environment variable the install-hooks command is read
+/// from when `install_hooks_command_env` is unset.
+pub const INSTALL_HOOKS_COMMAND_DEFAULT_ENV: &str = "CLAUDE_RUN_INSTALL_HOOKS_COMMAND";
+
+/// SPEC-3.3.33 through SPEC-3.3.35: a youtrack action's check command and
+/// install-hooks command each resolve to one of these against their `*_env`
+/// key and the matching default variable (`CHECK_COMMAND_DEFAULT_ENV` /
+/// `INSTALL_HOOKS_COMMAND_DEFAULT_ENV`). The runner never names a
+/// repository-specific program itself (`SPEC-3.3.32`): the whole command
+/// line comes from the resolved environment variable, split with POSIX
+/// shell-word rules, and run with no shell.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ResolvedCommand {
+    /// Neither a named `*_env` key nor the default variable is set
+    /// (`SPEC-3.3.34`): the command is disabled.
+    Disabled,
+    /// The resolved command line, split into POSIX shell words (`words[0]`
+    /// is the program, run directly with no shell), and the variable it came
+    /// from, so a spawn failure can still name the variable (`SPEC-3.3.35`).
+    Command { var: String, words: Vec<String> },
+    /// SPEC-3.3.35: a `*_env` key names a variable that is unset. An
+    /// incomplete configuration at run time; not fatal at daemon start,
+    /// since the variable may simply not apply to this host yet.
+    UnsetVar { var: String },
+    /// SPEC-3.3.34: the variable that would be used (named or default) is
+    /// set but empty or fails POSIX shell-word splitting. Fatal at daemon
+    /// start; an incomplete configuration if ever reached at run time.
+    Invalid { var: String, reason: String },
+}
+
+impl ResolvedCommand {
+    /// Resolve `env_key` (the action's `check_command_env` /
+    /// `install_hooks_command_env`, when set) against `default_var`, reading
+    /// through `lookup` rather than `std::env::var` directly so tests need no
+    /// process-global env mutation.
+    pub fn resolve(
+        env_key: Option<&str>,
+        default_var: &str,
+        lookup: impl Fn(&str) -> Option<String>,
+    ) -> Self {
+        let var = env_key.unwrap_or(default_var);
+        match lookup(var) {
+            None => {
+                if env_key.is_some() {
+                    ResolvedCommand::UnsetVar {
+                        var: var.to_string(),
+                    }
+                } else {
+                    ResolvedCommand::Disabled
+                }
+            }
+            Some(raw) => {
+                if raw.trim().is_empty() {
+                    return ResolvedCommand::Invalid {
+                        var: var.to_string(),
+                        reason: "is empty".to_string(),
+                    };
+                }
+                match shlex::split(&raw) {
+                    Some(words) if !words.is_empty() => ResolvedCommand::Command {
+                        var: var.to_string(),
+                        words,
+                    },
+                    _ => ResolvedCommand::Invalid {
+                        var: var.to_string(),
+                        reason: "could not be split into shell words".to_string(),
+                    },
+                }
+            }
+        }
+    }
+
+    /// Human-readable text for the resolved command line, used in prompts,
+    /// log lines and comments. `None` when there is no command to show
+    /// (`Disabled`, `UnsetVar`, `Invalid`).
+    pub fn display(&self) -> Option<String> {
+        match self {
+            ResolvedCommand::Command { words, .. } => Some(
+                shlex::try_join(words.iter().map(String::as_str))
+                    .unwrap_or_else(|_| words.join(" ")),
+            ),
+            _ => None,
+        }
+    }
+
+    /// SPEC-3.3.35: the "Incomplete configuration: ..." cause for a command
+    /// that could not even start, naming the variable and (when known) the
+    /// program and the operating-system reason. `field` is the `*_env` key
+    /// name (`check_command_env` / `install_hooks_command_env`), used only
+    /// when `self` is `UnsetVar` (a named key points at nothing); every other
+    /// case names the variable that was actually used instead, matching
+    /// `SPEC-3.3.35`'s own example. Returns `None` for `Disabled`.
+    pub fn incomplete_configuration_cause(
+        &self,
+        field: &str,
+        spawn_error: Option<&std::io::Error>,
+    ) -> Option<String> {
+        match self {
+            ResolvedCommand::Disabled => None,
+            ResolvedCommand::UnsetVar { var } => Some(format!(
+                "Incomplete configuration: `{field}` names `{var}`, which is unset."
+            )),
+            ResolvedCommand::Invalid { var, reason } => {
+                Some(format!("Incomplete configuration: `{var}` {reason}."))
+            }
+            ResolvedCommand::Command { var, words } => {
+                let err = spawn_error?;
+                let program = words.first().map(String::as_str).unwrap_or("");
+                let cause = match err.kind() {
+                    std::io::ErrorKind::NotFound => "was not found".to_string(),
+                    std::io::ErrorKind::PermissionDenied => {
+                        "could not be run (permission denied)".to_string()
+                    }
+                    _ => format!("could not be run (invalid format: {err})"),
+                };
+                Some(format!(
+                    "Incomplete configuration: `{var}` runs `{program}`, which {cause}."
+                ))
+            }
+        }
+    }
+}
+
 impl YoutrackSource {
+    /// SPEC-3.3.33: resolve the check command used by the verification gate,
+    /// the base-branch comparison and the prompt's `{{check_command}}`.
+    pub fn resolve_check_command(
+        &self,
+        lookup: impl Fn(&str) -> Option<String>,
+    ) -> ResolvedCommand {
+        ResolvedCommand::resolve(
+            self.check_command_env.as_deref(),
+            CHECK_COMMAND_DEFAULT_ENV,
+            lookup,
+        )
+    }
+
+    /// SPEC-3.3.33: resolve the install-hooks command run on a fresh clone.
+    pub fn resolve_install_hooks_command(
+        &self,
+        lookup: impl Fn(&str) -> Option<String>,
+    ) -> ResolvedCommand {
+        ResolvedCommand::resolve(
+            self.install_hooks_command_env.as_deref(),
+            INSTALL_HOOKS_COMMAND_DEFAULT_ENV,
+            lookup,
+        )
+    }
+
     /// Where this action's agent prompt comes from: the YAML override when set,
     /// otherwise the built-in preset.
     pub fn prompt_source(&self) -> PromptSource {
@@ -1345,6 +1513,142 @@ post:
         );
     }
 
+    /// SPEC-3.3.33/SPEC-3.3.34: the three resolution outcomes a `*_env` key
+    /// and its default variable can produce: a named variable, the default
+    /// variable, and neither set (disabled).
+    #[test]
+    fn resolved_command_resolve_named_variable_wins_over_default() {
+        let resolved =
+            ResolvedCommand::resolve(Some("MY_CHECK"), "CLAUDE_RUN_CHECK_COMMAND", |k| match k {
+                "MY_CHECK" => Some("cargo test".to_string()),
+                "CLAUDE_RUN_CHECK_COMMAND" => Some("scripts/check.sh".to_string()),
+                _ => None,
+            });
+        assert_eq!(
+            resolved,
+            ResolvedCommand::Command {
+                var: "MY_CHECK".to_string(),
+                words: vec!["cargo".to_string(), "test".to_string()],
+            }
+        );
+    }
+
+    #[test]
+    fn resolved_command_resolve_falls_back_to_default_variable() {
+        let resolved = ResolvedCommand::resolve(None, "CLAUDE_RUN_CHECK_COMMAND", |k| {
+            (k == "CLAUDE_RUN_CHECK_COMMAND").then(|| "cargo test".to_string())
+        });
+        assert_eq!(
+            resolved,
+            ResolvedCommand::Command {
+                var: "CLAUDE_RUN_CHECK_COMMAND".to_string(),
+                words: vec!["cargo".to_string(), "test".to_string()],
+            }
+        );
+    }
+
+    #[test]
+    fn resolved_command_resolve_is_disabled_when_neither_is_set() {
+        let resolved = ResolvedCommand::resolve(None, "CLAUDE_RUN_CHECK_COMMAND", |_| None);
+        assert_eq!(resolved, ResolvedCommand::Disabled);
+    }
+
+    /// SPEC-3.3.35: a named `*_env` key pointing at an unset variable is an
+    /// incomplete configuration at run time, not a disabled command: the
+    /// default is never consulted once a key is named.
+    #[test]
+    fn resolved_command_resolve_named_key_with_unset_variable_is_unset_var() {
+        let resolved =
+            ResolvedCommand::resolve(Some("MY_CHECK"), "CLAUDE_RUN_CHECK_COMMAND", |k| {
+                (k == "CLAUDE_RUN_CHECK_COMMAND").then(|| "scripts/check.sh".to_string())
+            });
+        assert_eq!(
+            resolved,
+            ResolvedCommand::UnsetVar {
+                var: "MY_CHECK".to_string(),
+            }
+        );
+    }
+
+    /// SPEC-3.3.34: a variable that is set but empty or unparsable is
+    /// `Invalid`, fatal at daemon start.
+    #[test]
+    fn resolved_command_resolve_empty_value_is_invalid() {
+        let resolved =
+            ResolvedCommand::resolve(None, "CLAUDE_RUN_CHECK_COMMAND", |_| Some("  ".to_string()));
+        assert!(
+            matches!(&resolved, ResolvedCommand::Invalid { var, reason }
+                if var == "CLAUDE_RUN_CHECK_COMMAND" && reason == "is empty"),
+            "got {resolved:?}"
+        );
+    }
+
+    #[test]
+    fn resolved_command_resolve_unparsable_value_is_invalid() {
+        let resolved = ResolvedCommand::resolve(None, "CLAUDE_RUN_CHECK_COMMAND", |_| {
+            Some("unterminated \"quote".to_string())
+        });
+        assert!(
+            matches!(&resolved, ResolvedCommand::Invalid { var, reason }
+                if var == "CLAUDE_RUN_CHECK_COMMAND" && reason == "could not be split into shell words"),
+            "got {resolved:?}"
+        );
+    }
+
+    /// SPEC-3.3.34: a `check_command_env` variable that is set but empty or
+    /// unparsable stops the daemon at start (via `validate_str`, which
+    /// `validate_native` runs), naming the variable and the action.
+    #[test]
+    fn validate_str_rejects_invalid_check_command_env_variable() {
+        let _guard = crate::testutil::path_env_lock();
+        let prev = std::env::var("CLAUDE_TEST_CHECK_CMD").ok();
+        std::env::set_var("CLAUDE_TEST_CHECK_CMD", "");
+        let raw = "name: yt\nkind: youtrack\nnative:\n  youtrack:\n    check_command_env: CLAUDE_TEST_CHECK_CMD\n";
+        let err = validate_str(raw, "<candidate>").unwrap_err();
+        match prev {
+            Some(v) => std::env::set_var("CLAUDE_TEST_CHECK_CMD", v),
+            None => std::env::remove_var("CLAUDE_TEST_CHECK_CMD"),
+        }
+        assert!(
+            matches!(&err, Error::ActionInvalidField { field, reason, .. }
+                if field == "native.youtrack.check_command_env"
+                    && reason.contains("CLAUDE_TEST_CHECK_CMD")),
+            "got {err:?}"
+        );
+    }
+
+    /// Same as above for `install_hooks_command_env`, with an unparsable
+    /// rather than empty value.
+    #[test]
+    fn validate_str_rejects_invalid_install_hooks_command_env_variable() {
+        let _guard = crate::testutil::path_env_lock();
+        let prev = std::env::var("CLAUDE_TEST_HOOKS_CMD").ok();
+        std::env::set_var("CLAUDE_TEST_HOOKS_CMD", "unterminated \"quote");
+        let raw = "name: yt\nkind: youtrack\nnative:\n  youtrack:\n    install_hooks_command_env: CLAUDE_TEST_HOOKS_CMD\n";
+        let err = validate_str(raw, "<candidate>").unwrap_err();
+        match prev {
+            Some(v) => std::env::set_var("CLAUDE_TEST_HOOKS_CMD", v),
+            None => std::env::remove_var("CLAUDE_TEST_HOOKS_CMD"),
+        }
+        assert!(
+            matches!(&err, Error::ActionInvalidField { field, reason, .. }
+                if field == "native.youtrack.install_hooks_command_env"
+                    && reason.contains("CLAUDE_TEST_HOOKS_CMD")),
+            "got {err:?}"
+        );
+    }
+
+    /// An unset `check_command_env` variable is fine at daemon start
+    /// (deferred to run time as an incomplete configuration), unlike an
+    /// empty or unparsable one.
+    #[test]
+    fn validate_str_accepts_check_command_env_naming_an_unset_variable() {
+        let _guard = crate::testutil::path_env_lock();
+        std::env::remove_var("CLAUDE_TEST_UNSET_CHECK_CMD");
+        let raw = "name: yt\nkind: youtrack\nnative:\n  youtrack:\n    check_command_env: CLAUDE_TEST_UNSET_CHECK_CMD\n";
+        validate_str(raw, "<candidate>").unwrap();
+    }
+
     /// `limits.review_timeout_seconds: 0` is rejected at load: a
     /// zero-second review session can never do anything, so it fails fast
     /// instead of silently reading as a crash/no-marker NoVerdict at run time.
@@ -1357,6 +1661,30 @@ post:
                 if field == "limits.review_timeout_seconds"),
             "got {err:?}"
         );
+    }
+
+    /// SPEC-3.2.13: `limits.step_timeout_seconds: 0` is rejected at load,
+    /// since it would end every script step the moment it started; any
+    /// positive value loads.
+    #[test]
+    fn validate_str_rejects_zero_step_timeout() {
+        let body = "input:\n  command: \"[]\"\nprompt: hi\n";
+        let err = validate_str(
+            &format!("name: t\nlimits:\n  step_timeout_seconds: 0\n{body}"),
+            "<candidate>",
+        )
+        .unwrap_err();
+        assert!(
+            matches!(&err, Error::ActionInvalidField { field, .. }
+                if field == "limits.step_timeout_seconds"),
+            "got {err:?}"
+        );
+        let ok = validate_str(
+            &format!("name: t\nlimits:\n  step_timeout_seconds: 5\n{body}"),
+            "<candidate>",
+        )
+        .unwrap();
+        assert_eq!(ok.action.limits.step_timeout_seconds, Some(5));
     }
 
     /// An action that omits `limits.review_timeout_seconds` entirely loads
@@ -2444,6 +2772,88 @@ native:
         ]
     }
 
+    /// Run the example's real `pre` step against a page served locally, with
+    /// `$job` and `$workdir` bound as the runner binds them, and return the
+    /// saved `post.html` (or the step's stderr when it fails).
+    fn run_blog_newsletter_pre(page: String) -> std::result::Result<String, String> {
+        let action = validate_str(BLOG_NEWSLETTER, "t").unwrap().action;
+        let pre = action.pre[0].code().to_string();
+        let dir = tempfile::tempdir().unwrap();
+        let url = serve_feed(std::sync::Arc::new(std::sync::Mutex::new(page)));
+        let job = dir.path().join("job.json");
+        std::fs::write(&job, serde_json::json!({ "link": url }).to_string()).unwrap();
+        let script = dir.path().join("pre.nu");
+        std::fs::write(
+            &script,
+            format!(
+                "let job = (open --raw '{}' | from json)\nlet workdir = '{}'\n{pre}",
+                job.display(),
+                dir.path().display()
+            ),
+        )
+        .unwrap();
+        let out = std::process::Command::new("nu")
+            .arg(&script)
+            .envs(blog_newsletter_env(
+                "https://blog.test/feed.xml",
+                "https://news.test",
+            ))
+            .output()
+            .unwrap();
+        if !out.status.success() {
+            return Err(String::from_utf8_lossy(&out.stderr).into_owned());
+        }
+        Ok(std::fs::read_to_string(dir.path().join("post.html")).unwrap())
+    }
+
+    /// A page with every tag the `pre` step drops, plus `filler` bytes of
+    /// plain article text in the middle.
+    fn newsletter_page(filler: usize) -> String {
+        format!(
+            "<html><head><style>p {{ color: red }}</style><script src=\"a.js\"></script>\
+             <SCRIPT type=\"module\">let x = '</div>';</SCRIPT></head><body>\
+             <!-- a\ncomment --><article><p>Keep this.</p>{}\
+             <svg viewBox=\"0 0 1 1\"><path d=\"M0\"/></svg>\
+             <noscript>no js</noscript><template><p>t</p></template>\
+             <p>Scripted words stay.</p></article></body></html>",
+            "a".repeat(filler)
+        )
+    }
+
+    /// A post page of 4 MB passes the `pre` step with its scripts, styles,
+    /// svg, noscript, template and comments removed (one back-referencing
+    /// expression used to stop nu with `BacktrackLimitExceeded` from about
+    /// 900 KB), and a small page gives the same result as before.
+    #[test]
+    fn blog_newsletter_pre_strips_tags_from_small_and_4_mb_pages() {
+        if !nu_available() {
+            return;
+        }
+        let small = run_blog_newsletter_pre(newsletter_page(10)).unwrap();
+        assert_eq!(
+            small,
+            format!(
+                "<html><head></head><body><article><p>Keep this.</p>{}\
+                 <p>Scripted words stay.</p></article></body></html>",
+                "a".repeat(10)
+            )
+        );
+        let large = run_blog_newsletter_pre(newsletter_page(4 * 1024 * 1024))
+            .unwrap_or_else(|e| panic!("a 4 MB page must pass the pre step: {e}"));
+        for gone in [
+            "<script",
+            "<SCRIPT",
+            "<style",
+            "<svg",
+            "<noscript",
+            "<template",
+            "<!--",
+        ] {
+            assert!(!large.contains(gone), "{gone} survived");
+        }
+        assert!(large.contains("<p>Keep this.</p>") && large.contains("Scripted words stay."));
+    }
+
     /// The first run only seeds the seen file; later runs yield each new guid
     /// once, oldest first, and a guid the post step recorded never comes back.
     /// Runs the real `input.command` through `nu`.
@@ -3349,7 +3759,8 @@ pub struct OutputBlock {
 /// SPEC-3.1.1 through SPEC-3.1.12: "Per-action `limits`: `max_attempts_per_key` (default 3),
 /// `max_runs_per_day` (20), `claude_timeout_seconds` (600),
 /// `daily_budget_usd` (5.00), `run_budget_usd`, `budget_warn_fraction`,
-/// `max_issues_per_run`, `review_timeout_seconds` (1800)."
+/// `max_issues_per_run`, `review_timeout_seconds` (1800), `step_timeout_seconds`
+/// (600)."
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Limits {
@@ -3380,6 +3791,11 @@ pub struct Limits {
     /// only. Unset falls back to [`crate::job::RunnerDefaults::review_timeout_seconds`]
     /// (1800); `Some(0)` is rejected at load (see `validate_native`).
     pub review_timeout_seconds: Option<u32>,
+    /// SPEC-3.1.6, SPEC-3.2.13: the limit each script step runs under
+    /// (`input.command`, `filter`, `pre`, `prompt`, `post`), counted per step.
+    /// Unset is [`crate::snippet::DEFAULT_STEP_TIMEOUT_SECS`] (600); `Some(0)`
+    /// is rejected at load, since it would end every step at once.
+    pub step_timeout_seconds: Option<u32>,
 }
 
 /// SPEC-3.1.1 through SPEC-3.1.12: "`concurrency` has `max_parallel` and a `key` list; two jobs
@@ -3604,6 +4020,15 @@ pub fn validate_str(raw: &str, label: &str) -> Result<LoadedAction> {
         validate_scripted(&action, label)?;
     }
     validate_action_env(&action, label)?;
+    // SPEC-3.2.13: `0` would end every script step the moment it started.
+    if action.limits.step_timeout_seconds == Some(0) {
+        return Err(Error::ActionInvalidField {
+            name: action.name.clone(),
+            field: "limits.step_timeout_seconds".to_string(),
+            reason: "must be at least 1 second".to_string(),
+            path: label.to_string(),
+        });
+    }
 
     let mut hasher = Sha256::new();
     hasher.update(raw.as_bytes());
@@ -3767,6 +4192,31 @@ fn validate_native(action: &Action, label: &str) -> Result<()> {
                 path = %label,
                 "states.state_done is deprecated and ignored: a YouTrack workflow now resolves an issue when its own PR merges, not the runner. Remove the key from the action file, or save the action's structured form, which resets it."
             );
+        }
+        // SPEC-3.3.34: a check/install-hooks variable that is set but empty
+        // or unparsable stops the daemon at start, naming the variable and
+        // the action; an unset variable is fine here (deferred to run time as
+        // disabled, or an incomplete configuration for a named `*_env` key).
+        for (field, resolved) in [
+            (
+                "native.youtrack.check_command_env",
+                cfg.youtrack
+                    .resolve_check_command(|k| std::env::var(k).ok()),
+            ),
+            (
+                "native.youtrack.install_hooks_command_env",
+                cfg.youtrack
+                    .resolve_install_hooks_command(|k| std::env::var(k).ok()),
+            ),
+        ] {
+            if let ResolvedCommand::Invalid { var, reason } = resolved {
+                return Err(Error::ActionInvalidField {
+                    name: action.name.clone(),
+                    field: field.to_string(),
+                    reason: format!("environment variable `{var}` {reason}"),
+                    path: label.to_string(),
+                });
+            }
         }
     }
     Ok(())

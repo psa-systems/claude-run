@@ -27,6 +27,6 @@
   Both would gather the same jobs and silently compete on the shared concurrency caps; you get a WARN log and a notice
   on each colliding action instead of discovering the contention during an incident.
 - **HTTP API over a unix socket**: the daemon exposes `/status`, `/actions`, `/actions/<n>/trigger`, `/pause`,
-  `/resume`, `/runs/<id>/cancel`, ... The CLI client speaks that API when the daemon is reachable, else operates on the
+  `/resume`, `/runs/<id>/cancel`, `/runs/<id>/jobs/<key>/cancel`, ... The CLI client speaks that API when the daemon is reachable, else operates on the
   DB directly. It is the CLI's control plane, so `serve --no-socket` turns it off for a deployment that has no CLI
   operator; the same handlers are always mounted under `/api` on the TCP listener, which is what the web UI drives.

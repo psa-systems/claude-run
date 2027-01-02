@@ -84,6 +84,66 @@ use crate::triage::{self, FailureClassifier, TriageInput};
 /// carries existing history across each rename.
 pub const WEBHOOK_MINT_ACTION: &str = "webhook-triage";
 
+/// SPEC-3.5.1, SPEC-3.3.14: the synthetic action that owns automerge: the
+/// `pull_request` merge-event consumer, the `success`/`recover` Action-run
+/// consumer and the reconciler. Its own pause (plus global pause) gates them;
+/// `webhook-triage`'s pause never does (SPEC-3.3.14, SPEC-3.5.1).
+pub const AUTOMERGE_ACTION: &str = "automerge";
+
+/// SPEC-3.3.14, SPEC-4.4.8: the `run_events` context of a warning that a pause is holding
+/// back a synthetic action's work.
+pub(crate) const PAUSE_HOLD_CONTEXT: &str = "paused";
+
+/// SPEC-3.3.14, SPEC-4.4.8: an identical pause warning is recorded at most once per hour.
+const PAUSE_HOLD_DEDUP_SECS: i64 = 3600;
+
+/// SPEC-4.4.8, SPEC-3.3.14: record that a pause is holding back `action`'s
+/// work as a deduplicated `warn` event on `action` (its Events card,
+/// `/logs`). A failure to record is logged and never changes the gate.
+async fn record_pause_hold(pool: &DbPool, action: &str, message: &str) {
+    if let Err(e) = state::run_events_record_deduped(
+        pool,
+        action,
+        PAUSE_HOLD_CONTEXT,
+        "warn",
+        message,
+        PAUSE_HOLD_DEDUP_SECS,
+    )
+    .await
+    {
+        warn!(action, error = %e, "recording the pause warning failed");
+    }
+}
+
+/// SPEC-3.5.1: the synthetic action a delivery belongs to, and a short label
+/// for it, read before the pause gate (SPEC-4.4.8). A `pull_request` delivery
+/// and a `success`/`recover` Action-run delivery belong to [`AUTOMERGE_ACTION`];
+/// every other delivery, failure triage included, to [`WEBHOOK_MINT_ACTION`].
+/// A payload that does not parse here is left to the triage path, which
+/// rejects it with the same error it always did.
+fn delivery_owner(
+    provider: WebhookProvider,
+    event_type: &str,
+    payload_body: &[u8],
+) -> (&'static str, &'static str) {
+    if event_type == PULL_REQUEST_EVENT_TYPE {
+        return (AUTOMERGE_ACTION, "pull-request");
+    }
+    let action = match provider {
+        WebhookProvider::Forgejo => serde_json::from_slice::<serde_json::Value>(payload_body)
+            .ok()
+            .and_then(|v| v.get("action").and_then(|a| a.as_str()).map(str::to_string)),
+        WebhookProvider::Github => serde_json::from_slice::<GithubWorkflowRunPayload>(payload_body)
+            .ok()
+            .and_then(|p| github_workflow_run_to_action_payload(&p))
+            .map(|p| p.action),
+    };
+    match action.as_deref() {
+        Some("success") | Some("recover") => (AUTOMERGE_ACTION, "action-run success"),
+        _ => (WEBHOOK_MINT_ACTION, "action-run"),
+    }
+}
+
 /// SPEC-4.4.10 through SPEC-4.4.13: the pause gate every delivery passes through right after auth/replay: a global or per-action pause, or a failed pause read, accepts and drops the delivery (2xx) rather than starting work, since a retry cannot help once the delivery id is in the replay store.
 /// The pause gate both webhook listeners take, once
 /// signature / replay / rate-limit have passed. True means "accept the delivery
@@ -103,18 +163,26 @@ pub const WEBHOOK_MINT_ACTION: &str = "webhook-triage";
 pub(crate) async fn paused_accept_and_drop(
     pool: &DbPool,
     action: &str,
+    event: &str,
     source: &str,
     delivery: &str,
 ) -> bool {
     match state::global_pause_status(pool).await {
         Ok(Some((paused_at, _))) => {
-            info!(
+            warn!(
                 source = %source,
                 delivery,
+                event,
                 action,
                 paused_at = %paused_at,
                 "globally paused; delivery accepted and dropped"
             );
+            record_pause_hold(
+                pool,
+                action,
+                &format!("{event} deliveries are accepted and dropped while the daemon is globally paused"),
+            )
+            .await;
             return true;
         }
         Ok(None) => {}
@@ -125,12 +193,19 @@ pub(crate) async fn paused_accept_and_drop(
     }
     match state::action_pause_status(pool, action).await {
         Ok(Some(_)) => {
-            info!(
+            warn!(
                 source = %source,
                 delivery,
+                event,
                 action,
                 "action is paused; delivery accepted and dropped"
             );
+            record_pause_hold(
+                pool,
+                action,
+                &format!("{event} deliveries are accepted and dropped while `{action}` is paused"),
+            )
+            .await;
             true
         }
         Ok(None) => false,
@@ -150,7 +225,13 @@ pub(crate) async fn paused_accept_and_drop(
 pub(crate) async fn webhook_action_paused(pool: &DbPool, action: &str, what: &str) -> bool {
     match state::global_pause_status(pool).await {
         Ok(Some((paused_at, _))) => {
-            info!(what, paused_at = %paused_at, "globally paused; skipping");
+            warn!(what, action, paused_at = %paused_at, "globally paused; skipping");
+            record_pause_hold(
+                pool,
+                action,
+                &format!("{what} skipped while the daemon is globally paused"),
+            )
+            .await;
             return true;
         }
         Ok(None) => {}
@@ -161,7 +242,13 @@ pub(crate) async fn webhook_action_paused(pool: &DbPool, action: &str, what: &st
     }
     match state::action_pause_status(pool, action).await {
         Ok(Some(_)) => {
-            info!(what, action, "action is paused; skipping");
+            warn!(what, action, "action is paused; skipping");
+            record_pause_hold(
+                pool,
+                action,
+                &format!("{what} skipped while `{action}` is paused"),
+            )
+            .await;
             true
         }
         Ok(None) => false,
@@ -1527,6 +1614,7 @@ fn mint_summary(outcome: &MintOutcome) -> String {
         MintOutcome::SkippedTransient => "no issue (transient)".to_string(),
         MintOutcome::SkippedAttemptCap => "no issue (per-key attempt cap)".to_string(),
         MintOutcome::SkippedDailyCap => "no issue (daily run cap)".to_string(),
+        MintOutcome::SkippedMintingOff => "no issue (webhook.mint_issues is off)".to_string(),
     }
 }
 
@@ -1692,6 +1780,7 @@ async fn triage_and_mint(
                                 test_ids,
                                 log_token,
                                 m,
+                                webhook_cfg.mint_issues,
                                 spend,
                             )
                             .await;
@@ -1731,6 +1820,7 @@ async fn triage_and_mint(
                     test_ids,
                     log_token,
                     m,
+                    webhook_cfg.mint_issues,
                     spend,
                 )
                 .await;
@@ -1754,6 +1844,7 @@ async fn triage_and_mint(
             test_ids,
             log_token,
             webhook_cfg.max_runs_per_day,
+            webhook_cfg.mint_issues,
             spend,
         )
         .await;
@@ -1986,8 +2077,22 @@ async fn reopen_resolved_failure(
     test_ids: Vec<String>,
     log_token: Option<String>,
     m: ci_failure_store::FailureMatch,
+    mint_issues: bool,
     spend: &crate::usage::RunSpend,
 ) -> WebhookRunSummary {
+    // SPEC-4.4.44: with `webhook.mint_issues` off, triage reopens no issue
+    // either; the summary names the regression it left alone.
+    if !mint_issues {
+        let key = m.issue_key.as_deref().unwrap_or("its issue");
+        info!(repo = %ev.repo, run = ev.index_in_repo, %key, "webhook.mint_issues is off; regression not reopened");
+        return WebhookRunSummary {
+            text: format!(
+                "regression of {key} on {} run #{} not reopened (webhook.mint_issues is off)",
+                ev.repo, ev.index_in_repo
+            ),
+            ok: true,
+        };
+    }
     let Some(key) = m.issue_key.clone() else {
         error!(repo = %ev.repo, run = ev.index_in_repo, failure_id = m.id, "resolved ci_failures row has no issue_key");
         return WebhookRunSummary::error("ci-failure store row has no issue_key".to_string());
@@ -3040,6 +3145,7 @@ async fn route_human_pr_failure(
                             test_ids.to_vec(),
                             log_token,
                             m,
+                            webhook_cfg.mint_issues,
                             spend,
                         )
                         .await;
@@ -3091,6 +3197,7 @@ async fn route_human_pr_failure(
                 test_ids.to_vec(),
                 log_token,
                 m,
+                webhook_cfg.mint_issues,
                 spend,
             )
             .await
@@ -3407,6 +3514,7 @@ async fn classify_and_mint(
     test_ids: Vec<String>,
     log_token: Option<String>,
     max_runs_per_day: u32,
+    mint_issues: bool,
     spend: &crate::usage::RunSpend,
 ) -> WebhookRunSummary {
     // Caps, reused (not re-derived): the per-key counter is keyed by the
@@ -3426,6 +3534,7 @@ async fn classify_and_mint(
         max_attempts: ctx.defaults.max_attempts_per_key,
         daily,
         max_runs_per_day,
+        mint_issues,
     };
 
     // Surface what the blocking pipeline is doing. The blocking
@@ -3561,7 +3670,15 @@ async fn classify_and_mint(
                 }
             }
             log_mint_outcome(ev, &outcome);
-            WebhookRunSummary::decided(bucket, &outcome)
+            let mut summary = WebhookRunSummary::decided(bucket, &outcome);
+            if matches!(outcome, MintOutcome::SkippedMintingOff) {
+                // SPEC-4.4.44: the summary names the failure it did not mint.
+                summary.text = format!(
+                    "{} for {} run #{} job {job_name}",
+                    summary.text, ev.repo, ev.index_in_repo
+                );
+            }
+            summary
         }
     }
 }
@@ -3806,6 +3923,9 @@ fn log_mint_outcome(ev: &VerifiedFailureEvent, outcome: &MintOutcome) {
         MintOutcome::SkippedDailyCap => {
             warn!(repo = %ev.repo, run = ev.index_in_repo, "daily run cap reached; minted nothing")
         }
+        MintOutcome::SkippedMintingOff => {
+            info!(repo = %ev.repo, run = ev.index_in_repo, workflow = %ev.workflow_id, "webhook.mint_issues is off; minted nothing")
+        }
     }
 }
 
@@ -4044,13 +4164,6 @@ async fn forgejo_webhook(
         "webhook authenticated"
     );
 
-    if paused_accept_and_drop(&st.pool, WEBHOOK_MINT_ACTION, &source, delivery).await {
-        return StatusCode::OK.into_response();
-    }
-    if login_required_accept_and_drop(&st, &source, delivery).await {
-        return StatusCode::OK.into_response();
-    }
-
     // Decode a GitHub form-urlencoded delivery to the JSON bytes it wraps
     // (Forgejo and a GitHub JSON delivery pass through unchanged). The
     // signature above was verified over the raw `body`; everything from here
@@ -4083,6 +4196,18 @@ async fn forgejo_webhook(
         .and_then(|v| v.to_str().ok())
         .unwrap_or("")
         .to_string();
+
+    // SPEC-4.4.8, SPEC-3.5.1: the pause gate runs against the synthetic action
+    // this delivery belongs to, so pausing `webhook-triage` never drops the
+    // events automerge needs, and pausing `automerge` never drops a failure.
+    let (owner, event_label) = delivery_owner(provider, &event_type, &payload_body);
+    if paused_accept_and_drop(&st.pool, owner, event_label, &source, delivery).await {
+        return StatusCode::OK.into_response();
+    }
+    if login_required_accept_and_drop(&st, &source, delivery).await {
+        return StatusCode::OK.into_response();
+    }
+
     if event_type == PULL_REQUEST_EVENT_TYPE {
         return handle_pull_request_delivery(
             &st,
@@ -4410,7 +4535,7 @@ async fn process_pr_event(
     keygate: crate::concurrency::KeyGate,
 ) {
     // An event accepted before a pause was set must not act after it.
-    if webhook_action_paused(&pool, WEBHOOK_MINT_ACTION, "pull-request event").await {
+    if webhook_action_paused(&pool, AUTOMERGE_ACTION, "pull-request event").await {
         return;
     }
     if mint.is_none() {
@@ -4564,7 +4689,7 @@ async fn process_action_success_event(
     };
 
     // An event accepted before a pause was set must not act after it.
-    if webhook_action_paused(&pool, WEBHOOK_MINT_ACTION, "action-run success event").await {
+    if webhook_action_paused(&pool, AUTOMERGE_ACTION, "action-run success event").await {
         return;
     }
 
@@ -6267,7 +6392,7 @@ pub(crate) async fn reconcile_automerge(
 ) {
     // The reconciler writes to the forge and tracker, so it honours
     // the same pauses the webhook ingest does.
-    if webhook_action_paused(pool, WEBHOOK_MINT_ACTION, "automerge reconciler").await {
+    if webhook_action_paused(pool, AUTOMERGE_ACTION, "automerge reconciler").await {
         return;
     }
     let rows = match ci_failure_store::open_agent_prs(pool).await {
@@ -8109,6 +8234,121 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_new_failure_mints_nothing_while_minting_is_off() {
+        // SPEC-4.4.44: an unmatched failure still runs the analysis pass, but
+        // creates no issue and the summary names the failure it did not mint.
+        let pool = crate::db::test_pool().await;
+        let backend = Arc::new(StoreBackend::new());
+        let classifier: Arc<dyn FailureClassifier> = Arc::new(CountingClassifier::new());
+        let ctx = store_mint_context(pool.clone(), backend.clone(), classifier);
+        let ev = store_event(6002);
+        let log = failing_test_log("invitation_team_id", "rejects_a_stale_token", "main");
+        let mut cfg = test_webhook_cfg();
+        cfg.mint_issues = false;
+        let result = triage_and_mint(
+            &ctx,
+            None,
+            &ev,
+            log,
+            true,
+            None,
+            None,
+            true,
+            "test".to_string(),
+            None,
+            &crate::concurrency::KeyGate::new(),
+            &cfg,
+            &test_spend(),
+        )
+        .await;
+        assert!(result.ok, "{}", result.text);
+        assert!(
+            result.text.contains("mint_issues is off"),
+            "{}",
+            result.text
+        );
+        assert!(result.text.contains(&ev.repo), "{}", result.text);
+        let calls = backend.calls();
+        assert!(
+            !calls.iter().any(|c| c.starts_with("create")),
+            "no new issue: {calls:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_regression_is_not_reopened_while_minting_is_off() {
+        // SPEC-4.4.44: with `webhook.mint_issues` off a failure sharing a
+        // test with a resolved issue reopens nothing and names the issue it
+        // left alone in the run summary.
+        let pool = crate::db::test_pool().await;
+        let now = "2026-09-01T00:00:00Z";
+        let failure_id = ci_failure_store::record_failure(
+            &pool,
+            "acme/widgets",
+            "ci.yml",
+            "test",
+            None,
+            Some("PROJ-40"),
+            "resolved",
+            None,
+            now,
+        )
+        .await
+        .unwrap();
+        ci_failure_store::add_tests(
+            &pool,
+            failure_id,
+            &["invitation_team_id::create_refuses_a_foreign_tenant_team".to_string()],
+        )
+        .await
+        .unwrap();
+
+        let backend = Arc::new(StoreBackend::new());
+        let classifier: Arc<dyn FailureClassifier> = Arc::new(CountingClassifier::new());
+        let ctx = store_mint_context(pool.clone(), backend.clone(), classifier);
+        let ev = store_event(6001);
+        let log = failing_test_log(
+            "invitation_team_id",
+            "create_refuses_a_foreign_tenant_team",
+            "main",
+        );
+        let mut cfg = test_webhook_cfg();
+        cfg.mint_issues = false;
+        let result = triage_and_mint(
+            &ctx,
+            None,
+            &ev,
+            log,
+            true,
+            None,
+            None,
+            true,
+            "test".to_string(),
+            None,
+            &crate::concurrency::KeyGate::new(),
+            &cfg,
+            &test_spend(),
+        )
+        .await;
+        assert!(result.ok, "{}", result.text);
+        assert!(result.text.contains("PROJ-40"), "{}", result.text);
+        assert!(result.text.contains("not reopened"), "{}", result.text);
+
+        let calls = backend.calls();
+        assert!(
+            !calls.iter().any(|c| c.starts_with("create")
+                || c.starts_with("set_state")
+                || c.starts_with("comment")),
+            "no tracker write: {calls:?}"
+        );
+        let failure = ci_failure_store::get_failure(&pool, failure_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(failure.state, "resolved");
+    }
+
+    #[tokio::test]
     async fn a_failure_sharing_a_test_with_a_resolved_issue_reopens_it() {
         // A shared test with a RESOLVED
         // issue reopens it (a state write plus a comment) and creates none.
@@ -8592,6 +8832,7 @@ mod tests {
             max_attempts: 3,
             daily: 0,
             max_runs_per_day: 20,
+            mint_issues: true,
         }
     }
 
@@ -8822,6 +9063,42 @@ mod tests {
                 .any(|c| c == "set_field PROJ-99 AI Agent Queued"),
             "{calls:?}"
         );
+    }
+
+    #[test]
+    fn decide_mint_with_minting_off_classifies_but_creates_nothing() {
+        // SPEC-4.4.44: with `webhook.mint_issues` off the analysis still
+        // runs (the classifier is asked) but no issue is created, in any
+        // bucket.
+        let classifier = StubClassifier::new(TriageBucket::CodeFix);
+        let tracker = StubTracker::new();
+        let ev = event();
+        let mut caps = caps();
+        caps.mint_issues = false;
+        let (bucket, out) = decide_mint(
+            &classifier,
+            &tracker,
+            &mint_cfg(),
+            &route_cache(),
+            &caps,
+            &ev,
+            "error[E0308]: mismatched types".to_string(),
+            true,
+            None,
+            None,
+            false,
+            true,
+            "",
+            None,
+            &|_| {},
+            &test_spend(),
+        )
+        .unwrap();
+        assert_eq!(bucket, TriageBucket::CodeFix);
+        assert!(matches!(out, MintOutcome::SkippedMintingOff), "{out:?}");
+        assert_eq!(*classifier.calls.lock().unwrap(), 1);
+        let calls = tracker.calls();
+        assert!(!calls.iter().any(|c| c.starts_with("create")), "{calls:?}");
     }
 
     #[test]
@@ -13096,12 +13373,14 @@ mod tests {
             assert_eq!(r2.status(), StatusCode::CONFLICT);
         }
 
+        /// SPEC-3.5.1: a `pull_request` delivery belongs to `automerge`
+        /// (SPEC-3.5.1), so pausing `automerge` accepts and drops it.
         #[tokio::test]
-        async fn pull_request_event_paused_action_accepts_and_drops() {
+        async fn pull_request_event_paused_automerge_accepts_and_drops() {
             let _env = crate::secrets::key_file_env_lock().await;
             let tmp = tempfile::tempdir().unwrap();
             let (st, _rx, mut pr_rx) = state_with_pr_events(tmp.path()).await;
-            state::action_pause_set(&st.pool, WEBHOOK_MINT_ACTION, Some("maintenance"))
+            state::action_pause_set(&st.pool, AUTOMERGE_ACTION, Some("maintenance"))
                 .await
                 .unwrap();
             let raw = pull_request_payload("contoso/claude-run", 42, "closed", true);
@@ -13115,6 +13394,36 @@ mod tests {
             .await;
             assert_eq!(resp.status(), StatusCode::OK);
             assert!(pr_rx.try_recv().is_err());
+        }
+
+        /// SPEC-3.5.1: pausing `webhook-triage` no longer drops a
+        /// `pull_request` delivery; it reaches the merge-event consumer.
+        #[tokio::test]
+        async fn pull_request_event_still_dispatches_while_webhook_triage_paused() {
+            let _env = crate::secrets::key_file_env_lock().await;
+            let tmp = tempfile::tempdir().unwrap();
+            let (st, _rx, mut pr_rx) = state_with_pr_events(tmp.path()).await;
+            state::action_pause_set(&st.pool, WEBHOOK_MINT_ACTION, Some("stop minting"))
+                .await
+                .unwrap();
+            let raw = pull_request_payload("contoso/claude-run", 42, "closed", true);
+            let sig = sign(SECRET_A.as_bytes(), raw.as_bytes());
+            let resp = forgejo_webhook(
+                State(st),
+                Path(("forgejo".to_string(), SOURCE_A.to_string())),
+                headers_with_event(
+                    Some(&sig),
+                    Some("pr-triage-paused"),
+                    Some(PULL_REQUEST_EVENT_TYPE),
+                ),
+                Bytes::from(raw),
+            )
+            .await;
+            assert!(resp.status().is_success(), "{}", resp.status());
+            assert!(
+                pr_rx.try_recv().is_ok(),
+                "the merge event must be dispatched"
+            );
         }
 
         #[tokio::test]
@@ -15431,16 +15740,69 @@ mod tests {
             assert_eq!(row_state(&pool).await, "open");
         }
 
+        /// SPEC-3.3.14: pausing `automerge` holds the reconciler, which makes
+        /// no forge call and records one warning event on `automerge` naming
+        /// the skip, so the held merge is visible.
         #[tokio::test]
-        async fn reconciler_does_nothing_while_webhook_action_paused() {
+        async fn reconciler_does_nothing_while_automerge_paused() {
             let pool = crate::db::test_pool().await;
             let dir = tempfile::tempdir().unwrap();
             write_youtrack_action(dir.path(), "yt", true);
             seed_open_row(&pool).await;
-            state::action_pause_set(&pool, WEBHOOK_MINT_ACTION, Some("test"))
+            state::action_pause_set(&pool, AUTOMERGE_ACTION, Some("test"))
                 .await
                 .unwrap();
             let backend = Arc::new(StoreBackend::new().with_pr_status("success", true));
+            let ctx = ctx_for(pool.clone(), backend.clone(), dir.path());
+
+            for _ in 0..2 {
+                reconcile_automerge(
+                    &pool,
+                    &ctx,
+                    &crate::concurrency::KeyGate::new(),
+                    &mut std::collections::HashMap::new(),
+                )
+                .await;
+            }
+            assert!(backend.calls().is_empty(), "{:?}", backend.calls());
+            let held: Vec<_> = state::run_events_for_action(&pool, AUTOMERGE_ACTION, 50)
+                .await
+                .unwrap()
+                .into_iter()
+                .filter(|e| e.context.as_deref() == Some(PAUSE_HOLD_CONTEXT))
+                .collect();
+            assert_eq!(
+                held.len(),
+                1,
+                "one warning, deduplicated across passes: {held:?}"
+            );
+            assert_eq!(held[0].level, "warn");
+            assert!(
+                held[0]
+                    .message
+                    .contains("automerge reconciler skipped while `automerge` is paused"),
+                "{}",
+                held[0].message
+            );
+        }
+
+        /// SPEC-3.3.14: pausing `webhook-triage` (to stop triage and minting)
+        /// no longer holds the reconciler: a green, mergeable agent PR still
+        /// merges. Before the change this made no forge call at all.
+        #[tokio::test]
+        async fn reconciler_keeps_merging_while_webhook_triage_paused() {
+            let pool = crate::db::test_pool().await;
+            let dir = tempfile::tempdir().unwrap();
+            write_youtrack_action(dir.path(), "yt", true);
+            seed_open_row(&pool).await;
+            state::action_pause_set(&pool, WEBHOOK_MINT_ACTION, Some("stop minting"))
+                .await
+                .unwrap();
+            let backend = Arc::new(
+                StoreBackend::new()
+                    .with_open_prs(vec![pr(7, "")])
+                    .with_pr_status("success", true),
+            );
             let ctx = ctx_for(pool.clone(), backend.clone(), dir.path());
 
             reconcile_automerge(
@@ -15450,7 +15812,8 @@ mod tests {
                 &mut std::collections::HashMap::new(),
             )
             .await;
-            assert!(backend.calls().is_empty(), "{:?}", backend.calls());
+            let calls = backend.calls();
+            assert!(calls.iter().any(|c| c == "merge_pr 7"), "{calls:?}");
         }
 
         #[tokio::test]

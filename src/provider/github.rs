@@ -27,6 +27,7 @@
 use std::path::Path;
 use std::sync::Arc;
 
+use serde::Deserialize;
 use serde_json::{json, Value};
 
 use super::cli::{
@@ -1365,6 +1366,89 @@ impl Forge for GithubForge {
 
     fn pr_ci_state(&self, _host: &str, _repo: &str, _pr_number: u64) -> Result<String> {
         Err(unsupported("pr_ci_state"))
+    }
+
+    /// `gh pr view <n> --repo <repo> --json number,title,body,state,merged,
+    /// headRefName,baseRefName,url`, run with the action's PAT as `GH_TOKEN`
+    /// exactly as the other reads above. Backs `SPEC-3.6.8`'s closed-PR
+    /// comment-command route.
+    fn pr_detail(&self, _host: &str, repo: &str, pr_number: u64) -> Result<super::ForgePrDetail> {
+        let envs: Vec<(&str, &str)> = match &self.token {
+            Some(t) => vec![("GH_TOKEN", t.as_str())],
+            None => Vec::new(),
+        };
+        let number_str = pr_number.to_string();
+        let args = [
+            "pr",
+            "view",
+            &number_str,
+            "--repo",
+            repo,
+            "--json",
+            "number,title,body,state,merged,headRefName,baseRefName,url",
+        ];
+        let out = self.run_gh_read(&args, &envs)?;
+        if !out.ok {
+            return Err(Error::CliFailed {
+                binary: self.gh.clone(),
+                args: args.join(" "),
+                exit_code: out.exit_code,
+                stderr: out.stderr.trim().to_string(),
+            });
+        }
+        #[derive(Deserialize)]
+        struct View {
+            number: u64,
+            #[serde(default)]
+            title: String,
+            #[serde(default)]
+            body: String,
+            #[serde(default)]
+            state: String,
+            #[serde(default)]
+            merged: bool,
+            #[serde(default, rename = "headRefName")]
+            head_ref_name: String,
+            #[serde(default, rename = "baseRefName")]
+            base_ref_name: String,
+            #[serde(default)]
+            url: String,
+        }
+        let view: View = serde_json::from_str(&out.stdout).map_err(|e| Error::CliParse {
+            binary: self.gh.clone(),
+            context: "gh pr view --json".to_string(),
+            source: e,
+        })?;
+        Ok(super::ForgePrDetail {
+            number: view.number,
+            title: view.title,
+            body: view.body,
+            state: view.state.to_lowercase(),
+            merged: view.merged,
+            head_ref: view.head_ref_name,
+            base_ref: view.base_ref_name,
+            html_url: view.url,
+        })
+    }
+
+    /// `gh pr diff <n> --repo <repo>`, run with the action's PAT as `GH_TOKEN`.
+    fn pr_diff(&self, _host: &str, repo: &str, pr_number: u64) -> Result<String> {
+        let envs: Vec<(&str, &str)> = match &self.token {
+            Some(t) => vec![("GH_TOKEN", t.as_str())],
+            None => Vec::new(),
+        };
+        let number_str = pr_number.to_string();
+        let args = ["pr", "diff", &number_str, "--repo", repo];
+        let out = self.run_gh_read(&args, &envs)?;
+        if !out.ok {
+            return Err(Error::CliFailed {
+                binary: self.gh.clone(),
+                args: args.join(" "),
+                exit_code: out.exit_code,
+                stderr: out.stderr.trim().to_string(),
+            });
+        }
+        Ok(out.stdout)
     }
 
     /// `gh pr view <n> --repo <repo> --json state,mergeable,mergeStateStatus,
@@ -4183,6 +4267,55 @@ mod tests {
         );
         let prs = forge.list_open_prs("github.com", "octo/widget").unwrap();
         assert_eq!(prs[0].draft, Some(true));
+    }
+
+    #[test]
+    fn pr_detail_parses_gh_json_and_lowercases_state() {
+        let json = r#"{"number":7,"title":"Add feature","body":"desc","state":"MERGED","merged":true,"headRefName":"feature","baseRefName":"main","url":"https://github.com/octo/widget/pull/7"}"#;
+        let runner = Arc::new(StubRunner::new().ok(
+            "gh",
+            &[
+                "pr",
+                "view",
+                "7",
+                "--repo",
+                "octo/widget",
+                "--json",
+                "number,title,body,state,merged,headRefName,baseRefName,url",
+            ],
+            json,
+        ));
+        let forge = GithubForge::new(
+            runner,
+            "https://api.githubcopilot.com/mcp/".into(),
+            Some("ghp_secret".into()),
+        );
+        let detail = forge.pr_detail("github.com", "octo/widget", 7).unwrap();
+        assert_eq!(detail.number, 7);
+        assert_eq!(detail.title, "Add feature");
+        assert_eq!(detail.body, "desc");
+        assert_eq!(detail.state, "merged");
+        assert!(detail.merged);
+        assert_eq!(detail.head_ref, "feature");
+        assert_eq!(detail.base_ref, "main");
+        assert_eq!(detail.html_url, "https://github.com/octo/widget/pull/7");
+    }
+
+    #[test]
+    fn pr_diff_returns_the_raw_diff_text() {
+        let diff = "diff --git a/f b/f\n+added\n";
+        let runner = Arc::new(StubRunner::new().ok(
+            "gh",
+            &["pr", "diff", "7", "--repo", "octo/widget"],
+            diff,
+        ));
+        let forge = GithubForge::new(
+            runner,
+            "https://api.githubcopilot.com/mcp/".into(),
+            Some("ghp_secret".into()),
+        );
+        let out = forge.pr_diff("github.com", "octo/widget", 7).unwrap();
+        assert_eq!(out, diff);
     }
 
     #[test]
