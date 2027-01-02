@@ -14247,6 +14247,14 @@ mod tests {
             .await
             .unwrap();
             assert_eq!(bad.status(), StatusCode::UNPROCESSABLE_ENTITY);
+            let body = axum::body::to_bytes(bad.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            let html = String::from_utf8_lossy(&body);
+            assert!(
+                html.contains(r#"class="card error-card" role="alert""#),
+                "the rejected section's error card is marked for scroll-into-view and exposes role=alert: {html}"
+            );
             assert!(s
                 .api
                 .settings
