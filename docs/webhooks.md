@@ -141,7 +141,10 @@ a `run_events` row naming the source, and the run finishes `ok = false` - it is 
 `mint::mint` itself no longer applies a bot-loop or open-PR guard of its own (the old `SkippedBotLoop` /
 `MintOutcome::SkippedOpenPr`, and `is_bot_loop`): the caller now decides open-PR routing, including the
 agent's-own-PR case, before `mint` is ever reached. `config.mint.bot_logins` is unchanged and still used by the
-`/claude` PR-comment listener's own, separate bot-login check.
+`/claude` PR-comment listener's own, separate bot-login check. That listener serves a command on a closed or merged
+pull request too (`SPEC-3.6.8`): it is never refused for the PR's state, it runs against the PR's base branch instead
+of the open-PR route's head branch, and it commits, pushes, and opens nothing. See
+[docs/comment-commands.md](comment-commands.md) for the full behavior of every comment-command route.
 
 **the listener has its own `enabled` switch.** `config.webhook.enabled` defaults `false`; while off, `POST /webhooks/forgejo/triage/<source>` 404s every request regardless of `sources` (logged as `"webhook rejected: disabled"`, distinct from an unknown-source 404), ahead of any source lookup. A Settings save that sets it `true` is rejected unless `sources` is non-empty and every source carries `secret_ref`, naming every offending source, so "enabled" can never mean "accepting requests with no real authentication configured behind it." At `serve` start, a stored document with `sources` already configured but `enabled` unset (the state an upgrade from a version with no such flag deserializes to) logs one `warn` naming the section.
 
