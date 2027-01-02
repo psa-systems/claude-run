@@ -731,6 +731,33 @@ PR comment "/claude ..." -> webhook -> authorize -> claude session -> push withi
   in the reply and is never read as success. All other rules of `SPEC-3.6.1` through `SPEC-3.6.7` apply. A synthetic
   (runner-dispatched) command on a closed PR runs no `claude`, posts no reply and is logged at `info`.
 
+- **SPEC-3.6.9**: A named command is an instruction whose first line, after `comment.trigger`, is exactly one of
+  `resolve-conflicts`, `fix-checks` (alias `fix-check`) or `implement`, compared without regard to case. Later lines are
+  extra context for the command. Any other instruction is free-form and is not affected by `SPEC-3.6.9` through
+  `SPEC-3.6.14`. The help reply lists every named command and the threads it runs on.
+
+- **SPEC-3.6.10**: A named command posted on a thread it does not run on, or whose precondition fails, is answered
+  `**No.**` with the reason. It runs no `claude`, creates no issue and pushes nothing. A precondition that cannot be read
+  is answered `**Blocked.**` with the cause and is never read as met or as "nothing to do".
+
+- **SPEC-3.6.11**: `resolve-conflicts` runs on an open pull request. It merges the pull request's base branch into the
+  head branch and resolves every conflict. A pull request already up to date with its base is answered `**No.**`. A file
+  left unmerged or carrying a conflict marker is never pushed. The push gate of `SPEC-3.6.3` applies.
+
+- **SPEC-3.6.12**: `fix-checks` runs on an open pull request. It collects every failed check on the head commit, not only
+  the most recent run, and passes each failing job's tailed log to Claude as data (`SPEC-3.6.4`). No failed check is
+  answered `**No.**`, naming any check still pending. A failed check whose log cannot be read is named in the reply; if
+  no log can be read, the reply is `**Blocked.**`. The reply states which checks the run addressed and which it did not.
+  The push gate of `SPEC-3.6.3` applies.
+
+- **SPEC-3.6.13**: `implement` runs on a merged pull request whose head branch is `specification`. The agent creates one
+  implementing issue that names every requirement id the pull request added or changed, describes any requirement it
+  removed, and links back to the pull request. Before creating it, the runner verifies that each named id is present on
+  the default branch and each removed requirement is absent from it. Project, linking and queueing follow `SPEC-3.6.8`.
+
+- **SPEC-3.6.14**: `implement` creates at most one issue per pull request. A repeat command replies with the existing key
+  and creates nothing.
+
 ### 3.7 Pause, cancel and readiness
 
 - **SPEC-3.7.1**: Global and per-action pause are stored in the database and survive restart. Paused webhook deliveries are acknowledged
