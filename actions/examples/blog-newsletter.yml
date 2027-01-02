@@ -134,8 +134,12 @@ pre:
     }
     let body = (if ($page.body | describe) == "binary" { $page.body | decode utf-8 } else { $page.body })
     # Scripts, styles and comments are no part of the article; dropping them saves tokens.
-    $body
-    | str replace --all --regex '(?is)<(script|style|svg|noscript|template)\b.*?</\1\s*>' ''
+    # One plain expression per tag: a back reference or `\b` makes nu's regex backtrack,
+    # which stops it on a page of about 900 KB, and an embedded image makes a post that big.
+    ["script" "style" "svg" "noscript" "template"]
+    | reduce --fold $body {|tag, html|
+        $html | str replace --all --regex $"\(?is\)<($tag)\(\\s[^>]*\)?>.*?</($tag)\\s*>" ''
+    }
     | str replace --all --regex '(?s)<!--.*?-->' ''
     | save $page_path
 prompt: |

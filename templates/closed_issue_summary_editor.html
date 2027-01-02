@@ -22,7 +22,7 @@
 </div>
 
 {% if let Some(e) = error %}
-<div class="card" style="border-color: var(--bad); margin-bottom: 16px;">{{ crate::web::shell::icon("failure")|safe }} 
+<div class="card error-card" role="alert" style="border-color: var(--bad); margin-bottom: 16px;">{{ crate::web::shell::icon("failure")|safe }} 
   <strong style="color: var(--bad);">Not saved - validation failed</strong>
   <pre class="stream" style="max-height: 240px; margin: 8px 0 0;">{{ e }}</pre>
 </div>
@@ -78,6 +78,8 @@
   {% call m::limits_block(form.common.limit_max_attempts_per_key, form.common.limit_max_runs_per_day, form.common.limit_claude_timeout_seconds, form.common.limit_daily_budget_usd, form.common.limit_run_budget_usd, form.common.limit_budget_warn_fraction, form.common.limit_max_issues_per_run) %}
 
   {% call m::review_block(form.common.limit_review_timeout_seconds) %}
+
+  {% call m::step_timeout_block(form.common.limit_step_timeout_seconds) %}
 
   {% call m::concurrency_block(form.common.concurrency_max_parallel, form.common.concurrency_key, form.common.concurrency_max_ci_in_flight_per_repo) %}
 

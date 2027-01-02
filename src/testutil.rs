@@ -502,3 +502,14 @@ pub fn capture_logs<T>(f: impl FnOnce() -> T) -> (T, String) {
     let logs = capture.text();
     (out, logs)
 }
+
+/// A fresh random placeholder credential (32 lowercase hex characters).
+///
+/// Tests that need a secret to redact or carry generate it here, so no
+/// credential-shaped literal sits in the source for the secrets scan to flag.
+pub fn random_secret() -> String {
+    let mut bytes = [0u8; 16];
+    getrandom::getrandom(&mut bytes)
+        .unwrap_or_else(|e| panic!("generating a test secret from the OS RNG: {e}"));
+    hex::encode(bytes)
+}

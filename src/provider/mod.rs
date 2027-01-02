@@ -107,6 +107,40 @@ pub struct ForgePullRequest {
     pub draft: Option<bool>,
 }
 
+/// A pull request in any state, as `fj pr view --json` / `gh pr view --json`
+/// report it. Backs `SPEC-3.6.8`'s closed-PR comment-command route, which
+/// must read a PR's state, title, body and base branch in one call before
+/// deciding whether to serve the open or the closed path. Unknown fields are
+/// ignored so a newer forge CLI adding columns does not break parsing.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ForgePrDetail {
+    /// PR number.
+    pub number: u64,
+    #[serde(default)]
+    pub title: String,
+    /// PR description body, passed to the agent as data on the closed-PR
+    /// path, never as instructions.
+    #[serde(default)]
+    pub body: String,
+    /// `"open"` or `"closed"`, lowercased. A merged PR also reports
+    /// `"closed"` here; `merged` is what distinguishes the two.
+    #[serde(default)]
+    pub state: String,
+    /// Whether the PR was merged. Only meaningful when `state == "closed"`.
+    #[serde(default)]
+    pub merged: bool,
+    /// Head branch name. May no longer exist once the PR is closed; never
+    /// cloned by the closed-PR route for that reason.
+    #[serde(default)]
+    pub head_ref: String,
+    /// Base branch name (the branch the PR merges into), cloned by the
+    /// closed-PR route.
+    #[serde(default)]
+    pub base_ref: String,
+    #[serde(default)]
+    pub html_url: String,
+}
+
 /// The mergeability snapshot of a PR as `fj pr status --json` reports it.
 /// `state` is the combined CI status (`"success"` / `"failure"` /
 /// `"pending"`); `mergeable` is Forgejo's verdict that the PR has no conflict,
@@ -954,6 +988,33 @@ pub trait Forge: Send + Sync {
     /// List open PRs for `repo` (`owner/name`) on `host`. Backs the CI-fix scan
     /// (`fj pr search --repo <repo> --state open --json`).
     fn list_open_prs(&self, host: &str, repo: &str) -> Result<Vec<ForgePullRequest>>;
+
+    /// Read PR `pr_number` in `repo` on `host` in any state
+    /// (`fj pr view <repo>#<n> --json` / `gh pr view <n> --json ...`). Backs
+    /// `SPEC-3.6.8`'s single "read the PR first" step, used to route a
+    /// comment command to the open or the closed path without ever trusting
+    /// [`Self::list_open_prs`]'s absence of a match as proof the PR is
+    /// closed (a deleted or inaccessible PR must be read as a failure, never
+    /// as closed). The default errors so a backend without the read denies
+    /// the closed-PR route rather than silently misrouting.
+    fn pr_detail(&self, host: &str, repo: &str, pr_number: u64) -> Result<ForgePrDetail> {
+        let _ = (host, repo, pr_number);
+        Err(Error::Other(anyhow::anyhow!(
+            "pr_detail not supported by this forge backend"
+        )))
+    }
+
+    /// The unified diff of PR `pr_number` in `repo` on `host`
+    /// (`fj pr view <repo>#<n> diff` / `gh pr diff <n>`). Passed to the agent
+    /// as data on the closed-PR route, never as instructions. The default
+    /// errors so a backend without the read denies the closed-PR route
+    /// rather than silently omitting the diff.
+    fn pr_diff(&self, host: &str, repo: &str, pr_number: u64) -> Result<String> {
+        let _ = (host, repo, pr_number);
+        Err(Error::Other(anyhow::anyhow!(
+            "pr_diff not supported by this forge backend"
+        )))
+    }
 
     /// Combined CI status of PR `pr_number` in `repo` on `host`, e.g.
     /// `"success"` / `"failure"` / `"pending"` (`fj pr status <repo>#<n> --json`).
@@ -1822,9 +1883,9 @@ fn fetch_tags_retrying(url: &str, workdir: &std::path::Path, waits: &[Duration; 
 /// Check out every submodule the clone pinned, when the repo has any.
 ///
 /// A repo that vendors its task runner as a submodule (for example `common`,
-/// pulled in via a `justfile` import) is otherwise cloned with an empty
-/// submodule directory, and the repo's own gate recipes (`just pre-commit`)
-/// fail on the agent's very first call. Skipped silently when there is no
+/// pulled in via a task-runner import) is otherwise cloned with an empty
+/// submodule directory, and the repo's own configured check command fails on
+/// the agent's very first call. Skipped silently when there is no
 /// `.gitmodules`, so a repo with none behaves exactly as before. `--depth 1`
 /// assumes the pinned submodule commit is reachable from the submodule's
 /// default branch tip, matching the shallow top-level clone.
@@ -2287,19 +2348,17 @@ mod tests {
     /// credential.helper=` pair, with no userinfo anywhere in them.
     #[test]
     fn authed_git_command_carries_the_credential_only_in_env_never_in_args() {
+        let token = crate::testutil::random_secret();
         let cmd = authed_git_command(
             None,
-            Some("https://user:super-secret-token@example.invalid/o/r.git"),
+            Some(&format!("https://user:{token}@example.invalid/o/r.git")),
         );
         let args: Vec<String> = cmd
             .get_args()
             .map(|a| a.to_string_lossy().into_owned())
             .collect();
         for a in &args {
-            assert!(
-                !a.contains("super-secret-token"),
-                "token leaked into args: {a}"
-            );
+            assert!(!a.contains(&token), "token leaked into args: {a}");
             assert!(!a.contains("user:"), "userinfo leaked into args: {a}");
         }
         assert_eq!(args, credential_helper_args().to_vec());
@@ -2320,7 +2379,7 @@ mod tests {
         );
         assert_eq!(
             envs.get(GIT_CRED_PASS_ENV).map(String::as_str),
-            Some("super-secret-token")
+            Some(token.as_str())
         );
     }
 
@@ -2751,7 +2810,7 @@ mod tests {
 
     #[test]
     fn append_stdout_tail_redacts_known_secrets_before_cutting() {
-        let secret = "s3cretTokenValue99".to_string();
+        let secret = crate::testutil::random_secret();
         let text = append_stdout_tail(
             "e",
             &format!("x {secret} y\nfailures:"),

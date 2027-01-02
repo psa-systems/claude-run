@@ -15,7 +15,7 @@
 {% endif %}{% endif %}
 
 {% if let Some(e) = error %}
-<div class="card" style="border-color: var(--bad); margin-bottom: 16px;">{{ crate::web::shell::icon("failure")|safe }} 
+<div class="card error-card" role="alert" style="border-color: var(--bad); margin-bottom: 16px;">{{ crate::web::shell::icon("failure")|safe }} 
   <strong style="color: var(--bad);">Not saved - validation failed</strong>
   <pre class="stream" style="max-height: 240px; margin: 8px 0 0;">{{ e }}</pre>
 </div>

@@ -63,9 +63,9 @@ internal_names_exempt_paths := ".forgejo/workflows/ .gitmodules renovate.json Do
 # pre-push spelling check for a push to `specification` fails without it.
 cspell_version := "10.5.2"
 
-# Same value as the check-secrets job's kingfisher_skip_regex in check.yml (PSTD-1.8.5). The age fragment covers a retired test-only key still in git history. It uses bracket
+# Same value as the check-secrets job's kingfisher_skip_regex in check.yml (PSTD-1.8.5). The s3cretTokenValue99 and super-secret-token entries cover the static test tokens the provider tests used before they generated them at run time, and the age fragment a retired test-only key; both are still in git history, which the scan reads. It uses bracket
 # classes, not backslashes, because the recipe's double quotes would unescape a backslash.
-secrets_kingfisher_skip_regex := "claude_run:(claude_run|secret|[(][$]password[)]|<that password>)@|^x-access-token$|oauth2:(secret|tok|tok-123|[(][$]pat[)])@|ghp_(secret|from_login|action)@|user:s3cr3t@|bot:s3cretTokenValue99@|user:(pass|TOKEN|super-secret-token)@|^AGE-SECRET-KEY-1LSVGU4WF5[A-Z0-9]+$"
+secrets_kingfisher_skip_regex := "claude_run:(claude_run|secret|[(][$]password[)]|<that password>)@|^x-access-token$|oauth2:(secret|tok|tok-123|[(][$]pat[)])@|ghp_(secret|from_login|action)@|user:s3cr3t@|bot:s3cretTokenValue99@|user:(pass|TOKEN|super-secret-token)@|^(s3cretTokenValue99|super-secret-token|pass|TOKEN)$|^AGE-SECRET-KEY-1LSVGU4WF5[A-Z0-9]+$"
 
 # Same value as the check-secrets job's noseyparker_secret_exclude_regex in check.yml: the `rpassword` crate pin in Cargo.toml reads as a password.
 secrets_noseyparker_secret_exclude_regex := "[0-9]+([.][0-9]+)+"
@@ -105,6 +105,11 @@ watch:
 [group: 'dev']
 test-postgres:
     cargo run -- test-postgres -- cargo test
+
+# Boot a throwaway standalone claude-run and run the Playwright E2E suite (e2e/) against it. See e2e/README.md.
+[group: 'dev']
+e2e:
+    nu scripts/e2e.nu
 
 # -- Migrations ---------------------------------------------------------------
 

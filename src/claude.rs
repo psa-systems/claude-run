@@ -1112,7 +1112,7 @@ fn stream_has_terminal_result(stream_log: &Path) -> std::io::Result<bool> {
 ///
 /// SPEC-3.2.4: "a cancellation or a timeout signals the whole tree ... at
 /// once rather than leaving a descendant orphaned."
-fn terminate_group(child: &mut Child, pgid: i32) -> std::io::Result<ExitStatus> {
+pub(crate) fn terminate_group(child: &mut Child, pgid: i32) -> std::io::Result<ExitStatus> {
     unsafe {
         libc::kill(-pgid, libc::SIGTERM);
     }

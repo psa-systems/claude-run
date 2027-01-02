@@ -81,14 +81,7 @@ fn is_check_kind(kind: &str) -> bool {
 fn check_type<'a>(kind: &str, label: &'a str) -> Option<&'a str> {
     match kind {
         "gate" => Some(label),
-        "check"
-            if matches!(
-                label,
-                "pre-commit" | "pre-push" | "check" | "verify" | "ad-hoc"
-            ) =>
-        {
-            Some(label)
-        }
+        "check" if label == "check" => Some(label),
         _ => None,
     }
 }
@@ -314,7 +307,7 @@ pub fn milestones(rows: &[StepRow]) -> Vec<Milestone> {
 }
 
 /// SPEC-3.15.3: what the `Type` column's check-type names mean.
-const LEGEND: &str = "`pre-commit`, `pre-push`, `check` and `verify` are the repo's own recipes run by the agent, `ad-hoc` is any other test or lint command the agent chose to run, and a gate command is run by the runner.";
+const LEGEND: &str = "`check` is the configured check command run by the agent, and a gate command is run by the runner.";
 
 /// SPEC-3.15.2: `Other time before` cell text, each bucket as its name
 /// and `format_secs` duration, largest first, joined with `, `; empty when
@@ -655,12 +648,12 @@ mod tests {
     #[test]
     fn a_mixed_type_check_fold_joins_distinct_types_in_order() {
         let rows = [
-            check_row(1, "pre-commit", 0, 10, true),
-            check_row(1, "ad-hoc", 10, 20, true),
+            check_row(1, "check", 0, 10, true),
+            gate_row(1, "./ci/check-docker.sh", 10, 20, true),
         ];
         let list = render_rows(&rows, "Checks 2", false);
         assert!(
-            list.contains("| 1 | Checks 1 | pre-commit, ad-hoc | 0:20 |  | 0:20 |"),
+            list.contains("| 1 | Checks 1 | check, ./ci/check-docker.sh | 0:20 |  | 0:20 |"),
             "{list}"
         );
     }
@@ -668,10 +661,10 @@ mod tests {
     /// SPEC-3.15.3: a `gate` row's type is the gate command itself.
     #[test]
     fn a_gate_rows_type_is_its_gate_command() {
-        let rows = [gate_row(1, "just check-docker", 0, 15, true)];
+        let rows = [gate_row(1, "./ci/check-docker.sh", 0, 15, true)];
         let list = render_rows(&rows, "Checks 2", false);
         assert!(
-            list.contains("| 1 | Checks 1 | just check-docker | 0:15 |  | 0:15 |"),
+            list.contains("| 1 | Checks 1 | ./ci/check-docker.sh | 0:15 |  | 0:15 |"),
             "{list}"
         );
     }
@@ -681,13 +674,13 @@ mod tests {
     #[test]
     fn a_per_stage_sub_step_does_not_add_its_own_type() {
         let rows = [
-            check_row(1, "pre-push", 0, 5, true),
+            check_row(1, "check", 0, 5, true),
             check_row(1, "fmt", 5, 10, true),
             check_row(1, "clippy", 10, 20, true),
         ];
         let list = render_rows(&rows, "Checks 2", false);
         assert!(
-            list.contains("| 1 | Checks 1 | pre-push | 0:20 |  | 0:20 |"),
+            list.contains("| 1 | Checks 1 | check | 0:20 |  | 0:20 |"),
             "{list}"
         );
     }
@@ -958,7 +951,7 @@ mod tests {
         rec.record(
             "initial",
             crate::attempt_steps::StepKind::Check,
-            "pre-push",
+            "check",
             at(0),
             at(90),
             true,
@@ -967,7 +960,7 @@ mod tests {
         .await;
         let list = render_for(&pool, "youtrack", "T-9", "Verdict").await;
         assert!(
-            list.contains("| 1 | Checks 1 | pre-push | 1:30 |  | 1:30 |"),
+            list.contains("| 1 | Checks 1 | check | 1:30 |  | 1:30 |"),
             "{list}"
         );
         assert!(

@@ -81,6 +81,14 @@ file and the prompt disagree, the prompt wins. In outline you MAY:
 - Update, comment on, and link the issues YOU created during this run.
 - Comment on the triggering issue itself. The runner still posts its own
   outcome comment; do not duplicate it.
+- A `/claude` comment command on a CLOSED pull request: there is no triggering
+  YouTrack issue on this path, so this is the one case where you may create an
+  issue with nothing of your own to link it to. That session's own prompt is
+  authoritative: it names the single project you may create issues in, it
+  requires every created issue to carry a back link to the pull request in its
+  description, and it forbids setting `State` or `AI Agent` yourself, the same
+  as everywhere else in this file. You do not clone a different branch, commit,
+  push, or touch the pull request's own state on this path.
 
 Hard bans, lifted only where the job prompt explicitly names an exception:
 

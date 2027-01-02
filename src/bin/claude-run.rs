@@ -112,7 +112,13 @@ enum Cmd {
     Trigger { action: String },
     /// Cancel an in-flight run by id. Requires a running daemon (the run lives
     /// inside it). Idempotent: a clear no-op when the run is not in flight.
-    Cancel { run_id: i64 },
+    Cancel {
+        run_id: i64,
+        /// Cancel only this job (issue key) of the run, leaving its other jobs
+        /// running. `youtrack` runs only (SPEC-3.7.6).
+        #[arg(long, value_name = "KEY")]
+        job: Option<String>,
+    },
     /// Pause global / per-action scheduling. With no `action`, pauses globally.
     Pause {
         action: Option<String>,
@@ -548,7 +554,7 @@ async fn real_main(
             restart(detach, no_socket, cli.actions_dir.as_deref(), &paths).await
         }
         Cmd::Trigger { action } => trigger(&action, &paths).await,
-        Cmd::Cancel { run_id } => cancel_run(run_id, &paths).await,
+        Cmd::Cancel { run_id, job } => cancel_run(run_id, job.as_deref(), &paths).await,
         Cmd::Pause { action, reason } => pause(action, reason, &paths, &db_target).await,
         Cmd::Resume { action } => resume(action, &paths, &db_target).await,
         Cmd::Status => status(&paths, &db_target).await,
@@ -911,7 +917,11 @@ async fn trigger(action: &str, paths: &cfg::Paths) -> claude_run::error::Result<
 /// SPEC-4.1.1 through SPEC-4.1.4: `cancel` is the other command that fails outright with no
 /// DB-direct fallback, since an in-flight run's cancellation token only
 /// exists inside the daemon process (SPEC-3.7.1 through SPEC-3.7.3).
-async fn cancel_run(run_id: i64, paths: &cfg::Paths) -> claude_run::error::Result<i32> {
+async fn cancel_run(
+    run_id: i64,
+    job: Option<&str>,
+    paths: &cfg::Paths,
+) -> claude_run::error::Result<i32> {
     let sock = daemon::daemon_socket_path(paths);
     if !DaemonClient::is_reachable(&sock) {
         return Err(daemon_unreachable(
@@ -921,9 +931,28 @@ async fn cancel_run(run_id: i64, paths: &cfg::Paths) -> claude_run::error::Resul
         ));
     }
     let c = DaemonClient::new(&sock);
-    let v: serde_json::Value = c.post(&format!("/runs/{}/cancel", run_id), None).await?;
+    // SPEC-3.7.6: `--job` cancels one job of the run.
+    let path = match job {
+        Some(key) => format!("/runs/{run_id}/jobs/{}/cancel", encode_path_segment(key)),
+        None => format!("/runs/{run_id}/cancel"),
+    };
+    let v: serde_json::Value = c.post(&path, None).await?;
     jsonfmt::print_json(&v)?;
     Ok(exit::OK)
+}
+
+/// Percent-encode one URL path segment: every byte outside the RFC 3986
+/// unreserved set, so a job key can never add a path segment or a query.
+fn encode_path_segment(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for b in s.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
 }
 
 /// SPEC-4.1.1 through SPEC-4.1.4: `pause` (global or per-action) prefers the daemon API when
@@ -1389,6 +1418,14 @@ async fn secret_cmd(
 
 #[cfg(test)]
 mod tests {
+    /// SPEC-3.7.6: `cancel --job` encodes the key as one path segment, so a
+    /// key can never add a segment or a query to the route.
+    #[test]
+    fn encode_path_segment_keeps_a_key_to_one_segment() {
+        assert_eq!(super::encode_path_segment("PROJ-12"), "PROJ-12");
+        assert_eq!(super::encode_path_segment("a/b?c"), "a%2Fb%3Fc");
+    }
+
     use super::*;
     use clap::Parser;
 

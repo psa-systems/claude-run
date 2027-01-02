@@ -194,6 +194,17 @@
 </label>
 {% endmacro %}
 
+{# SPEC-3.1.6, SPEC-4.3.81: the per-step limit; this kind runs no script steps, but the key is in its schema. #}
+{% macro step_timeout_block(step_timeout_seconds) %}
+<div class="card">
+  <h3>Script steps</h3>
+  <div class="grid2">
+    {% call numfield("Step timeout (seconds)", "limit_step_timeout_seconds", step_timeout_seconds, "unset = 600; 0 is rejected", "1") %}
+  </div>
+  <p class="hint dim">Limit for each script step (<code>input.command</code>, <code>filter</code>, <code>pre</code>, <code>prompt</code>, <code>post</code>). This kind runs none, so it only matters if the action file sets it.</p>
+</div>
+{% endmacro %}
+
 {% macro review_block(review_timeout_seconds) %}
 <div class="card">
   <h3>Review</h3>

@@ -151,6 +151,10 @@ main#main{padding:24px 32px 48px;max-width:1240px;width:100%;outline:none}
   // SPEC-4.3.66: condense the top bar past 48px of scroll.
   var cond = function () { html.classList.toggle('condensed', window.scrollY > 48); };
   addEventListener('scroll', cond, { passive: true }); cond();
+  // A rejected form re-renders the whole page at the top, so a card far down
+  // the page (e.g. a rejected settings section) is off screen. Scroll it into view.
+  var errorCard = document.querySelector('.error-card');
+  if (errorCard) errorCard.scrollIntoView({ block: 'center' });
   var post = function (key, value) {
     var body = new URLSearchParams({ key: key, value: value });
     return fetch('/ui/prefs', { method: 'POST', body: body, credentials: 'same-origin' });

@@ -545,6 +545,9 @@ pub async fn run_stage_set(pool: &DbPool, run_id: i64, stage: Option<&str>) -> R
 /// can drop gathered jobs whose concurrency key (project / repo) is already in
 /// flight, not just those whose issue id is. For a path with one job per key
 /// (webhook) the concurrency key equals `key`. SPEC-3.1.1 through SPEC-3.1.12 (concurrency keys).
+///
+/// SPEC-4.3.57: also stamps `started_at`, the job's own start in the run, which
+/// the dashboard measures elapsed time from.
 pub async fn run_inflight_add(
     pool: &DbPool,
     run_id: i64,
@@ -554,14 +557,15 @@ pub async fn run_inflight_add(
     sqlx::query(sqlx::AssertSqlSafe(
         crate::db::q(
             pool,
-            "INSERT INTO run_inflight_jobs (run_id, job_key, concurrency_key) VALUES (?, ?, ?) \
-         ON CONFLICT DO NOTHING",
+            "INSERT INTO run_inflight_jobs (run_id, job_key, concurrency_key, started_at) \
+             VALUES (?, ?, ?, ?) ON CONFLICT DO NOTHING",
         )
         .into_owned(),
     ))
     .bind(run_id)
     .bind(key)
     .bind(concurrency_key)
+    .bind(now_iso())
     .execute(pool)
     .await?;
     Ok(())
@@ -802,6 +806,53 @@ pub async fn run_events_attach(
     .execute(pool)
     .await?;
     Ok(())
+}
+
+/// SPEC-3.3.14, SPEC-4.4.8: record one `run_events` row for `action`, unless a
+/// row with the same `context` and `message` was recorded within the last
+/// `window_secs`. Returns whether it wrote. For a condition that repeats on
+/// every tick or delivery (a run that cannot start, a pause holding merges),
+/// so it is visible on the action's Events card and `/logs` without flooding
+/// them. Timestamps are the `now_iso` RFC 3339 form, which sorts as text.
+pub async fn run_events_record_deduped(
+    pool: &DbPool,
+    action: &str,
+    context: &str,
+    level: &str,
+    message: &str,
+    window_secs: i64,
+) -> Result<bool> {
+    let since = (Utc::now() - chrono::Duration::seconds(window_secs))
+        .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    let recent: Option<i64> = sqlx::query_scalar(sqlx::AssertSqlSafe(
+        crate::db::q(
+            pool,
+            "SELECT id FROM run_events WHERE action_name = ? AND context = ? AND message = ? \
+             AND ts >= ? LIMIT 1",
+        )
+        .into_owned(),
+    ))
+    .bind(action)
+    .bind(context)
+    .bind(message)
+    .bind(&since)
+    .fetch_optional(pool)
+    .await?;
+    if recent.is_some() {
+        return Ok(false);
+    }
+    run_events_record(
+        pool,
+        action,
+        &now_iso(),
+        &[InputEvent {
+            level: level.to_string(),
+            context: Some(context.to_string()),
+            message: message.to_string(),
+        }],
+    )
+    .await?;
+    Ok(true)
 }
 
 /// The most recent input-phase events for an action, newest first,
@@ -2381,17 +2432,15 @@ pub async fn secret_exists(pool: &DbPool, name: &str) -> Result<bool> {
     Ok(row.is_some())
 }
 
-/// Create a new secret, writing `ciphertext` to whichever column
-/// [`crate::settings::secrets_active_key`] names. Errors via the UNIQUE
-/// constraint when `name` is taken; callers should check [`secret_exists`]
-/// first for a friendly message. SPEC-7.1.1 through SPEC-7.1.5, SPEC-7.1.2.
+/// Create a new secret, writing its post-quantum `ciphertext_pq`. Errors via
+/// the UNIQUE constraint when `name` is taken; callers should check
+/// [`secret_exists`] first for a friendly message. SPEC-7.1.1 through SPEC-7.1.5.
 pub async fn secret_create(pool: &DbPool, name: &str, ciphertext: &[u8]) -> Result<()> {
     let now = now_iso();
-    let column = crate::settings::secrets_active_key(pool).await?.column();
     sqlx::query(sqlx::AssertSqlSafe(
         crate::db::q(
             pool,
-            &format!("INSERT INTO secrets (name, {column}, created_at) VALUES (?, ?, ?)"),
+            "INSERT INTO secrets (name, ciphertext_pq, created_at) VALUES (?, ?, ?)",
         )
         .into_owned(),
     ))
@@ -2404,17 +2453,11 @@ pub async fn secret_create(pool: &DbPool, name: &str, ciphertext: &[u8]) -> Resu
 }
 
 /// Rotate an existing secret's value in place (keeps `created_at`), writing
-/// to whichever column [`crate::settings::secrets_active_key`] names. Returns
-/// `false` when no secret with `name` exists. SPEC-7.1.1 through SPEC-7.1.5,
-/// SPEC-7.1.2.
+/// its post-quantum `ciphertext_pq`. Returns `false` when no secret with
+/// `name` exists. SPEC-7.1.1 through SPEC-7.1.5.
 pub async fn secret_rotate(pool: &DbPool, name: &str, ciphertext: &[u8]) -> Result<bool> {
-    let column = crate::settings::secrets_active_key(pool).await?.column();
     let res = sqlx::query(sqlx::AssertSqlSafe(
-        crate::db::q(
-            pool,
-            &format!("UPDATE secrets SET {column} = ? WHERE name = ?"),
-        )
-        .into_owned(),
+        crate::db::q(pool, "UPDATE secrets SET ciphertext_pq = ? WHERE name = ?").into_owned(),
     ))
     .bind(ciphertext)
     .bind(name)
@@ -2434,15 +2477,14 @@ pub async fn secret_delete(pool: &DbPool, name: &str) -> Result<bool> {
     Ok(res.rows_affected() > 0)
 }
 
-/// Fetch a secret's raw ciphertext for decryption at run time, reading
-/// whichever column [`crate::settings::secrets_active_key`] names. SPEC-7.1.1
-/// through SPEC-7.1.5, SPEC-7.1.2.
+/// Fetch a secret's post-quantum ciphertext for decryption at run time. A
+/// row with none (a secret never rotated off X25519) reads as absent; start refuses
+/// such a store before any run (SPEC-7.1.9). SPEC-7.1.1 through SPEC-7.1.5.
 pub async fn secret_get_ciphertext(pool: &DbPool, name: &str) -> Result<Option<Vec<u8>>> {
-    let column = crate::settings::secrets_active_key(pool).await?.column();
     let row: Option<(Vec<u8>,)> = sqlx::query_as(sqlx::AssertSqlSafe(
         crate::db::q(
             pool,
-            &format!("SELECT {column} FROM secrets WHERE name = ?"),
+            "SELECT ciphertext_pq FROM secrets WHERE name = ? AND ciphertext_pq IS NOT NULL",
         )
         .into_owned(),
     ))
@@ -2452,65 +2494,22 @@ pub async fn secret_get_ciphertext(pool: &DbPool, name: &str) -> Result<Option<V
     Ok(row.map(|(c,)| c))
 }
 
-/// List every stored secret's name and ciphertext from `column`, for the
-/// SPEC-7.1.10 rotation transaction, which reads the legacy column under the
-/// old key before re-encrypting under the new one. `column` is always one of
-/// [`crate::settings::SecretsActiveKey`]'s two fixed column names, never
-/// caller-supplied input.
-pub async fn secret_list_with_ciphertext(
-    pool: &DbPool,
-    column: &str,
-) -> Result<Vec<(String, Vec<u8>)>> {
-    let rows: Vec<(String, Vec<u8>)> = sqlx::query_as(sqlx::AssertSqlSafe(
+/// SPEC-7.1.9: the names of every secret with no post-quantum ciphertext,
+/// i.e. stored only under an X25519 key, sorted, for the 0.46.0 start error.
+pub async fn secret_names_without_pq(pool: &DbPool) -> Result<Vec<String>> {
+    let rows: Vec<(String,)> = sqlx::query_as(sqlx::AssertSqlSafe(
         crate::db::q(
             pool,
-            &format!("SELECT name, {column} FROM secrets WHERE {column} IS NOT NULL"),
+            "SELECT name FROM secrets WHERE ciphertext_pq IS NULL ORDER BY name",
         )
         .into_owned(),
     ))
     .fetch_all(pool)
     .await?;
-    Ok(rows)
+    Ok(rows.into_iter().map(|(n,)| n).collect())
 }
 
-/// Atomically switch the active secrets key (SPEC-7.1.10): write every
-/// `(name, ciphertext)` pair into `ciphertext_pq` and flip
-/// `settings.secrets.active_key` to `"pq"`, in one transaction. The caller
-/// must have already decrypted, re-encrypted and verified every row under the
-/// new key before calling this; any error here rolls everything back, leaving
-/// the old key active.
-pub async fn secret_rotation_commit(
-    pool: &DbPool,
-    new_ciphertexts: &[(String, Vec<u8>)],
-) -> Result<()> {
-    let mut tx = pool.begin().await?;
-    let update =
-        crate::db::q(pool, "UPDATE secrets SET ciphertext_pq = ? WHERE name = ?").into_owned();
-    for (name, ciphertext) in new_ciphertexts {
-        sqlx::query(sqlx::AssertSqlSafe(update.clone()))
-            .bind(ciphertext)
-            .bind(name)
-            .execute(&mut *tx)
-            .await?;
-    }
-    sqlx::query(sqlx::AssertSqlSafe(
-        crate::db::q(
-            pool,
-            "INSERT INTO settings (key, value, updated_at) VALUES (?, ?, ?)
-         ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
-        )
-        .into_owned(),
-    ))
-    .bind(crate::settings::SECRETS_ACTIVE_KEY)
-    .bind("pq")
-    .bind(now_iso())
-    .execute(&mut *tx)
-    .await?;
-    tx.commit().await?;
-    Ok(())
-}
-
-/// True when any secret still carries legacy (`ciphertext`) key material,
+/// True when any secret still carries old X25519 (`ciphertext`) key material,
 /// gating the Secrets page's "clear old ciphertext" action (SPEC-7.1.8).
 pub async fn secret_has_legacy_ciphertext(pool: &DbPool) -> Result<bool> {
     let row: Option<(i64,)> = sqlx::query_as(sqlx::AssertSqlSafe(
@@ -2525,11 +2524,10 @@ pub async fn secret_has_legacy_ciphertext(pool: &DbPool) -> Result<bool> {
     Ok(row.is_some())
 }
 
-/// Clear every secret's legacy `ciphertext` column, the separate manual
-/// action SPEC-7.1.8 reserves for discarding the old key material once an
-/// admin is satisfied the rotation succeeded. Returns how many rows were
-/// cleared. Never touches the old key FILE; only the UI, never this function,
-/// names that it may be removed.
+/// Clear every secret's old X25519 `ciphertext` column, the separate manual
+/// action SPEC-7.1.8 keeps for discarding key material that is never read.
+/// Returns how many rows were cleared. Never touches the old key FILE; only
+/// the UI, never this function, names that it may be removed.
 pub async fn secret_clear_legacy_ciphertext(pool: &DbPool) -> Result<u64> {
     let res = sqlx::query(sqlx::AssertSqlSafe(
         crate::db::q(

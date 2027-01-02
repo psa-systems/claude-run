@@ -183,7 +183,10 @@ async fn run_closed_issue_summary(ctx: NativeContext<'_>) -> Result<()> {
     // an early `?` out of the bookkeeping below.
     let run_guard = state::RunGuard::new(pool, run_id);
     let cancel = match ctx.registry {
-        Some(r) => r.register(run_id),
+        Some(r) => r.register(
+            run_id,
+            crate::action::ActionKind::ClosedIssueSummary.as_str(),
+        ),
         None => CancellationToken::new(),
     };
     let _registry_guard = RegistryGuard {
