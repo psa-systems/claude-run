@@ -519,9 +519,18 @@ mod tests {
         }
     }
 
-    fn alive(pid: i32) -> bool {
-        // Signal 0 checks for existence without sending anything.
-        unsafe { libc::kill(pid, 0) == 0 }
+    // Not `kill(pid, 0)`: it succeeds on a zombie, which an orphan stays when CI's PID 1 never reaps.
+    fn running(pid: i32) -> bool {
+        match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
+            // The state follows the parenthesised command name.
+            Ok(stat) => {
+                let (_, rest) = stat.rsplit_once(") ").expect("malformed /proc stat");
+                !rest.starts_with(['Z', 'X'])
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+            Err(e) if e.raw_os_error() == Some(libc::ESRCH) => false,
+            Err(e) => panic!("cannot read /proc/{pid}/stat: {e}"),
+        }
     }
 
     /// SPEC-3.2.13: a step past its limit is ended with its child processes,
@@ -561,12 +570,12 @@ mod tests {
             .trim()
             .parse()
             .unwrap();
-        // The group got SIGKILL at the latest; give the kernel a moment to reap.
+        // The group got SIGKILL at the latest; give the kernel a moment to end it.
         let deadline = Instant::now() + Duration::from_secs(5);
-        while alive(pid) && Instant::now() < deadline {
+        while running(pid) && Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(20));
         }
-        assert!(!alive(pid), "the step's child {pid} outlived the step");
+        assert!(!running(pid), "the step's child {pid} outlived the step");
     }
 
     /// SPEC-3.2.13, SPEC-3.7.2: a cancel ends a running step promptly.
