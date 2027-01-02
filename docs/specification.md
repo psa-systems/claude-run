@@ -351,17 +351,16 @@ PR comment "/claude ..." -> webhook -> authorize -> claude session -> push withi
   `write_projects` (default: the triggering issue's project), linked `relates to` / `depends on` / `is required for`,
   never as a subtask.
 
-- **SPEC-3.3.6**: `native.youtrack.privacy.forge.repo` holds two blocks, `public` and `private`. Each has three booleans:
-  `remove_private_references`, `include_system_references` and `include_ac`. Each run uses the block for the target
-  repository's visibility (SPEC-3.3.27). The defaults are:
+- **SPEC-3.3.6**: `native.youtrack.privacy.forge.repo` holds two blocks, `public` and `private`. Each has two booleans:
+  `include_system_references` and `include_ac`. Each run uses the block for the target repository's visibility
+  (SPEC-3.3.27). The defaults are:
 
   | Option                      | `public` | `private` |
   | --------------------------- | -------- | --------- |
-  | `remove_private_references` | `true`   | `false`   |
   | `include_system_references` | `false`  | `true`    |
   | `include_ac`                | `false`  | `true`    |
 
-  SPEC-3.3.28 through SPEC-3.3.30 define the options. The key `repo_tracker_refs` is not part of the schema.
+  SPEC-3.3.29 and SPEC-3.3.30 define the options. The key `repo_tracker_refs` is not part of the schema.
 
 - **SPEC-3.3.7**: Finalize runs on every path and is the only place external mutations happen. Every path first applies SPEC-3.3.8 through SPEC-3.3.19, then:
   - marker file `.claude-run-needs-review`: commits pushed, field set to needs-review, no PR, `Needs-Info` tag added (name
@@ -510,38 +509,24 @@ PR comment "/claude ..." -> webhook -> authorize -> claude session -> push withi
   determined and the `public` block was used. A public or unknown repository uses the `public` block, and a private
   one uses the `private` block. The answer is not cached across runs.
 
-- **SPEC-3.3.28**: When the selected block has `remove_private_references: true`:
-  1. The built-in prompt gains a step forbidding any internal tracker reference in repo-visible text: branch names,
-     commit messages, code, comments, the PR title and body, and forge comments the agent writes.
-  2. Every push the run makes (the checkpoint push and the final push, SPEC-3.3.8 through SPEC-3.3.19) is preceded by a
-     scan of the branch name, every commit ahead of base and, for the final push, the PR title and body, for a tracker
-     reference. A tracker reference is a whole-token match of `[A-Z][A-Z0-9]*-[0-9]+`. No other entity (host names,
-     paths, names, secrets) is scanned.
-  3. The scan accepts what the runner itself writes under SPEC-3.3.29 and SPEC-3.3.30, and rejects any other tracker
-     reference.
-  4. A hit aborts the run: nothing further is pushed, no PR is opened, and the issue is parked Needs Review naming the
-     offending text and where the unpushed work is preserved.
-
-  When it is `false`, the prompt carries no such step and no scan runs.
+- **SPEC-3.3.28**: Removed. The repository's hooks and check command (SPEC-3.3.33) decide what repo-visible text may
+  hold.
 
 - **SPEC-3.3.29**: A system reference is a runner-written reference to the tracker or to the runner: the issue key
-  block (SPEC-8.7.6) and the runner instance URL, in PR text and in forge comments. `include_system_references`
-  controls only what the runner writes, and it works independently of `remove_private_references`. When true, the
-  runner writes system references. When false, it writes none. Either way, the triggering issue still receives its PR
-  link through the runner's own tracker comment, and the CI-fix webhook still finds the owning issue through
-  `agent_pull_requests.issue_key`.
+  block (SPEC-8.7.6) and the runner instance URL, in PR text, forge comments and commit messages the runner writes.
+  `include_system_references` controls only what the runner writes. When true, the runner writes system references.
+  When false, it writes none. Either way, the triggering issue still receives its PR link through the runner's own
+  tracker comment, and the CI-fix webhook still finds the owning issue through `agent_pull_requests.issue_key`.
 
 - **SPEC-3.3.30**: When the selected block has `include_ac: false`, the runner writes no acceptance-criteria checklist
   to the forge. When it is `true`, the PR body carries a task-list checklist. It holds every acceptance criterion of
   the issue as read at the start of the run, then each further item the agent recorded as necessary. Checked state is
-  the agent's final checklist, which the agent reports through a file in the workdir named in the prompt. When the same
-  block also has `remove_private_references: true`, `include_ac: true` declares the criteria not private, and the scan
-  of SPEC-3.3.28 exempts the list. A re-queued run keeps the list unchanged. It rebuilds the criteria part from the
-  current issue body only when the body's criteria differ from those the list was built from, and a re-queue after that
-  follows the current body.
+  the agent's final checklist, which the agent reports through a file in the workdir named in the prompt. A re-queued
+  run keeps the list unchanged. It rebuilds the criteria part from the current issue body only when the body's criteria
+  differ from those the list was built from, and a re-queue after that follows the current body.
 
 - **SPEC-3.3.31**: An action with no tracker source writes no key block and no tracker reference, and the options of
-  SPEC-3.3.28 and SPEC-3.3.29 that concern tracker references have no effect on it.
+  SPEC-3.3.29 that concern tracker references have no effect on it.
 
 - **SPEC-3.3.32**: The runner's code, its built-in prompts and its messages invoke or name only programs outside the audited
   repository: the required binaries `git`, `fj`, `gh`, `yt`, `claude` and `nu` (the path of `nu` and `claude` is
